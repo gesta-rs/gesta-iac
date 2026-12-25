@@ -1,0 +1,68 @@
+{
+  "keyring": "{\n  \"format\": 1,\n  \"active\": \"d1\",\n  \"sealing\": false,\n  \"data_keys\": [\n    {\n      \"id\": \"d1\",\n      \"wrappings\": [\n        {\n          \"wrapper\": \"key:822472168bb85a4c\",\n          \"nonce\": \"Xe5sliPfihNRdsQD1sQT5jZb0U6A4aWK\",\n          \"ciphertext\": \"D2O92YHKoq9dBbQ49aujZpZAbKnohggd2bQUSzizlL_fh0XPqrmHmE2OdIuhk7t-\"\n        },\n        {\n          \"wrapper\": \"passphrase:a4730a2b54cdce46\",\n          \"argon2id\": {\n            \"salt\": \"-oaIchMToYEtqTPn6zcbGg\",\n            \"m_kib\": 256,\n            \"t\": 1,\n            \"p\": 1\n          },\n          \"nonce\": \"7LS4jzk_iLU5K8PGjs1MOgJQ_B3lGx7a\",\n          \"ciphertext\": \"C6_iNGwDXEHdVTxhMOu89lVU6dLU5jzdtrI9Xnbr2OtQDRZBS3Z4g1nsXoIbUY8-\"\n        }\n      ]\n    }\n  ],\n  \"mac\": \"1xcOkowfXzrVd2hdNZ4v7fYWv-zpPHZ-.aqXI8AGsacznskNeQz7UeA\"\n}",
+  "outputs": "{\"sealed\":1,\"dek\":\"d1\",\"nonce\":\"9B1PN6f4M2_zuFkoKAHlCnBYUF2wb3K9\",\"ciphertext\":\"S3tBW8JynKg18HGwdPjWXzt4CQHSDk6TnGCwjbKzRN3ywN9dGc-l4PeKvjFhGAqEFUSXt_7tO_uxuEQ9JCHZtE1EZUcLPVZuU3ZSZPadNw6tgyCB7phIWs-0czn7DiakzpfiEGp9ebXD85PEe5U-1EprKyoK8YSs502YSg\"}",
+  "plain": [
+    {
+      "attrs": {
+        "id": "b-2",
+        "name": "app-test-logs-i0000003",
+        "region": "us",
+        "tags": [],
+        "url": "https://app-test-logs-i0000003.example"
+      },
+      "format": 2,
+      "fqn": "logs",
+      "instance_id": "i0000003",
+      "props": {
+        "region": "us",
+        "tags": []
+      },
+      "resource_type": "Fake.Bucket",
+      "status": "created"
+    },
+    {
+      "attrs": {
+        "id": "b-1",
+        "name": "app-test-photos-i0000001",
+        "region": "eu",
+        "tags": [],
+        "url": "https://app-test-photos-i0000001.example"
+      },
+      "format": 2,
+      "fqn": "photos",
+      "instance_id": "i0000001",
+      "props": {
+        "region": "eu",
+        "tags": []
+      },
+      "resource_type": "Fake.Bucket",
+      "status": "created"
+    },
+    {
+      "attrs": {
+        "bucket": "b-1",
+        "id": "f-3",
+        "memory": 128,
+        "name": "app-test-thumbs-i0000002"
+      },
+      "format": 2,
+      "fqn": "thumbs",
+      "instance_id": "i0000002",
+      "props": {
+        "bucket": "b-1",
+        "memory": 128
+      },
+      "resource_type": "Fake.Function",
+      "status": "created",
+      "upstream": [
+        "photos"
+      ]
+    }
+  ],
+  "rows": {
+    "logs": "{\"sealed\":1,\"dek\":\"d1\",\"nonce\":\"NtjRFyWjG2x1Hw1NAO2tOy6NpLjRIeBG\",\"ciphertext\":\"GbOGbKNOpw6YGQuLCI-aWv_a42f4ZCdYVTZ7cdGovZSKBJiz8wn0PiBEUIWP9lutANpWf1kba-OCIkzP83nrk6leb5qEghwqz3cAl2CwoBhNskdFXyTFIbqU6xekCuXCH2nWGUdbaJPVC-p68EjlQnpJWiAf8B_PhpDpXdylxB6QfcvBuE-P0_zH2iHtVBXCbhhTxG0l1rEQbhu5ZaEybSbVG4sPr2wXrwdDubEym2JursR_39et9BRcCiPCfsZQIfYLWpaz-kFf5KROqtzS8ypXNOn76zmCo2vwY-WYwUBQcgTPSZc1EhukjD9KBOMWjsaa2QQ2s_sMewPUxUa78VbnqBq6-UyoyfR5WRRU72sC\"}",
+    "photos": "{\"sealed\":1,\"dek\":\"d1\",\"nonce\":\"k_a1vRH_YanOyqt65JVLH2gMZan9uDcY\",\"ciphertext\":\"phQekVaOTYVMYzDTfJv7hTvgcWw3EBHu95jQ1MvqVcEm0Ffp3DQv9lkEQTbukd3gcF9qJI6TlYlimdn_T00yj_ds0-Lnc8jO3NdYIX809AvRJLQjogfgd4Lw96hxi5xQVlEcfVcMuecPqjhBaP6XKTt-uKrYZLwaJ_xTw0dc26bXvG3ND2MtzLnOoiT_n9IZNDoDK0oIJUTwgWbTLc9866nLpToIvS3VaQYuythLwnXZlE2W40mMrcxG9DkdHWyOYEznWtEYjm7bta1SzteM0YWmGaHPUG66QhwuH9KbueIwkOKtXORXavOyTBxL06sEQiqkJwX94Ye4558YPXq-4M30eW36YOKYkMkSBqUhI5ewhMXFBJ0A\"}",
+    "thumbs": "{\"sealed\":1,\"dek\":\"d1\",\"nonce\":\"rt81WNXNaZxi9fmy-REoH_F5gpTwDQuo\",\"ciphertext\":\"41A4wcb2IRJK5uf9erWDdQEhRaWKySfH1uawZsP5jRYVmj8DFzcOteSehnGKVSnGe-asmMcaiGEWVC3ESJwBRKgiN35O_lHfVxlEz7IKn9g518fZxWivEuU5dz05qjTJKmRK-TAEEmyz-DRxd7IHMmajMttApMro4h6T5IoD9uliOZHbT2sIzDG9mg7Tim4IKYzEYdE0fZfWbwBBL9eZ0UUAs1b4N15NTkgG-NqcrQcrU5dFrz57N6Mhv2wpoENdlt0qnkpvrhewqoctFEs87Mg0jr-nRddtrGst3hupQONM-vXCYiiBm9DZdbc5W3drvsTvEiL_O8tzbvvOwKz8dOTYu_FwBg\"}"
+  },
+  "written_by": "gesta-iac 0.2.0"
+}

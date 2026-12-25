@@ -1,0 +1,103 @@
+# Check `main`. Then open a release pull request, or publish the one that just merged.
+#
+# crates.io's Trusted Publisher names this file and the `release` environment. Only the `release` job
+# uses either, so an ordinary merge asks nobody for approval.
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: gesta-rs/gesta/.github/workflows/provider.yml@b110ccf60d1f8dbb005e9aed6221609a38c2a748 # v0.3.0
+
+  candidate:
+    needs: checks
+    if: github.repository == 'gesta-rs/gesta-iac'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      merged: ${{ steps.pr.outputs.merged }}
+    steps:
+      - id: pr
+        name: Identify a merged release PR at the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          merged=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" |
+            jq -r 'any(.[]; .merged_at != null and .merge_commit_sha == env.GITHUB_SHA
+              and .base.ref == "main" and .head.repo.full_name == env.GITHUB_REPOSITORY
+              and (.head.ref | startswith("release-plz-")))')
+          echo "merged=$merged" >> "$GITHUB_OUTPUT"
+        shell: bash
+
+  release-pr:
+    needs: candidate
+    if: needs.candidate.outputs.merged == 'false' && vars.RELEASE_PLZ_APP_ID != ''
+    # Of the runs that wait, GitHub keeps the newest. A push must not displace a release that waits.
+    concurrency:
+      group: release-pr
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install
+      - id: app
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.RELEASE_PLZ_APP_ID }}
+          private-key: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: release-plz/action@66b324fd6c72d05d2a08568492ecdd62bfb8a62b # v0.5.148
+        with:
+          command: release-pr
+          version: 0.4.3
+        env:
+          GITHUB_TOKEN: ${{ steps.app.outputs.token }}
+
+  release:
+    needs: candidate
+    if: needs.candidate.outputs.merged == 'true'
+    environment: release
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: read
+      id-token: write
+    steps:
+      # A shallow checkout keeps release-plz on the tested merge, not its PR parent.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Install release-plz 0.4.3
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL https://github.com/release-plz/release-plz/releases/download/release-plz-v0.4.3/release-plz-x86_64-unknown-linux-gnu.tar.gz -o plz.tar.gz
+          echo "f4b0cc404cd9a58cd1b33f49e439bba65186773f63e323ea47f3ea57e557a3d3  plz.tar.gz" | sha256sum -c -
+          tar xzf plz.tar.gz release-plz
+          mkdir -p "$RUNNER_TEMP/bin"
+          mv release-plz "$RUNNER_TEMP/bin/"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Publish with crates.io Trusted Publishing, then tag
+        run: release-plz release
+        env:
+          GIT_TOKEN: ${{ github.token }}

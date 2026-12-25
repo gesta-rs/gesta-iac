@@ -1,0 +1,17 @@
+# Format, clippy, tests, docs and packaging: the checks shared with the providers.
+
+name: CI
+
+on:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    uses: gesta-rs/gesta/.github/workflows/provider.yml@b110ccf60d1f8dbb005e9aed6221609a38c2a748 # v0.3.0

@@ -1,0 +1,10 @@
+[workspace]
+# Publish only when a release pull request merges.
+release_always = false
+dependencies_update = false
+semver_check = true
+git_tag_name = "v{{ version }}"
+
+[[package]]
+name = "gesta-iac"
+changelog_path = "CHANGELOG.md"

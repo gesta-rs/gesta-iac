@@ -1,0 +1,12 @@
+[package]
+name = "fake-http"
+description = "A fake HTTP server for tests: it records requests and can lose any of them."
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Tests only. Crates name it by path alone, so `cargo package` leaves it out of what is published.
+[dependencies]
+serde_json = "1"

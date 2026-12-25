@@ -1,0 +1,42 @@
+[package]
+name = "gesta-iac"
+description = "Gesta's infrastructure-as-code engine: resources, providers, plan, write-ahead apply and state."
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gesta-rs/gesta-iac"
+documentation = "https://docs.rs/gesta-iac"
+exclude = ["/.github", "/release-plz.toml", "/rust-toolchain.toml", "/rustfmt.toml"]
+
+[workspace]
+members = ["fake-http"]
+
+# Native only. The engine drives provider futures concurrently inside one task. Only HTTP and
+# the sources and key services built on it need the caller's tokio runtime.
+[dependencies]
+argon2 = "0.6"
+base64 = "0.23"
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc"] }
+getrandom = "0.4"
+rpassword = "7"
+zeroize = "1"
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+reqwest = { version = "0.13", features = ["multipart", "query"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["time"] }
+
+[dev-dependencies]
+fake-http = { path = "fake-http" }
+pollster = "1"
+tokio = { version = "1", default-features = false, features = ["rt", "macros"] }
+
+# Argon2id stretches a passphrase over 64 MiB in the sealed-state tests.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
