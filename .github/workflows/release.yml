@@ -42,6 +42,9 @@ jobs:
   release-pr:
     needs: candidate
     if: needs.candidate.outputs.merged == 'false' && vars.RELEASE_PLZ_APP_ID != ''
+    # cargo-semver-checks 0.51 needs Rust 1.93. The checks job still tests the crate on 1.91.
+    env:
+      RUSTUP_TOOLCHAIN: 1.93.1
     # Of the runs that wait, GitHub keeps the newest. A push must not displace a release that waits.
     concurrency:
       group: release-pr
@@ -53,7 +56,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - run: rustup toolchain install
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - id: app
         uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
         with:
