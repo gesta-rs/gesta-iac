@@ -18,7 +18,7 @@ use crate::seal::{
 };
 use crate::secret;
 use crate::secrets::{Env, Lookup, SecretSource, Secrets, SourcesFn};
-use crate::select::{STATE_CHOICE, SelectedStore, StoreChoice, StoreOpener};
+use crate::select::{STATE_CHOICE, SelectedStore, StoreBackend, StoreChoice};
 use crate::stack::Stack;
 use crate::state::{KeyringSummary, Op, StateStore, StoreError, moved_hint};
 use crate::style::{self, ColorChoice, Role, Styles};
@@ -67,9 +67,9 @@ commands:
 The stage is --stage, else $GESTA_STAGE, else $USER.
 
 The store is --state, else GESTA_STATE from the environment or any secret source, else the
-program's default, else local. A store is local (files under .gesta/state), cloudflare or
-cloudflare:NAME (the state Worker gesta-state[-NAME] on the account), or the https URL of a
-state Worker. A remote store needs GESTA_STATE_TOKEN from the environment or a secret source.
+program's default, else local (files under .gesta/state). Remote stores use a registered
+scheme[:NAME] or a service URL (https, or http on this machine). Extra state commands
+depend on the selected backend.
 unlock reads the secret sources only to find the store: --state local skips them.
 
 State is sealed (encrypted) with GESTA_STATE_KEY or GESTA_STATE_PASSPHRASE, from the
@@ -114,8 +114,7 @@ pub struct Runner {
     sources: Option<Box<SourcesFn>>,
     keys: Option<Box<KeysFn>>,
     env_source: bool,
-    state: StoreChoice,
-    opener: Option<Box<dyn StoreOpener>>,
+    selector: SelectedStore,
 }
 
 impl Runner {
@@ -126,20 +125,25 @@ impl Runner {
             sources: None,
             keys: None,
             env_source: true,
-            state: StoreChoice::Local,
-            opener: None,
+            selector: SelectedStore::new(STATE_DIR),
         }
     }
 
     /// Where state lives when neither `--state` nor `GESTA_STATE` says: `local` unless set.
     pub fn state(mut self, choice: StoreChoice) -> Self {
-        self.state = choice;
+        self.selector = self.selector.default(choice);
         self
     }
 
-    /// How to open stores other than `local` (`gesta-iac-cloudflare` sets its own).
-    pub fn opener(mut self, opener: impl StoreOpener + 'static) -> Self {
-        self.opener = Some(Box::new(opener));
+    /// Register a remote store and its `state` commands without changing the default.
+    pub fn backend(mut self, backend: impl StoreBackend + 'static) -> Self {
+        self.selector = self.selector.backend(backend);
+        self
+    }
+
+    /// Replace the selector, including its default, registrations and local directory.
+    pub fn selector(mut self, selector: SelectedStore) -> Self {
+        self.selector = selector;
         self
     }
 
@@ -176,15 +180,11 @@ impl Runner {
 
     /// Run the command the process's arguments name, and return its exit code.
     pub async fn run(self, program: impl Fn(&mut Stack)) -> ExitCode {
-        let mut selected = SelectedStore::new(STATE_DIR).default(self.state);
-        if let Some(opener) = self.opener {
-            selected = selected.opener(opener);
-        }
-        let engine = Engine::new(&selected, self.providers);
+        let engine = Engine::new(&self.selector, self.providers);
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut cli = Cli::new(&self.stack, &engine, &program)
             .terminal(std::io::stdout().is_terminal())
-            .selector(&selected);
+            .selector(&self.selector);
         if let Some(sources) = &self.sources {
             cli = cli.secrets(sources.as_ref());
         }
@@ -202,7 +202,8 @@ impl Runner {
             .run(
                 &args,
                 |name| std::env::var(name).ok(),
-                &mut std::io::stdin().lock(),
+                // A backend can prompt before the engine reads any input.
+                &mut std::io::BufReader::new(std::io::stdin()),
                 &mut std::io::stdout(),
             )
             .await;
@@ -267,8 +268,8 @@ impl<'a, S> Cli<'a, S> {
     }
 
     /// Keys that open a sealed stage besides those in the secret sources. See
-    /// [`Runner::key_wrappers`]. No command but `unlock`, `state keygen` and `state migrate`
-    /// runs without building them.
+    /// [`Runner::key_wrappers`]. Commands that don't open stage records (`unlock`, `state
+    /// keygen`, `state migrate` and backend commands) don't build them.
     pub fn key_wrappers(mut self, keys: &'a KeysFn) -> Self {
         self.keys = Some(keys);
         self
@@ -316,6 +317,7 @@ enum StateCommand {
     Restore { to: u64 },
     Migrate { to: String },
     Forget(String),
+    Backend(Vec<String>),
 }
 
 /// Entries `state history` lists unless `--limit` says otherwise.
@@ -331,6 +333,9 @@ enum Rekey {
 const COMMANDS: [&str; 9] =
     ["plan", "deploy", "destroy", "drift", "nuke", "outputs", "unprotect", "unlock", "state"];
 
+pub(crate) const STATE_COMMANDS: &[&str] =
+    &["keygen", "seal", "rekey", "show", "history", "restore", "migrate", "forget"];
+
 fn parse(args: &[String]) -> Result<Args, String> {
     let (mut stage, mut yes, mut color, mut reveal) = (None, false, ColorChoice::Auto, false);
     let (mut write, mut add, mut remove, mut rotate) = (None, false, None, false);
@@ -338,11 +343,11 @@ fn parse(args: &[String]) -> Result<Args, String> {
     let mut store = None;
     let mut options = PlanOptions::default();
     let mut nuke = NukeOptions::default();
-    let mut positional = Vec::new();
+    let mut positional: Vec<String> = Vec::new();
+    let mut backend = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
-            "--yes" | "-y" => yes = true,
             "--stage" => {
                 stage = Some(iter.next().ok_or("--stage needs a value")?.clone());
             }
@@ -356,6 +361,19 @@ fn parse(args: &[String]) -> Result<Args, String> {
             "--color" => color = iter.next().ok_or("--color needs a value")?.parse()?,
             other if other.starts_with("--color=") => {
                 color = other.trim_start_matches("--color=").parse()?;
+            }
+            // Once a backend command starts, only the common options above belong to us.
+            other if !backend.is_empty() => backend.push(other.to_owned()),
+            "--yes" | "-y" => yes = true,
+            other
+                if !other.starts_with('-')
+                    && positional == ["state"]
+                    && !STATE_COMMANDS.contains(&other) =>
+            {
+                backend.push(other.to_owned());
+                if yes {
+                    backend.push("--yes".to_owned());
+                }
             }
             "--write" => write = Some(PathBuf::from(iter.next().ok_or("--write needs a file")?)),
             "--add" => add = true,
@@ -388,13 +406,13 @@ fn parse(args: &[String]) -> Result<Args, String> {
         return Err("--empty-buckets is for nuke".into());
     }
     let mut target = None;
-    let mut state = None;
+    let mut state = (!backend.is_empty()).then_some(StateCommand::Backend(backend));
     if command == "unprotect" {
         target = Some(positional.next().ok_or("unprotect needs the id of a resource")?);
     }
-    if command == "state" {
+    if command == "state" && state.is_none() {
         let sub = positional.next().ok_or(
-            "state needs a command: keygen, seal, rekey, show, history, restore or migrate",
+            "state needs a command: keygen, seal, rekey, show, history, restore, migrate or forget",
         )?;
         state = Some(match sub.as_str() {
             "keygen" => StateCommand::Keygen { write: write.take() },
@@ -609,6 +627,12 @@ impl<S: StateStore> Cli<'_, S> {
         input: &mut dyn BufRead,
         out: &mut dyn Write,
     ) -> u8 {
+        if let Some(selector) = self.selector
+            && let Err(e) = selector.check()
+        {
+            let _ = writeln!(out, "error: {e}");
+            return 1;
+        }
         let env: Rc<Lookup> = Rc::new(env);
         let args = match parse(args) {
             Ok(args) => args,
@@ -617,6 +641,12 @@ impl<S: StateStore> Cli<'_, S> {
                 return 2;
             }
         };
+        if let Some(StateCommand::Backend(command)) = &args.state
+            && !self.selector.is_some_and(|s| s.supports(command))
+        {
+            let _ = writeln!(out, "unknown state command\n\n{USAGE}");
+            return 2;
+        }
         if let Some(StateCommand::Keygen { write }) = &args.state {
             let styles = Styles::new(args.color.enabled(&*env, self.terminal));
             return match keygen(write.as_deref(), out) {
@@ -673,10 +703,9 @@ impl<S: StateStore> Cli<'_, S> {
         });
         // unlock needs no key, and reads the secret sources only to find the store: when
         // neither --state nor the environment settles it as local.
-        let settled_local = || {
-            let named =
-                args.store.clone().or_else(|| env(STATE_CHOICE).filter(|_| self.env_source));
-            named.is_some_and(|named| named == "local")
+        let settled_local = || match args.store.as_deref() {
+            Some(store) => store == "local",
+            None => self.env_source && env(STATE_CHOICE).as_deref() == Some("local"),
         };
         let read_sources =
             args.command != "unlock" || (self.selector.is_some() && !settled_local());
@@ -684,6 +713,10 @@ impl<S: StateStore> Cli<'_, S> {
         let secrets = Rc::new(Secrets::for_stage(stage, env_source, sources).await?);
         if let Some(selector) = self.selector {
             let choice = selector.resolve(args.store.as_deref(), |key| secrets.get(key))?;
+            if let Some(StateCommand::Backend(command)) = &args.state {
+                selector.command(&choice, &secrets, command).await?;
+                return Ok(0);
+            }
             if let Some(StateCommand::Migrate { to }) = &args.state {
                 return self
                     .migrate(selector, choice, to, stage, &secrets, args.yes, input, out)
@@ -861,15 +894,14 @@ impl<S: StateStore> Cli<'_, S> {
         input: &mut dyn BufRead,
         out: &mut dyn Write,
     ) -> Result<u8, Error> {
-        let to: StoreChoice = to.parse().map_err(Error::Choice)?;
+        let to = selector.resolve(Some(to), |key| secrets.get(key))?;
         let (from_name, to_name) = (from.describe(), to.describe());
         if from == to {
             return Err(Error::Migrate(format!("{stage} is already in {to_name}")));
         }
         if from_name == to_name {
             return Err(Error::Migrate(format!(
-                "both stores are {to_name}, and a migrate tells them apart by name: name one of \
-                 them as cloudflare:NAME"
+                "both stores are {to_name}; migration needs distinct store names, not two URLs"
             )));
         }
         let question = format!(
@@ -949,7 +981,9 @@ impl<S: StateStore> Cli<'_, S> {
         let stage = session.stage().clone();
         match command {
             // Handled before a session is opened.
-            StateCommand::Keygen { .. } | StateCommand::Migrate { .. } => Ok(2),
+            StateCommand::Keygen { .. }
+            | StateCommand::Migrate { .. }
+            | StateCommand::Backend(_) => Ok(2),
             StateCommand::Seal => {
                 if session.sealing() == Sealing::Sealed {
                     let _ = writeln!(

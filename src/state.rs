@@ -171,7 +171,7 @@ pub enum StoreError {
     /// The store keeps no version log (`LocalFileStore`).
     #[error("the state store of {stage} keeps no history; a remote store does")]
     NoHistory { stage: String },
-    /// `state migrate` moved the stage to another store, `to` (`local`, `cloudflare:NAME`, or
+    /// `state migrate` moved the stage to another store, `to` (`local`, `scheme:NAME`, or
     /// `a remote store` for a URL).
     #[error("{stage} moved to {to}; {}", moved_hint(.to))]
     Moved { stage: String, to: String },
