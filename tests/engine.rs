@@ -3,8 +3,8 @@
 mod support;
 
 use gesta_iac::{
-    Action, Error, LocalFileStore, MemoryStore, Providers, Resource, Stack, StageId, StateStore,
-    Status, StepResult, StoreError,
+    Action, Error, LocalFileStore, MemoryStore, NukeOptions, PlanOptions, Providers, Resource,
+    Stack, StageId, StateStore, Status, StepResult, StoreError,
 };
 use pollster::FutureExt as _;
 use serde::{Deserialize, Serialize};
@@ -268,6 +268,192 @@ fn a_crash_after_the_provider_created_something_does_not_duplicate_it() {
     assert_eq!(world.cloud.buckets.borrow().len(), 1);
     assert_eq!(world.log(), ["create bucket photos", "update bucket photos"]);
     assert_settled(&world, Some(&program));
+}
+
+fn photos(stack: &mut Stack) {
+    stack.add("photos", Bucket::new("eu"));
+}
+
+fn assert_refused<T: std::fmt::Debug>(result: Result<T, Error>) {
+    let error = result.unwrap_err();
+    assert!(matches!(&error, Error::Invalid(_)) && error.to_string().contains("bucket policy"));
+}
+
+#[test]
+fn preflight_catches_new_missing_and_interrupted_creates() {
+    let world = World::default();
+    world.cloud.refuse_bucket.set(Some(|v| {
+        !v.resolved && v.row.is_none() && v.desired.is_some_and(|p| p.region == "eu")
+    }));
+    assert_refused(run(&world.engine(), Some(&photos)));
+    assert!(world.rows().is_empty());
+
+    world.cloud.refuse_bucket.set(None);
+    world.cloud.fail(Op::Reconcile, "photos", When::After);
+    assert!(!deploy(&world, &photos).1.succeeded());
+    let pending = world.row("photos");
+    world.cloud.refuse_bucket.set(Some(|v| {
+        v.resolved
+            && v.row.is_some_and(|r| r.status == Status::Creating && r.props["region"] == "eu")
+    }));
+    world.take_log();
+    assert!(!deploy(&world, &photos).1.succeeded());
+    assert_eq!(world.row("photos"), pending);
+    assert!(world.log().is_empty());
+
+    world.cloud.refuse_bucket.set(None);
+    assert!(deploy(&world, &photos).1.succeeded());
+    world.cloud.buckets.borrow_mut().clear();
+    let engine = world.engine();
+    let session = engine.open(&stage()).block_on().unwrap();
+    let mut stack = session.stack().block_on();
+    photos(&mut stack);
+    let options = PlanOptions { refresh: true, ..Default::default() };
+    world
+        .cloud
+        .refuse_bucket
+        .set(Some(|v| v.operation == Action::Create && v.row.is_some_and(|r| r.attrs.is_some())));
+    assert_refused(session.plan_with_options(&stack, &[], options).block_on());
+}
+
+#[test]
+fn preflight_checks_resolved_references_before_creating_the_row() {
+    let world = World::default();
+    world
+        .cloud
+        .refuse_function
+        .set(Some(|v| v.resolved && v.desired.is_some_and(|p| p.bucket.get().is_ok())));
+    let (_, report) = deploy(&world, &v1);
+    assert!(report.steps.iter().any(|s| {
+        s.fqn == "thumbs"
+            && matches!(&s.result, StepResult::Failed(e) if e.contains("function policy"))
+    }));
+    assert!(world.rows().iter().all(|r| r.fqn != "thumbs"));
+    assert!(world.cloud.functions.borrow().is_empty());
+}
+
+#[test]
+fn preflight_sees_the_last_success_and_the_pending_update_after_a_lost_ack() {
+    let world = World::sealed();
+    deploy(&world, &photos);
+    let update = |s: &mut Stack| {
+        s.add("photos", Bucket { tags: vec!["pending".into()], ..Bucket::new("eu") });
+    };
+    world.cloud.fail(Op::Reconcile, "photos", When::After);
+    assert!(!deploy(&world, &update).1.succeeded());
+    let before = world.row("photos");
+    world.take_log();
+    world.cloud.refuse_bucket.set(Some(|v| {
+        v.row.is_some_and(|r| {
+            r.props["tags"] == json!(["pending"])
+                && r.prior.as_ref().is_some_and(|p| p.props["tags"] == json!([]))
+        })
+    }));
+    assert_refused(run(&world.engine(), Some(&update)));
+    world.cloud.refuse_bucket.set(Some(|v| {
+        v.resolved && v.row.is_some_and(|r| r.prior.is_some() && r.status == Status::Updating)
+    }));
+    assert!(!deploy(&world, &photos).1.succeeded());
+    assert_eq!(world.row("photos"), before);
+    assert!(world.log().is_empty());
+    world.cloud.refuse_bucket.set(None);
+    assert!(deploy(&world, &update).1.succeeded());
+}
+
+#[test]
+fn preflight_blocks_resumed_replacement_and_cleanup_before_deleting_any_copy() {
+    for (fixed, writes) in [(true, 1), (false, 1), (false, 2)] {
+        let world = World::default();
+        let program = |region: &'static str| {
+            move |s: &mut Stack| {
+                let name = fixed.then(|| "archive".into());
+                s.add("archive", Bucket { name, ..Bucket::new(region) });
+            }
+        };
+        deploy(&world, &program("eu"));
+        let crash = world.engine_on(Crashing::after(&world.store, writes));
+        assert!(matches!(run(&crash, Some(&program("us"))), Err(Error::Store(_))));
+        let before = world.row("archive");
+        world.take_log();
+        world.cloud.refuse_bucket.set(Some(|v| {
+            v.row.is_some_and(|r| {
+                r.props["region"] == "us" && r.old.iter().any(|g| g.props["region"] == "eu")
+            })
+        }));
+        assert_refused(run(&world.engine(), Some(&program("us"))));
+        world.cloud.refuse_bucket.set(Some(|v| {
+            v.resolved
+                && matches!(v.operation, Action::Replace { .. } | Action::Cleanup { .. })
+                && v.row.is_some_and(|r| r.old.iter().any(|g| g.props["region"] == "eu"))
+        }));
+        assert!(!deploy(&world, &program("us")).1.succeeded());
+        assert_eq!(world.row("archive"), before);
+        assert!(world.log().is_empty());
+        world.cloud.refuse_bucket.set(None);
+        assert!(deploy(&world, &program("us")).1.succeeded());
+        assert_eq!(world.cloud.shape(), ["bucket us []"]);
+    }
+}
+
+#[test]
+fn preflight_covers_removal_destroy_and_redeclaration_during_delete() {
+    let world = World::default();
+    deploy(&world, &photos);
+    let before = world.row("photos");
+    world.cloud.refuse_bucket.set(Some(|v| v.desired.is_none() && v.row.is_some()));
+    assert_refused(run(&world.engine(), Some(&|_| {})));
+    assert_refused(run(&world.engine(), None));
+    world.cloud.refuse_bucket.set(Some(|v| v.resolved && v.operation == Action::Delete));
+    assert!(!deploy(&world, &|_| {}).1.succeeded());
+    assert_eq!(world.row("photos"), before);
+    world.cloud.refuse_bucket.set(None);
+    world.cloud.fail(Op::Delete, "photos", When::After);
+    assert!(!deploy(&world, &|_| {}).1.succeeded());
+    let deleting = world.row("photos");
+    world.cloud.refuse_bucket.set(Some(|v| v.row.is_some_and(|r| r.status == Status::Deleting)));
+    assert_refused(run(&world.engine(), Some(&photos)));
+    assert_refused(run(&world.engine(), None));
+    assert_eq!(world.row("photos"), deleting);
+    world.cloud.refuse_bucket.set(None);
+    assert!(run(&world.engine(), None).unwrap().1.succeeded());
+    assert!(world.rows().is_empty());
+}
+
+#[test]
+fn preflight_can_refuse_forgetting_a_retained_row_or_adopting_its_resource() {
+    let world = World::default();
+    let program = |s: &mut Stack| {
+        let bucket = s.add("photos", Bucket { name: Some("fixed".into()), ..Bucket::new("eu") });
+        s.retain(&bucket);
+    };
+    deploy(&world, &program);
+    world.cloud.refuse_bucket.set(Some(|v| v.operation == Action::Forget));
+    assert_refused(run(&world.engine(), Some(&|_| {})));
+    world.cloud.refuse_bucket.set(Some(|v| v.operation == Action::Adopt && !v.resolved));
+    assert!(deploy(&world, &|_| {}).1.succeeded());
+    world.take_log();
+    assert_refused(run(&world.engine(), Some(&program)));
+    assert!(world.rows().is_empty());
+    assert!(world.log().is_empty());
+}
+
+#[test]
+fn preflight_checks_nuke_again_before_deleting_rows_or_listed_resources() {
+    let world = World::default();
+    deploy(&world, &photos);
+    let engine = world.engine();
+    let session = engine.open(&stage()).block_on().unwrap();
+    for tracked in [true, false] {
+        if !tracked {
+            session.forget("photos").block_on().unwrap();
+        }
+        world.cloud.refuse_bucket.set(Some(|v| v.row.is_some() || v.listed.is_some()));
+        assert_refused(session.plan_nuke(NukeOptions::default()).block_on());
+        world.cloud.refuse_bucket.set(Some(|v| v.resolved));
+        let nuke = session.plan_nuke(NukeOptions::default()).block_on().unwrap();
+        assert_refused(session.nuke(&nuke).block_on());
+        assert_eq!(world.cloud.buckets.borrow().len(), 1);
+    }
 }
 
 /// Crash the store at every write of every step of the script, restart, and finish the script.

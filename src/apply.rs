@@ -20,7 +20,7 @@ use crate::names::StageId;
 use crate::plan::{
     Action, Decision, Finding, Plan, action_of, decide, details_basis, recorded_value,
 };
-use crate::resource::{Adopt, Cx, Erased, ProviderError, Providers};
+use crate::resource::{Adopt, Cx, Erased, Preflight, ProviderError, Providers};
 use crate::stack::Declared;
 use crate::state::{
     Applied, Codec, Generation, Removal, ResourceState, STATE_FORMAT, StateStore, Status,
@@ -346,8 +346,9 @@ impl<S: StateStore> Run<'_, S> {
             return Ok(Finished::Exceeded { planned, needs: action, destroys: Vec::new() });
         }
         // So is the data its change deletes.
-        let (olds, attrs) = details_basis(row.as_ref(), finding, self.observed.get(fqn));
-        let details = match provider.details(&news, olds, attrs) {
+        let view = Preflight::declared(action, &news, row.as_ref(), true);
+        let basis = details_basis(row.as_ref(), finding, self.observed.get(fqn));
+        let details = match provider.preflight(view, Some(basis)) {
             Ok(details) => details,
             Err(e) => return Ok(Finished::Failed(planned, e)),
         };
@@ -490,6 +491,9 @@ impl<S: StateStore> Run<'_, S> {
             Ok(provider) => provider,
             Err(e) => return Ok(Finished::Failed(action, e)),
         };
+        if let Err(e) = provider.preflight(Preflight::removal(action, &row, true), None) {
+            return Ok(Finished::Failed(action, e));
+        }
         if action == Action::Forget {
             // Each write leaves a row that forgets the same way, so a crash anywhere converges.
             if let Err(e) = self.delete_old(provider, &mut row, true).await? {
@@ -555,6 +559,7 @@ pub(crate) async fn apply<S: StateStore>(
         destroys: plan
             .steps
             .iter()
+            .filter(|s| !s.details.is_empty())
             .map(|s| {
                 let texts = s.details.iter().filter(|d| d.destroys).map(|d| d.text.as_str());
                 (s.fqn.as_str(), texts.collect())

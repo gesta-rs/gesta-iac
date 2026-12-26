@@ -8,7 +8,8 @@ use futures_util::{StreamExt as _, stream};
 use serde_json::Value as Json;
 
 use crate::names::StageId;
-use crate::resource::{Adopt, Cx, Evidence, Observed, Owner, Providers, Scope};
+use crate::plan::Action;
+use crate::resource::{Adopt, Cx, Evidence, Observed, Owner, Preflight, Providers, Scope};
 use crate::state::{Removal, ResourceState};
 use crate::style::{Role, Styles};
 
@@ -26,7 +27,7 @@ pub struct NukeOptions {
 pub struct Nuke {
     pub(crate) stage: StageId,
     /// Rows the stage's state held when planned.
-    pub(crate) rows: usize,
+    pub(crate) rows: Vec<ResourceState>,
     pub(crate) entries: Vec<Entry>,
     /// Rows nuke removes once every resource that holds them back is deleted: the fqns that
     /// hold each back. A row with none is removed whatever happens.
@@ -52,6 +53,39 @@ pub struct Entry {
 }
 
 impl Nuke {
+    pub(crate) fn preflight(
+        &self,
+        providers: &Providers,
+        resolved: bool,
+    ) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+        let mut check = |ty: &str, name: &str, row, listed| match providers.get(ty) {
+            Some(provider) => {
+                let view =
+                    Preflight { operation: Action::Delete, desired: None, row, resolved, listed };
+                if let Err(e) = provider.preflight(view, None) {
+                    errors.push(format!("{name:?}: {e}"));
+                }
+            }
+            None => errors.push(format!("{name:?}: no provider is registered for {ty}")),
+        };
+        // Missing resources can still lose their rows. A kept row can still lose a copy.
+        let mut deleting = std::collections::BTreeSet::new();
+        for entry in self.entries.iter().filter(|e| e.keep.is_none()) {
+            if entry.evidence.contains(&Evidence::State) {
+                deleting.insert(entry.cx.fqn());
+            } else {
+                check(&entry.resource_type, &entry.name, None, Some((&entry.props, &entry.attrs)));
+            }
+        }
+        for row in &self.rows {
+            if self.removable.contains_key(&row.fqn) || deleting.contains(row.fqn.as_str()) {
+                check(&row.resource_type, &row.fqn, Some(row), None);
+            }
+        }
+        if errors.is_empty() { Ok(()) } else { Err(errors) }
+    }
+
     /// Everything found, deletes first, in the order they run.
     pub fn entries(&self) -> &[Entry] {
         &self.entries
@@ -83,7 +117,7 @@ impl Nuke {
         if self.entries.is_empty() {
             return format!("Nothing found for {}.\n", self.stage);
         }
-        let state = match self.rows {
+        let state = match self.rows.len() {
             0 => "no state".to_owned(),
             n => format!("state: {}", plural(n, "row")),
         };
@@ -212,7 +246,7 @@ fn held(rows: &[ResourceState]) -> Vec<Held<'_>> {
 pub(crate) async fn plan(
     providers: &Providers,
     stage: &StageId,
-    rows: &[ResourceState],
+    rows: Vec<ResourceState>,
     options: NukeOptions,
     concurrency: usize,
 ) -> Result<Nuke, Vec<String>> {
@@ -251,7 +285,7 @@ pub(crate) async fn plan(
 
     // Read every copy state holds: what is gone needs no delete, and what is there joins the
     // listing's finding of it, if any.
-    let held = held(rows);
+    let held = held(&rows);
     let read = stream::iter(held.iter())
         .map(|h| async move {
             let Some(provider) = providers.get(&h.row.resource_type) else {
@@ -401,7 +435,9 @@ pub(crate) async fn plan(
         e.evidence.sort();
         e.evidence.dedup();
     }
-    Ok(Nuke { stage: stage.clone(), rows: rows.len(), entries, removable })
+    let nuke = Nuke { stage: stage.clone(), rows, entries, removable };
+    nuke.preflight(providers, false)?;
+    Ok(nuke)
 }
 
 /// The context for one found resource: a row's copy, or (`fqn` its name) one only listed.

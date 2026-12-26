@@ -19,6 +19,11 @@
 //! the same run, the diff sees that value as [`Input::Ref`] (known after apply), and the plan shows
 //! whatever the provider decides from that.
 //!
+//! [`Provider::preflight`] can refuse an operation even when there is no diff. Planning and
+//! apply both pass the stored row, including an interrupted attempt, its last successful
+//! baseline and any copies still awaiting deletion. Apply checks resolved props before writing
+//! the step's new state.
+//!
 //! The plan is a ceiling: the apply diffs again once every value is known, and may then do less
 //! than planned but never more. A step that would now need something more destructive (an update
 //! that turns out to be a replace) is refused with [`StepResult::ExceedsPlan`], nothing is deleted
@@ -90,8 +95,8 @@ pub use nuke::{Entry as NukeEntry, Nuke, NukeOptions, NukeReport};
 pub use outputs::{Read, StackRef};
 pub use plan::{Action, Finding, Plan, Step, Summary};
 pub use resource::{
-    Cx, Detail, Diff, Evidence, Listed, Nuking, Observed, Owner, Prior, Provider, ProviderError,
-    Providers, Resource, Scope,
+    Cx, Detail, Diff, Evidence, Listed, Nuking, Observed, Owner, Preflight, Prior, Provider,
+    ProviderError, Providers, Resource, Scope,
 };
 pub use seal::Sealing;
 pub use secret::{SECRET_KEY, Secret, SecretError};

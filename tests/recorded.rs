@@ -363,6 +363,34 @@ fn refuse_sees_the_recorded_attrs() {
 }
 
 #[test]
+fn a_pending_cleanup_does_not_erase_the_approved_destructive_details() {
+    let world = World::default();
+    let engine = engine(&world, &Pals::default());
+    run(&engine, &|s| {
+        s.add("alice", Pal::new("alice").items(&["x", "y"]));
+    })
+    .unwrap();
+    let mut row = world.row("alice");
+    row.status = gesta_iac::Status::Replaced;
+    row.old.push(gesta_iac::Generation {
+        instance_id: "previous".into(),
+        props: row.props.clone(),
+        attrs: row.attrs.clone(),
+        upstream: Vec::new(),
+        retained: false,
+    });
+    world.put_row(&row);
+    let (plan, report) = run(&engine, &|s| {
+        s.add("alice", Pal::new("alice").items(&["x"]).discard(vec!["y".to_owned()]));
+    })
+    .unwrap();
+    assert_eq!(plan.steps()[0].details, [Detail::destroying(item_line("y"))]);
+    assert!(report.succeeded(), "{report:?}");
+    assert_eq!(attrs(&world, "alice").items, ["x"]);
+    assert!(world.row("alice").old.is_empty());
+}
+
+#[test]
 fn protect_refuses_a_change_that_destroys_data() {
     let world = World::default();
     let pals = Pals::default();

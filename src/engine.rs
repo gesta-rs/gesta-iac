@@ -475,7 +475,7 @@ impl<S: StateStore> Session<'_, S> {
             }
         };
         let found = self.probe(std::mem::take(&mut plan.probes)).await;
-        if let Err(errors) = settle_probes(&mut plan, found, options.adopt) {
+        if let Err(errors) = settle_probes(providers, &mut plan, found, options.adopt) {
             read_errors.extend(errors);
         }
         if read_errors.is_empty() { Ok(plan) } else { Err(Error::Invalid(read_errors)) }
@@ -635,7 +635,7 @@ impl<S: StateStore> Session<'_, S> {
     pub async fn plan_nuke(&self, options: NukeOptions) -> Result<Nuke, Error> {
         let rows = self.rows().await?;
         let concurrency = self.engine.concurrency;
-        nuke::plan(&self.engine.providers, &self.stage, &rows, options, concurrency)
+        nuke::plan(&self.engine.providers, &self.stage, rows, options, concurrency)
             .await
             .map_err(Error::Invalid)
     }
@@ -646,6 +646,10 @@ impl<S: StateStore> Session<'_, S> {
     /// converges.
     pub async fn nuke(&self, nuke: &Nuke) -> Result<NukeReport, Error> {
         self.check_stage(&nuke.stage)?;
+        if self.rows().await? != nuke.rows {
+            return Err(Error::StalePlan);
+        }
+        nuke.preflight(&self.engine.providers, true).map_err(Error::Invalid)?;
         let store = &self.engine.store;
         let mut report = NukeReport::default();
         if nuke.deletes() > 0 && store.outputs(&self.stage).await?.is_some() {

@@ -12,6 +12,8 @@ use serde_json::Value as Json;
 
 use crate::input::Unresolved;
 use crate::names::{clean, physical_name};
+use crate::plan::Action;
+use crate::state::ResourceState;
 
 /// A kind of infrastructure. The implementing type is the resource's *props*: what you declare.
 /// [`Resource::Attrs`] is what the provider reports back once it exists (ids, URLs, ...), and
@@ -74,6 +76,39 @@ impl Detail {
 pub struct Prior<'a, R: Resource> {
     pub props: &'a R,
     pub attrs: &'a R::Attrs,
+}
+
+/// A proposed operation, before the engine changes the resource or its record.
+#[non_exhaustive]
+pub struct Preflight<'a, R> {
+    /// The action under consideration. A create probe may turn a create into an adoption,
+    /// which is checked again.
+    pub operation: Action,
+    /// The declaration with known references resolved. Absent for deletion and cleanup.
+    pub desired: Option<&'a R>,
+    /// The full stored row, even when refresh found nothing. During an update `props` is
+    /// the attempted change and `prior` holds the last success. During replacement `old`
+    /// holds earlier generations, including any still awaiting deletion.
+    pub row: Option<&'a ResourceState>,
+    /// False when planning, true at apply with all references resolved.
+    pub resolved: bool,
+    /// Props and attributes for a nuke candidate found only by listing, without a state row.
+    pub listed: Option<(&'a Json, &'a Json)>,
+}
+
+impl<'a> Preflight<'a, Json> {
+    pub(crate) fn declared(
+        operation: Action,
+        desired: &'a Json,
+        row: Option<&'a ResourceState>,
+        resolved: bool,
+    ) -> Self {
+        Self { operation, desired: Some(desired), row, resolved, listed: None }
+    }
+
+    pub(crate) fn removal(operation: Action, row: &'a ResourceState, resolved: bool) -> Self {
+        Self { operation, desired: None, row: Some(row), resolved, listed: None }
+    }
 }
 
 /// What a provider found where a resource would be: see [`Provider::read`].
@@ -275,6 +310,18 @@ pub trait Provider<R: Resource>: 'static {
         Diff::of(news, olds)
     }
 
+    /// Refuse an operation using its full state, including pending copies. Unlike
+    /// [`refuse`](Self::refuse), this also covers creates, missing resources, removals and
+    /// cleanup. A replacement includes the deletion of its old copies. Check every generation
+    /// relevant to the operation, including on retries. Return a reason without secret values.
+    ///
+    /// Called without I/O when planning and again before applying the step. Defer checks of
+    /// unknown references until apply. The default accepts every operation.
+    fn preflight(&self, view: &Preflight<'_, R>) -> Option<String> {
+        let _ = view;
+        None
+    }
+
     /// Why turning `olds` into `news` is refused outright, whatever the diff: a change that would
     /// make data unreadable or lose it, which no flag allows. `attrs` are the recorded ones, as
     /// for [`diff`](Provider::diff). Checked when planning (a plan error) and again at apply with
@@ -455,13 +502,14 @@ pub(crate) struct ListedJson {
 pub(crate) trait Erased {
     fn stable_attrs(&self) -> &'static [&'static str];
     fn unobserved(&self) -> &'static [&'static str];
-    fn diff(&self, news: &Json, olds: &Json, attrs: Option<&Json>) -> Result<Diff, String>;
-    fn details(
+    /// Compute details in the same pass so preflight need not decode the props again.
+    /// No basis means a removal, or a probe whose details were already computed.
+    fn preflight(
         &self,
-        news: &Json,
-        olds: Option<&Json>,
-        attrs: Option<&Json>,
+        view: Preflight<'_, Json>,
+        basis: Option<(Option<&Json>, Option<&Json>)>,
     ) -> Result<Vec<Detail>, String>;
+    fn diff(&self, news: &Json, olds: &Json, attrs: Option<&Json>) -> Result<Diff, String>;
     fn read<'a>(
         &'a self,
         cx: &'a Cx,
@@ -536,6 +584,25 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
         })
     }
 
+    fn preflight(
+        &self,
+        view: Preflight<'_, Json>,
+        basis: Option<(Option<&Json>, Option<&Json>)>,
+    ) -> Result<Vec<Detail>, String> {
+        let Preflight { operation, desired, row, resolved, listed } = view;
+        let desired: Option<R> = desired.map(|p| decode(p, "props")).transpose()?;
+        let typed = Preflight { operation, desired: desired.as_ref(), row, resolved, listed };
+        if let Some(reason) = self.provider.preflight(&typed) {
+            return Err(format!("refused: {reason}"));
+        }
+        let (Some(news), Some((olds, attrs))) = (typed.desired, basis) else {
+            return Ok(Vec::new());
+        };
+        let olds: Option<R> = olds.map(|o| decode(o, "stored props")).transpose()?;
+        let attrs: Option<R::Attrs> = attrs.map(|a| decode(a, "stored attributes")).transpose()?;
+        Ok(self.provider.details(news, olds.as_ref(), attrs.as_ref()))
+    }
+
     fn diff(&self, news: &Json, olds: &Json, attrs: Option<&Json>) -> Result<Diff, String> {
         let news: R = decode(news, "props")?;
         let olds: R = decode(olds, "stored props")?;
@@ -544,18 +611,6 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
             return Err(format!("refused: {reason}"));
         }
         Ok(self.provider.diff(&news, &olds, attrs.as_ref()))
-    }
-
-    fn details(
-        &self,
-        news: &Json,
-        olds: Option<&Json>,
-        attrs: Option<&Json>,
-    ) -> Result<Vec<Detail>, String> {
-        let news: R = decode(news, "props")?;
-        let olds: Option<R> = olds.map(|o| decode(o, "stored props")).transpose()?;
-        let attrs: Option<R::Attrs> = attrs.map(|a| decode(a, "stored attributes")).transpose()?;
-        Ok(self.provider.details(&news, olds.as_ref(), attrs.as_ref()))
     }
 
     fn reconcile<'a>(

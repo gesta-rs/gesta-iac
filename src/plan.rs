@@ -9,7 +9,7 @@ use crate::drift::compare;
 use crate::input::{Reference, pick, resolve_known};
 use crate::names::StageId;
 use crate::outputs::{Externals, Read, is_external};
-use crate::resource::{Detail, Diff, Erased, Observed, Owner, Providers};
+use crate::resource::{Detail, Diff, Erased, Observed, Owner, Preflight, Providers};
 use crate::stack::{Declared, Stack};
 use crate::state::{Removal, ResourceState, Status};
 use crate::style::{Role, Styles};
@@ -209,6 +209,7 @@ pub(crate) struct Probe {
 /// and anything else under the name is a plan error unless `adopt`. An unmarked resource found by
 /// a resumed create may be what the interrupted create made, so the resume takes it.
 pub(crate) fn settle_probes(
+    providers: &Providers,
     plan: &mut Plan,
     found: Vec<(Probe, Result<Observed<Json>, String>)>,
     adopt: bool,
@@ -233,6 +234,14 @@ pub(crate) fn settle_probes(
                  deploy with --adopt to take it over",
                 probe.fqn, probe.resource_type
             ));
+            continue;
+        }
+        let row = plan.rows.iter().find(|r| r.fqn == probe.fqn);
+        let view = Preflight::declared(Action::Adopt, &probe.props, row, false);
+        if let Some(provider) = providers.get(&probe.resource_type)
+            && let Err(e) = provider.preflight(view, None)
+        {
+            errors.push(format!("{:?}: {e}", probe.fqn));
             continue;
         }
         if let Some(step) = plan.steps.iter_mut().find(|s| s.fqn == probe.fqn) {
@@ -669,8 +678,9 @@ pub(crate) fn plan(
             }
         };
         let action = action_of(decision, finding.as_ref());
-        let (olds, attrs) = details_basis(row, finding.as_ref(), observed.get(&resource.fqn));
-        let details = match provider.details(&news, olds, attrs) {
+        let view = Preflight::declared(action, &news, row, false);
+        let basis = details_basis(row, finding.as_ref(), observed.get(&resource.fqn));
+        let details = match provider.preflight(view, Some(basis)) {
             Ok(details) => details,
             Err(e) => {
                 errors.push(format!("{:?}: {e}", resource.fqn));
@@ -748,14 +758,14 @@ pub(crate) fn plan(
         if is_declared && row.old.is_empty() {
             continue;
         }
-        if providers.get(&row.resource_type).is_none() {
+        let Some(provider) = providers.get(&row.resource_type) else {
             errors.push(format!(
                 "no provider is registered for {} (resource {:?} in state); it is needed to \
                  delete it",
                 row.resource_type, row.fqn
             ));
             continue;
-        }
+        };
         if !is_declared && row.removal == Removal::Protect {
             let why = if stack.is_some() { "is no longer declared" } else { "would be destroyed" };
             errors.push(format!(
@@ -772,6 +782,10 @@ pub(crate) fn plan(
         } else {
             (Action::Delete, resuming(row.status))
         };
+        if let Err(e) = provider.preflight(Preflight::removal(action, row, false), None) {
+            errors.push(format!("{:?}: {e}", row.fqn));
+            continue;
+        }
         steps.push(Step {
             fqn: row.fqn.clone(),
             resource_type: row.resource_type.clone(),
