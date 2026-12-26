@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use gesta_iac::secrets::{DotEnv, SecretSource, Secrets};
 use gesta_iac::{
     BoxFuture, Cli, DynStore, Error, LocalFileStore, SelectedStore, Stack, StageId, StateStore,
-    StoreChoice, StoreOpener,
+    StoreBackend, StoreChoice, StoreOpener,
 };
 use pollster::FutureExt as _;
 use support::*;
@@ -24,10 +24,53 @@ const TOKEN: &str = "GESTA_STATE_TOKEN";
 
 type Sources = dyn Fn(&StageId) -> Vec<Box<dyn SecretSource>>;
 
-/// Opens `cloudflare[:NAME]` and URLs as directories of their own under `root`, and wants a
-/// token from the secret sources, as a remote store does.
+/// Open each store as a directory. Backend commands work before a token exists.
 struct DirOpener {
     root: PathBuf,
+    scheme: &'static str,
+    commands: &'static [&'static str],
+}
+
+impl StoreBackend for DirOpener {
+    fn scheme(&self) -> &'static str {
+        self.scheme
+    }
+
+    fn validate(&self, choice: &StoreChoice) -> Result<(), String> {
+        match choice {
+            StoreChoice::Named { scheme, name } if scheme == self.scheme => {
+                if name.as_ref().is_some_and(|n| {
+                    n.is_empty()
+                        || !n
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                }) {
+                    return Err("invalid directory name".into());
+                }
+                Ok(())
+            }
+            StoreChoice::Url(_) if self.scheme == "url" => Ok(()),
+            _ => Err("wrong backend".into()),
+        }
+    }
+
+    fn commands(&self) -> &'static [&'static str] {
+        self.commands
+    }
+
+    fn command<'a>(
+        &'a self,
+        choice: &'a StoreChoice,
+        secrets: &'a Secrets,
+        args: &'a [String],
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            let source = secrets.get("SOURCE").map_err(|e| e.to_string())?.unwrap_or_default();
+            let record =
+                format!("{} {} {} {}", self.scheme, choice.describe(), args.join(" "), source);
+            std::fs::write(self.root.with_extension("command"), record).map_err(|e| e.to_string())
+        })
+    }
 }
 
 impl StoreOpener for DirOpener {
@@ -75,6 +118,17 @@ impl Place {
         self.store(choice).list(&stage()).block_on().unwrap().len()
     }
 
+    fn backend(&self, scheme: &'static str, commands: &'static [&'static str]) -> DirOpener {
+        DirOpener { root: self.root.join("remote"), scheme, commands }
+    }
+
+    fn selector(&self) -> SelectedStore {
+        SelectedStore::new(self.root.join("local"))
+            .backend(self.backend("cloudflare", &["list"]))
+            .backend(self.backend("archive", &["list", "init"]))
+            .backend(self.backend("url", &["list"]))
+    }
+
     /// Run `args` with a fresh selection (default `default`), `env` as the environment (plus
     /// `USER=test`), `sources` after it, and `answer` typed at any prompt.
     fn run(
@@ -85,8 +139,7 @@ impl Place {
         default: Option<StoreChoice>,
         answer: &str,
     ) -> (u8, String) {
-        let opener = DirOpener { root: self.root.join("remote") };
-        let mut selected = SelectedStore::new(self.root.join("local")).opener(opener);
+        let mut selected = self.selector();
         if let Some(default) = default {
             selected = selected.default(default);
         }
@@ -135,8 +188,11 @@ fn dotenv(dir: &Path, text: &str) -> impl Fn(&StageId) -> Vec<Box<dyn SecretSour
 fn a_choice_parses_and_describes_itself_without_its_url() {
     let parsed = |text: &str| text.parse::<StoreChoice>();
     assert_eq!(parsed("local"), Ok(StoreChoice::Local));
-    assert_eq!(parsed("cloudflare"), Ok(StoreChoice::Cloudflare(None)));
-    assert_eq!(parsed("cloudflare:team-1"), Ok(StoreChoice::Cloudflare(Some("team-1".into()))));
+    assert_eq!(parsed("cloudflare"), Ok(StoreChoice::named("cloudflare", None)));
+    assert_eq!(
+        parsed("cloudflare:team-1"),
+        Ok(StoreChoice::named("cloudflare", Some("team-1".into())))
+    );
     let url = "https://gesta-state.example.workers.dev";
     assert_eq!(parsed(url), Ok(StoreChoice::Url(url.into())));
     assert!(parsed("http://127.0.0.1:8797").is_ok() && parsed("http://localhost:8797").is_ok());
@@ -146,23 +202,21 @@ fn a_choice_parses_and_describes_itself_without_its_url() {
         [describe("local"), describe("cloudflare"), describe("cloudflare:team-1"), describe(url)],
         ["local", "cloudflare", "cloudflare:team-1", "a remote store"]
     );
-    let forms = "GESTA_STATE is local, cloudflare, cloudflare:NAME or the https URL of a state \
-                 Worker";
-    assert_eq!(parsed("clouflare"), Err(format!("{forms}; got \"clouflare\"")));
-    assert_eq!(parsed("s3://bucket/key"), Err(format!("{forms}; got another URL")));
-    assert_eq!(
-        parsed("http://state.example.com"),
-        Err(format!("{forms}; plain http only reaches this machine (localhost)"))
-    );
-    for name in ["", "Team", "a_b", "-a", "a-", &"a".repeat(49)] {
-        assert_eq!(
-            parsed(&format!("cloudflare:{name}")),
-            Err(format!(
-                "cloudflare:NAME takes a name of up to 48 lowercase letters, digits and '-', \
-                 neither first nor last; got {name:?}"
-            ))
-        );
+    for invalid in [
+        "local:team",
+        "url",
+        "url:team",
+        "http",
+        "https:team",
+        "s3://bucket/key",
+        "https://",
+        "https://user:private@host",
+        "http://state.example.com",
+    ] {
+        let error = parsed(invalid).unwrap_err();
+        assert!(!error.contains(invalid), "{error}");
     }
+    assert!(!format!("{:?}", StoreChoice::url(url).unwrap()).contains(url));
 }
 
 #[test]
@@ -172,7 +226,7 @@ fn the_store_is_the_flag_then_gesta_state_then_the_programs_then_local() {
     let (code, out) = place.run(deploy, &[], None, None, "");
     assert_eq!((code, place.rows("local")), (0, 3), "{out}");
 
-    let team = Some(StoreChoice::Cloudflare(Some("team".into())));
+    let team = Some(StoreChoice::named("cloudflare", Some("team".into())));
     let (code, out) = place.run(deploy, &[(TOKEN, "t")], None, team.clone(), "");
     assert_eq!((code, place.rows("cloudflare:team")), (0, 3), "{out}");
 
@@ -195,13 +249,118 @@ fn the_store_is_the_flag_then_gesta_state_then_the_programs_then_local() {
 #[test]
 fn a_bad_or_unopenable_choice_stops_the_run_before_the_program() {
     let place = Place::new("bad");
-    let (code, out) = place.run("plan --stage test --state clouflare", &[], None, None, "");
-    assert_eq!(code, 1);
-    assert!(out.starts_with("error: GESTA_STATE is local, cloudflare,"), "{out}");
+    for bad in ["clouflare", "archive:", "archive:Private"] {
+        let (code, out) = place.with_token("deploy --stage test --yes", &[("GESTA_STATE", bad)]);
+        assert_eq!(code, 1, "{out}");
+        assert!(!out.contains("Private"), "{out}");
+    }
+    let (code, out) = place.run(
+        "deploy --stage test --yes",
+        &[(TOKEN, "t")],
+        None,
+        Some(StoreChoice::Url("http://private.example".into())),
+        "",
+    );
+    assert_eq!(code, 1, "{out}");
+    assert!(!out.contains("private.example"));
     let (code, out) = place.run("plan --stage test --state cloudflare", &[], None, None, "");
     assert_eq!(code, 1);
     assert_eq!(out, format!("error: no secret source holds {TOKEN} (tried: env)\n"));
-    assert_eq!(place.world.cloud.shape().len(), 0);
+    assert!(place.world.cloud.calls.borrow().is_empty());
+    assert!(!place.root.join("local").exists());
+    assert!(!place.root.join("remote").exists());
+}
+
+#[test]
+fn conflicting_registrations_stop_even_local_runs_before_sources() {
+    let place = Place::new("conflicts");
+    for backend in [
+        place.backend("local", &[]),
+        place.backend("http", &[]),
+        place.backend("https", &[]),
+        place.backend("url", &[]),
+        place.backend("archive", &["other"]),
+        place.backend("other", &["list", "list"]),
+        place.backend("other", &["restore"]),
+        place.backend("other", &["migrate"]),
+        place.backend("other", &["history"]),
+        place.backend("other", &["forget"]),
+    ] {
+        let selected = place.selector().backend(backend);
+        let engine = place.world.engine_on(&selected);
+        let cli = Cli::new("app", &engine, &program)
+            .selector(&selected)
+            .secrets(&|_| panic!("read sources"));
+        let (code, out) = cli_run(&cli, "deploy --state local --yes", &[], "");
+        assert_eq!(code, 1, "{out}");
+    }
+    assert!(place.world.cloud.calls.borrow().is_empty());
+    assert!(!place.root.join("local").exists());
+}
+
+#[test]
+fn backend_commands_use_stage_sources_and_dispatch_before_open() {
+    let place = Place::new("backend");
+    let sources = dotenv(&place.root, "GESTA_STATE=archive:team\nSOURCE=file\n");
+    let sources = move |id: &StageId| {
+        assert_eq!(id, &stage());
+        sources(id)
+    };
+    let selected = place.selector();
+    let engine = place.world.engine_on(&selected);
+    let cli =
+        Cli::new("app", &engine, &program).selector(&selected).secrets(&sources).without_env();
+    let env = [("GESTA_STATE", "local"), ("SOURCE", "env")];
+    let record = place.root.join("remote.command");
+    for (args, expected) in [
+        (
+            "state init --stage test --write file --color=never --yes",
+            "archive archive:team init --write file --yes file",
+        ),
+        ("state --stage=test list", "archive archive:team list file"),
+        ("--state cloudflare state list --stage test", "cloudflare cloudflare list file"),
+        ("state list --stage test --state=https://private.example", "url a remote store list file"),
+    ] {
+        let (code, out) = cli_run(&cli, args, &env, "");
+        assert_eq!(code, 0, "{out}");
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), expected);
+        std::fs::remove_file(&record).unwrap();
+    }
+    for choice in ["local", "cloudflare", "https://private.example"] {
+        let (code, out) =
+            cli_run(&cli, &format!("state init --stage test --state {choice}"), &env, "");
+        assert_eq!(code, 1, "{out}");
+        assert!(out.contains("not supported") && !out.contains("private.example"), "{out}");
+        assert!(!record.exists());
+    }
+    assert!(selected.chosen().is_none());
+    assert!(!place.root.join("local").exists());
+}
+
+#[test]
+fn migration_validates_the_target_before_opening_or_printing_it() {
+    let place = Place::new("target");
+    for target in ["unknown:Private", "archive:Private", "https://private.example"] {
+        let (code, out) = place.run(
+            &format!("state migrate --state https://source.example --to {target} --yes"),
+            &[],
+            None,
+            None,
+            "",
+        );
+        assert_eq!(code, 1, "{out}");
+        assert!(
+            !out.contains("Private") && !out.contains("example") && !out.contains(TOKEN),
+            "{out}"
+        );
+        assert!(
+            out.contains("registered")
+                || out.contains("invalid directory")
+                || out.contains("two URLs"),
+            "{out}"
+        );
+    }
+    assert!(!place.root.join("local").exists());
 }
 
 #[test]
@@ -246,6 +405,14 @@ fn migrate_moves_the_stage_and_runs_follow_it() {
     let (code, out) = place.with_token("plan --stage test", &[]);
     assert_eq!(code, 1);
     assert_eq!(out, "error: app/test moved to cloudflare:team; set GESTA_STATE=cloudflare:team\n");
+    // Removing the backend cannot make the old local stage writable again.
+    let local = SelectedStore::new(place.root.join("local"));
+    let engine = place.world.engine_on(&local);
+    let cli = Cli::new("app", &engine, &program).selector(&local);
+    let (code, out) = cli_run(&cli, "deploy --stage test --yes", &[], "");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("moved to cloudflare:team"), "{out}");
+    assert_eq!(place.rows("local"), 0);
     let team = [("GESTA_STATE", "cloudflare:team")];
     let (code, out) = place.with_token("plan --stage test", &team);
     assert_eq!(code, 0, "{out}");

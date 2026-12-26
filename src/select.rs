@@ -1,5 +1,4 @@
-//! Choosing where a run keeps its state: `local` files, or a remote store a [`StoreOpener`]
-//! opens (`gesta-iac-cloudflare` opens `cloudflare[:NAME]` and state Worker URLs).
+//! Choosing where a run keeps its state: `local` files or a registered [`StoreBackend`].
 //!
 //! A run takes `--state`, else `GESTA_STATE` from the environment or any secret source, else
 //! the program's default ([`Runner::state`](crate::Runner::state)), else `local`. The choice is
@@ -26,63 +25,69 @@ pub const STATE_CHOICE: &str = "GESTA_STATE";
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 /// Where a run keeps its state, as `--state` or `GESTA_STATE` names it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum StoreChoice {
     /// `local`: files under the working directory's `.gesta/state`.
     Local,
-    /// `cloudflare` or `cloudflare:NAME`: the state Worker `gesta-state[-NAME]` on the
-    /// account `CLOUDFLARE_ACCOUNT_ID` names.
-    Cloudflare(Option<String>),
-    /// A state Worker's URL: `https`, or plain `http` to this machine.
+    /// A service URL: `https`, or plain `http` to this machine.
     Url(String),
+    /// A backend's scheme, optionally followed by `:NAME`.
+    Named { scheme: String, name: Option<String> },
 }
 
-/// The longest `NAME` in `cloudflare:NAME`: `gesta-state-NAME` stays within a Worker name's
-/// 63 characters.
-const MAX_NAME: usize = 48;
+impl std::fmt::Debug for StoreChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Names have not necessarily passed the backend's validation yet.
+        f.write_str(match self {
+            Self::Local => "Local",
+            Self::Url(_) => "Url(..)",
+            Self::Named { .. } => "Named { .. }",
+        })
+    }
+}
+
+fn valid_scheme(scheme: &str) -> bool {
+    scheme.starts_with(|c: char| c.is_ascii_lowercase())
+        && scheme.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !matches!(scheme, "local" | "http" | "https" | "url")
+}
 
 impl FromStr for StoreChoice {
     type Err = String;
 
     fn from_str(text: &str) -> Result<Self, String> {
-        let forms = "GESTA_STATE is local, cloudflare, cloudflare:NAME or the https URL of a \
-                     state Worker";
-        if let Some(name) = text.strip_prefix("cloudflare:") {
-            let ok = (1..=MAX_NAME).contains(&name.len())
-                && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && !name.starts_with('-')
-                && !name.ends_with('-');
-            if !ok {
-                return Err(format!(
-                    "cloudflare:NAME takes a name of up to {MAX_NAME} lowercase letters, digits \
-                     and '-', neither first nor last; got {name:?}"
-                ));
-            }
-            return Ok(Self::Cloudflare(Some(name.to_owned())));
+        if text == "local" {
+            return Ok(Self::Local);
         }
-        match text {
-            "local" => return Ok(Self::Local),
-            "cloudflare" => return Ok(Self::Cloudflare(None)),
-            _ => {}
-        }
-        if let Some(rest) = text.strip_prefix("https://") {
-            return match host(rest) {
-                Some(_) => Ok(Self::Url(text.to_owned())),
-                None => Err(format!("{forms}; got an https URL with no host")),
-            };
-        }
-        if let Some(rest) = text.strip_prefix("http://") {
-            return match host(rest) {
-                Some("localhost" | "127.0.0.1" | "[::1]") => Ok(Self::Url(text.to_owned())),
-                _ => Err(format!("{forms}; plain http only reaches this machine (localhost)")),
-            };
-        }
-        // A URL may carry credentials: never echo one.
         if text.contains("://") {
-            return Err(format!("{forms}; got another URL"));
+            validate_url(text)?;
+            return Ok(Self::Url(text.to_owned()));
         }
-        Err(format!("{forms}; got {text:?}"))
+        let (scheme, name) = match text.split_once(':') {
+            Some((scheme, name)) => (scheme, Some(name.to_owned())),
+            None => (text, None),
+        };
+        if !valid_scheme(scheme) {
+            return Err(
+                "GESTA_STATE needs local, a registered scheme[:NAME] or a service URL".into()
+            );
+        }
+        Ok(Self::named(scheme, name))
     }
+}
+
+fn validate_url(text: &str) -> Result<(), String> {
+    if let Some(rest) = text.strip_prefix("https://") {
+        return host(rest).map(|_| ()).ok_or_else(|| "invalid https state store host".into());
+    }
+    if let Some(rest) = text.strip_prefix("http://") {
+        return match host(rest) {
+            Some("localhost" | "127.0.0.1" | "[::1]") => Ok(()),
+            _ => Err("plain http only reaches this machine (localhost)".into()),
+        };
+    }
+    Err("a state store URL needs https or local http".into())
 }
 
 /// The host of a URL's remainder after `scheme://`, without its port.
@@ -99,13 +104,25 @@ fn host(rest: &str) -> Option<&str> {
 }
 
 impl StoreChoice {
-    /// How markers, errors and output name the store: `local`, `cloudflare`, `cloudflare:NAME`,
-    /// or "a remote store" for a URL, which may be private and is never printed.
+    /// A named default. The registered backend validates the name if this choice wins.
+    pub fn named(scheme: impl Into<String>, name: Option<String>) -> Self {
+        Self::Named { scheme: scheme.into(), name }
+    }
+
+    /// A service URL subject to the same restrictions as `--state`.
+    pub fn url(url: impl Into<String>) -> Result<Self, String> {
+        let url = url.into();
+        validate_url(&url)?;
+        Ok(Self::Url(url))
+    }
+
+    /// Name a validated choice for diagnostics and moved markers. Call this only after
+    /// [`SelectedStore::resolve`] or [`StoreBackend::validate`]. URLs are never printed.
     pub fn describe(&self) -> String {
         match self {
             Self::Local => "local".to_owned(),
-            Self::Cloudflare(None) => "cloudflare".to_owned(),
-            Self::Cloudflare(Some(name)) => format!("cloudflare:{name}"),
+            Self::Named { scheme, name: None } => scheme.clone(),
+            Self::Named { scheme, name: Some(name) } => format!("{scheme}:{name}"),
             Self::Url(_) => "a remote store".to_owned(),
         }
     }
@@ -121,14 +138,30 @@ pub trait StoreOpener {
     ) -> BoxFuture<'a, Result<Box<dyn DynStore>, Error>>;
 }
 
-impl StoreOpener for Box<dyn StoreOpener> {
-    fn open<'a>(
+/// One remote selector and its optional `state` commands. Resource providers are independent:
+/// installing a backend does not change the stack or the default store.
+pub trait StoreBackend: StoreOpener {
+    /// A lowercase scheme starting with a letter, then letters, digits or hyphens.
+    /// `url` handles explicit service URLs only. `local`, `http` and `https` are reserved.
+    fn scheme(&self) -> &'static str;
+
+    /// Validate without opening the store. For named choices, accepting the name certifies
+    /// that `scheme[:NAME]` is stable and safe to print and persist in moved markers.
+    /// Reject secrets and account identifiers without quoting them in errors.
+    fn validate(&self, choice: &StoreChoice) -> Result<(), String>;
+
+    /// Subcommands this scheme supports, without the leading `state`.
+    fn commands(&self) -> &'static [&'static str];
+
+    /// Run without opening a session. `args` starts with the subcommand, followed by its
+    /// arguments, including `--yes` but excluding `--state`, `--stage` and `--color`.
+    /// Open a store only if needed. Keep errors free of URLs and credentials.
+    fn command<'a>(
         &'a self,
         choice: &'a StoreChoice,
         secrets: &'a Secrets,
-    ) -> BoxFuture<'a, Result<Box<dyn DynStore>, Error>> {
-        self.as_ref().open(choice, secrets)
-    }
+        args: &'a [String],
+    ) -> BoxFuture<'a, Result<(), String>>;
 }
 
 /// The store a run chose. Build an [`Engine`](crate::Engine) over `&SelectedStore` and give the
@@ -137,7 +170,8 @@ impl StoreOpener for Box<dyn StoreOpener> {
 pub struct SelectedStore {
     local: PathBuf,
     default: StoreChoice,
-    opener: Option<Box<dyn StoreOpener>>,
+    backends: BTreeMap<&'static str, Box<dyn StoreBackend>>,
+    registration_error: Option<String>,
     chosen: OnceCell<(StoreChoice, Box<dyn DynStore>)>,
 }
 
@@ -148,7 +182,8 @@ impl SelectedStore {
         Self {
             local: local.into(),
             default: StoreChoice::Local,
-            opener: None,
+            backends: BTreeMap::new(),
+            registration_error: None,
             chosen: OnceCell::new(),
         }
     }
@@ -159,10 +194,87 @@ impl SelectedStore {
         self
     }
 
-    /// How to open every store but `local`. Without one, choosing another is an error.
-    pub fn opener(mut self, opener: impl StoreOpener + 'static) -> Self {
-        self.opener = Some(Box::new(opener));
+    /// Register a selector and its commands. A conflict invalidates the whole registry,
+    /// including runs that would otherwise choose local files.
+    pub fn backend(mut self, backend: impl StoreBackend + 'static) -> Self {
+        let scheme = backend.scheme();
+        let commands = backend.commands();
+        if scheme != "url" && !valid_scheme(scheme) {
+            self.registration_error = Some("invalid or reserved state store scheme".into());
+        } else if self.backends.contains_key(scheme) {
+            self.registration_error = Some(format!("duplicate state store scheme {scheme}"));
+        } else if let Some((_, command)) = commands.iter().enumerate().find(|&(i, command)| {
+            command.is_empty()
+                || command.starts_with('-')
+                || command.contains(char::is_whitespace)
+                || crate::cli::STATE_COMMANDS.contains(command)
+                || commands.iter().take(i).any(|earlier| earlier == command)
+        }) {
+            self.registration_error =
+                Some(format!("invalid or conflicting state command {command} for {scheme}"));
+        } else {
+            self.backends.insert(scheme, Box::new(backend));
+        }
         self
+    }
+
+    /// Check registration before loading any secret sources.
+    pub fn check(&self) -> Result<(), Error> {
+        match &self.registration_error {
+            Some(message) => Err(Error::Choice(message.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn handler(&self, choice: &StoreChoice) -> Result<Option<&dyn StoreBackend>, Error> {
+        self.check()?;
+        let scheme = match choice {
+            StoreChoice::Local => return Ok(None),
+            StoreChoice::Url(url) => {
+                validate_url(url).map_err(Error::Choice)?;
+                "url"
+            }
+            StoreChoice::Named { scheme, name } => {
+                if !valid_scheme(scheme)
+                    || name.as_deref().is_some_and(|n| {
+                        n.contains("://")
+                            || n.contains(char::is_whitespace)
+                            || n.contains(char::is_control)
+                    })
+                {
+                    return Err(Error::Choice("invalid named state store".into()));
+                }
+                scheme.as_str()
+            }
+        };
+        let backend = self.backends.get(scheme).ok_or_else(|| {
+            Error::Choice(
+                "this program has no backend registered for the selected state store".into(),
+            )
+        })?;
+        backend.validate(choice).map_err(Error::Choice)?;
+        Ok(Some(backend.as_ref()))
+    }
+
+    pub(crate) fn supports(&self, args: &[String]) -> bool {
+        args.first().is_some_and(|command| {
+            self.backends.values().any(|backend| backend.commands().contains(&command.as_str()))
+        })
+    }
+
+    pub(crate) async fn command(
+        &self,
+        choice: &StoreChoice,
+        secrets: &Secrets,
+        args: &[String],
+    ) -> Result<(), Error> {
+        let command =
+            args.first().ok_or_else(|| Error::Choice("missing state command".into()))?.as_str();
+        let backend =
+            self.handler(choice)?.filter(|b| b.commands().contains(&command)).ok_or_else(|| {
+                Error::Choice(format!("state {command} is not supported for {}", choice.describe()))
+            })?;
+        backend.command(choice, secrets, args).await.map_err(Error::Choice)
     }
 
     /// What `flag` (`--state`) names, else `GESTA_STATE` as `lookup` finds it, else the
@@ -172,14 +284,16 @@ impl SelectedStore {
         flag: Option<&str>,
         lookup: impl Fn(&str) -> Result<Option<String>, SecretError>,
     ) -> Result<StoreChoice, Error> {
-        let named = match flag {
-            Some(flag) => Some(flag.to_owned()),
-            None => lookup(STATE_CHOICE)?,
+        self.check()?;
+        let choice = match flag {
+            Some(text) => text.parse().map_err(Error::Choice)?,
+            None => match lookup(STATE_CHOICE)? {
+                Some(text) => text.parse().map_err(Error::Choice)?,
+                None => self.default.clone(),
+            },
         };
-        match named {
-            Some(text) => text.parse().map_err(Error::Choice),
-            None => Ok(self.default.clone()),
-        }
+        self.handler(&choice)?;
+        Ok(choice)
     }
 
     /// Open the store `choice` names.
@@ -188,13 +302,9 @@ impl SelectedStore {
         choice: &StoreChoice,
         secrets: &Secrets,
     ) -> Result<Box<dyn DynStore>, Error> {
-        match (choice, &self.opener) {
-            (StoreChoice::Local, _) => Ok(Box::new(LocalFileStore::new(&self.local))),
-            (_, Some(opener)) => opener.open(choice, secrets).await,
-            (_, None) => Err(Error::Choice(format!(
-                "this program opens only local state; it cannot open {}",
-                choice.describe()
-            ))),
+        match self.handler(choice)? {
+            None => Ok(Box::new(LocalFileStore::new(&self.local))),
+            Some(backend) => backend.open(choice, secrets).await,
         }
     }
 

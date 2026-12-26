@@ -33,7 +33,7 @@ pub struct Migrated {
 }
 
 /// Move `stage` from `source`, named `from`, to `target`, named `to`. The names are what a run
-/// sets `GESTA_STATE` to (`local`, `cloudflare:NAME`), and what the markers say.
+/// sets `GESTA_STATE` to (`local`, `scheme:NAME`), and what the markers say.
 pub async fn migrate<A: StateStore, B: StateStore>(
     source: &A,
     from: &str,
