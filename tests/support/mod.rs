@@ -18,8 +18,8 @@ use std::task::{Context, Poll};
 use gesta_iac::seal::{Key, StateKey};
 use gesta_iac::{
     Cx, Diff, Engine, Error, Evidence, Input, Listed, Lock, MemoryStore, Nuking, Observed, Owner,
-    Plan, Prior, Provider, ProviderError, Providers, Report, Resource, ResourceState, Scope, Stack,
-    StageId, StateStore, Status, StoreError,
+    Plan, Preflight, Prior, Provider, ProviderError, Providers, Report, Resource, ResourceState,
+    Scope, Stack, StageId, StateStore, Status, StoreError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -140,8 +140,12 @@ pub enum When {
     After,
 }
 
+type Refusal<R> = Cell<Option<fn(&Preflight<'_, R>) -> bool>>;
+
 #[derive(Debug, Default)]
 pub struct Cloud {
+    pub refuse_bucket: Refusal<Bucket>,
+    pub refuse_function: Refusal<Function>,
     pub buckets: RefCell<BTreeMap<String, CloudBucket>>,
     pub functions: RefCell<BTreeMap<String, CloudFunction>>,
     pub triggers: RefCell<BTreeMap<String, CloudTrigger>>,
@@ -282,6 +286,14 @@ fn bucket_attrs(id: &str, bucket: &CloudBucket) -> BucketAttrs {
 
 impl Provider<Bucket> for Buckets {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "name", "url"];
+
+    fn preflight(&self, view: &Preflight<'_, Bucket>) -> Option<String> {
+        self.0
+            .refuse_bucket
+            .get()
+            .is_some_and(|refuse| refuse(view))
+            .then(|| "bucket policy".into())
+    }
 
     /// Buckets whose marker names the stage, and unmarked ones under a name of its shape. A
     /// marker naming another stage wins over the name.
@@ -468,6 +480,14 @@ fn function_attrs(id: &str, function: &CloudFunction) -> FunctionAttrs {
 impl Provider<Function> for Functions {
     const STABLE_ATTRS: &'static [&'static str] = &["id", "name"];
     const NUKE_RANK: Option<u8> = Some(1);
+
+    fn preflight(&self, view: &Preflight<'_, Function>) -> Option<String> {
+        self.0
+            .refuse_function
+            .get()
+            .is_some_and(|refuse| refuse(view))
+            .then(|| "function policy".into())
+    }
 
     /// Functions under a name of the stage's shape: they carry no marker.
     async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<Function>>, ProviderError> {
