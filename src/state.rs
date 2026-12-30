@@ -906,6 +906,7 @@ impl LocalFileStore {
     /// Existing two-name layout. Refuse a different project before touching the filesystem.
     pub fn stage_dir(&self, stage: &StageAddress) -> Result<PathBuf, StoreError> {
         stage.require_default()?;
+        crate::registry::check_legacy(&self.root)?;
         Ok(self.root.join(stage.stack_name()).join(stage.stage()))
     }
 
@@ -913,7 +914,7 @@ impl LocalFileStore {
         dir.join(format!("{}.json", fqn.replace('/', ".")))
     }
 
-    fn ensure_dir(dir: &Path) -> Result<(), StoreError> {
+    pub(crate) fn ensure_dir(dir: &Path) -> Result<(), StoreError> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -921,7 +922,18 @@ impl LocalFileStore {
         builder.create(dir).map_err(|e| io_error(dir, &e))
     }
 
-    fn create_private(path: &Path) -> io::Result<fs::File> {
+    fn ensure_stage_dir(&self, dir: &Path) -> Result<(), StoreError> {
+        if dir.is_dir() {
+            return Ok(());
+        }
+        // Serialize the first legacy directory with bootstrap. Either makes the root
+        // ineligible for the other layout before releasing the same lock.
+        Self::ensure_dir(&self.root)?;
+        let _lock = crate::registry::legacy_lock(&self.root)?;
+        Self::ensure_dir(dir)
+    }
+
+    pub(crate) fn create_private(path: &Path) -> io::Result<fs::File> {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -939,8 +951,8 @@ impl LocalFileStore {
     }
 
     /// Write `bytes` to `path` through a synced temporary file.
-    fn replace(stage_dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
-        Self::ensure_dir(stage_dir)?;
+    fn replace(&self, stage_dir: &Path, path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+        self.ensure_stage_dir(stage_dir)?;
         let tmp = path.with_extension("json.tmp");
         // A leftover temporary file from a crashed write is safe to replace.
         let _ = fs::remove_file(&tmp);
@@ -953,7 +965,7 @@ impl LocalFileStore {
 impl StateStore for LocalFileStore {
     async fn lock(&self, stage: &StageAddress, holder: &str) -> Result<Lock<'_>, StoreError> {
         let dir = self.stage_dir(stage)?;
-        Self::ensure_dir(&dir)?;
+        self.ensure_stage_dir(&dir)?;
         let path = dir.join(LOCK_FILE);
         match Self::create_private(&path) {
             Ok(mut file) => {
@@ -996,7 +1008,7 @@ impl StateStore for LocalFileStore {
 
     async fn put(&self, stage: &StageAddress, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         let dir = self.stage_dir(stage)?;
-        Self::replace(&dir, &Self::row_file(&dir, fqn), row)
+        self.replace(&dir, &Self::row_file(&dir, fqn), row)
     }
 
     async fn delete(&self, stage: &StageAddress, fqn: &str) -> Result<(), StoreError> {
@@ -1014,7 +1026,7 @@ impl StateStore for LocalFileStore {
 
     async fn put_keyring(&self, stage: &StageAddress, keyring: &[u8]) -> Result<(), StoreError> {
         let dir = self.stage_dir(stage)?;
-        Self::replace(&dir, &dir.join(KEYRING_FILE), keyring)
+        self.replace(&dir, &dir.join(KEYRING_FILE), keyring)
     }
 
     async fn outputs(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
@@ -1023,7 +1035,7 @@ impl StateStore for LocalFileStore {
 
     async fn put_outputs(&self, stage: &StageAddress, record: &[u8]) -> Result<(), StoreError> {
         let dir = self.stage_dir(stage)?;
-        Self::replace(&dir, &dir.join(OUTPUTS_FILE), record)
+        self.replace(&dir, &dir.join(OUTPUTS_FILE), record)
     }
 
     async fn delete_outputs(&self, stage: &StageAddress) -> Result<(), StoreError> {
@@ -1050,7 +1062,7 @@ impl StateStore for LocalFileStore {
         let dir = self.stage_dir(stage)?;
         let path = dir.join(MOVED_FILE);
         match to {
-            Some(to) => Self::replace(&dir, &path, to.as_bytes()),
+            Some(to) => self.replace(&dir, &path, to.as_bytes()),
             None => match fs::remove_file(&path) {
                 Ok(()) => Ok(()),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

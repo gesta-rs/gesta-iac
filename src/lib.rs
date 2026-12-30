@@ -82,6 +82,7 @@ pub mod oidc;
 mod outputs;
 mod plan;
 pub mod record;
+pub mod registry;
 pub mod reservation;
 mod resource;
 pub mod seal;
