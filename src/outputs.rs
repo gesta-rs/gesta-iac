@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
+use crate::StageAddress;
 use crate::input::{Input, Reference, pick, references};
-use crate::names::StageId;
 use crate::seal::{KeyWrapper, Keyring, OpenKeyring, SealError};
 use crate::secret::{SECRET_KEY, Secret, secret_in};
 use crate::state::{Codec, OUTPUTS_NAME, StateStore, StoreError};
@@ -104,7 +104,7 @@ impl StackRef {
 
     /// The output at `path`: its name, then keys and array indices inside its value, joined by
     /// `.` (`"url"`, `"routes.0"`). Read a secret output as an `Input<Secret>`; it arrives as a
-    /// [`Secret`] named `stack/stage:name`. Plans refuse a secret read as anything else, and a
+    /// [`Secret`] named `project/stack/stage:name`. Plans refuse a secret read as anything else, and a
     /// plain value read as a `Secret`.
     pub fn output<T: 'static>(&self, path: &str) -> Input<T> {
         Input::Ref(Reference {
@@ -124,7 +124,7 @@ pub(crate) fn is_external(reference: &Reference) -> bool {
 /// A stage a plan read outputs from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Read {
-    /// `stack/stage`.
+    /// The resolved `project/stack/stage` address.
     pub stage: String,
     /// When its outputs record was written, in milliseconds since the Unix epoch.
     pub deployed_at_ms: u64,
@@ -182,7 +182,7 @@ async fn read_stage<S: StateStore>(
     let name = fqn.strip_prefix('@').unwrap_or(fqn);
     let stage = name
         .split_once('/')
-        .and_then(|(stack, stage)| StageId::new(stack, stage).ok())
+        .and_then(|(stack, stage)| StageAddress::in_default(stack, stage).ok())
         .ok_or_else(|| vec![format!("{name:?} is not a stage (write it as stack/stage)")])?;
     let one = |message: String| vec![message];
     // A stage marked as moved is read where it went, never here.
@@ -244,7 +244,7 @@ async fn read_stage<S: StateStore>(
 
 /// The value `reference` reads from `record`, and whether it is a secret.
 fn resolve(
-    stage: &StageId,
+    stage: &StageAddress,
     record: &Record,
     reference: &Reference,
 ) -> Result<(Json, bool), String> {

@@ -15,8 +15,8 @@ use futures_util::future::LocalBoxFuture;
 use futures_util::stream::FuturesUnordered;
 use serde_json::Value as Json;
 
+use crate::StageAddress;
 use crate::input::{pick, resolve};
-use crate::names::StageId;
 use crate::plan::{
     Action, Decision, Finding, Plan, action_of, decide, details_basis, recorded_value,
 };
@@ -204,7 +204,7 @@ struct Run<'a, S> {
     store: &'a S,
     codec: &'a Codec,
     providers: &'a Providers,
-    stage: &'a StageId,
+    stage: &'a StageAddress,
     new_id: &'a dyn Fn(&str) -> String,
     declared: BTreeMap<&'a str, &'a Declared>,
     /// What the plan read from other stages' outputs.
@@ -232,7 +232,7 @@ impl<S: StateStore> Run<'_, S> {
     /// how far the call may take over what it finds under the resource's name.
     fn cx(&self, fqn: &str, instance_id: &str, fresh: bool, adopt: Adopt) -> Cx {
         Cx {
-            stack: self.stage.stack().to_owned(),
+            stack: self.stage.stack_name().to_owned(),
             stage: self.stage.stage().to_owned(),
             fqn: fqn.to_owned(),
             instance_id: instance_id.to_owned(),

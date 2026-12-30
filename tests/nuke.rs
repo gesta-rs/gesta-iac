@@ -5,20 +5,20 @@
 mod support;
 
 use gesta_iac::{
-    Engine, Evidence, MemoryStore, Nuke, NukeOptions, NukeReport, Stack, StageId, StateStore,
+    Engine, Evidence, MemoryStore, Nuke, NukeOptions, NukeReport, Stack, StageAddress, StateStore,
 };
 use pollster::FutureExt as _;
 use support::*;
 
 /// A stage whose names do not share app/test's prefix.
-fn staging() -> StageId {
-    StageId::new("app", "staging").unwrap()
+fn staging() -> StageAddress {
+    StageAddress::in_default("app", "staging").unwrap()
 }
 
 /// Plan a nuke of `stage` with `engine`, and delete if `yes`.
 fn nuke_with<T: StateStore>(
     engine: &Engine<T>,
-    stage: &StageId,
+    stage: &StageAddress,
     yes: bool,
 ) -> (Nuke, Option<NukeReport>) {
     nuke_opts(engine, stage, NukeOptions::default(), yes)
@@ -26,7 +26,7 @@ fn nuke_with<T: StateStore>(
 
 fn nuke_opts<T: StateStore>(
     engine: &Engine<T>,
-    stage: &StageId,
+    stage: &StageAddress,
     options: NukeOptions,
     yes: bool,
 ) -> (Nuke, Option<NukeReport>) {
@@ -45,7 +45,7 @@ fn nuke(world: &World, yes: bool) -> (Nuke, Option<NukeReport>) {
 }
 
 /// Deploy `program` to `stage` on `world`.
-fn deploy_to(world: &World, stage: &StageId, program: &dyn Fn(&mut Stack)) {
+fn deploy_to(world: &World, stage: &StageAddress, program: &dyn Fn(&mut Stack)) {
     let engine = world.engine();
     let report = async {
         let session = engine.open(stage).await.unwrap();
@@ -85,7 +85,7 @@ fn a_dry_run_lists_what_the_stage_made_and_changes_nothing() {
 
     let (nuke, _) = nuke(&world, false);
     let rendered = nuke.to_string();
-    assert!(rendered.starts_with("Nuke for app/test (state: 3 rows):\n"), "{rendered}");
+    assert!(rendered.starts_with("Nuke for default/app/test (state: 3 rows):\n"), "{rendered}");
     assert_eq!(
         lines(&nuke),
         [
@@ -134,7 +134,7 @@ fn nuke_deletes_by_rank_and_removes_the_rows_it_emptied() {
     // Nothing is left to find.
     let (again, _) = nuke(&world, false);
     assert_eq!(again.deletes(), 0);
-    assert_eq!(again.to_string(), "Nothing found for app/test.\n");
+    assert_eq!(again.to_string(), "Nothing found for default/app/test.\n");
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn without_state_what_the_markers_and_name_shapes_show_is_deleted() {
     world.take_log();
 
     let (nuke, report) = nuke_with(&engine, &stage(), true);
-    assert!(nuke.to_string().starts_with("Nuke for app/test (no state):\n"), "{nuke}");
+    assert!(nuke.to_string().starts_with("Nuke for default/app/test (no state):\n"), "{nuke}");
     assert_eq!(
         lines(&nuke),
         [

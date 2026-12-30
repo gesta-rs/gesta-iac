@@ -7,9 +7,9 @@ use std::fmt;
 use futures_util::{StreamExt as _, stream};
 use serde_json::Value as Json;
 
-use crate::names::StageId;
+use crate::StageAddress;
 use crate::plan::Action;
-use crate::resource::{Adopt, Cx, Evidence, Observed, Owner, Preflight, Providers, Scope};
+use crate::resource::{Adopt, Cx, DiscoveryScope, Evidence, Observed, Owner, Preflight, Providers};
 use crate::state::{Removal, ResourceState};
 use crate::style::{Role, Styles};
 
@@ -25,7 +25,7 @@ pub struct NukeOptions {
 /// [`Session::nuke`](crate::Session::nuke).
 #[derive(Debug)]
 pub struct Nuke {
-    pub(crate) stage: StageId,
+    pub(crate) stage: StageAddress,
     /// Rows the stage's state held when planned.
     pub(crate) rows: Vec<ResourceState>,
     pub(crate) entries: Vec<Entry>,
@@ -245,13 +245,16 @@ fn held(rows: &[ResourceState]) -> Vec<Held<'_>> {
 /// Find what `stage` made: listed by every provider, and read for every row of `rows`.
 pub(crate) async fn plan(
     providers: &Providers,
-    stage: &StageId,
+    stage: &StageAddress,
     rows: Vec<ResourceState>,
     options: NukeOptions,
     concurrency: usize,
 ) -> Result<Nuke, Vec<String>> {
-    let scope =
-        Scope { stack: stage.stack(), stage: stage.stage(), empty_buckets: options.empty_buckets };
+    let scope = DiscoveryScope {
+        stack: stage.stack_name(),
+        stage: stage.stage(),
+        empty_buckets: options.empty_buckets,
+    };
     let mut errors = Vec::new();
     let mut entries: Vec<Entry> = Vec::new();
     let mut by_identity: BTreeMap<String, usize> = BTreeMap::new();
@@ -441,9 +444,9 @@ pub(crate) async fn plan(
 }
 
 /// The context for one found resource: a row's copy, or (`fqn` its name) one only listed.
-fn cx(stage: &StageId, fqn: &str, instance_id: &str) -> Cx {
+fn cx(stage: &StageAddress, fqn: &str, instance_id: &str) -> Cx {
     Cx {
-        stack: stage.stack().to_owned(),
+        stack: stage.stack_name().to_owned(),
         stage: stage.stage().to_owned(),
         fqn: fqn.to_owned(),
         instance_id: instance_id.to_owned(),

@@ -7,7 +7,7 @@ use futures_util::StreamExt;
 use futures_util::stream;
 use serde_json::Value as Json;
 
-use crate::names::StageId;
+use crate::StageAddress;
 use crate::resource::{Adopt, Cx, Observed, Owner, Providers};
 use crate::state::{ResourceState, Status};
 use crate::style::{Role, Styles};
@@ -15,7 +15,7 @@ use crate::style::{Role, Styles};
 /// What [`Engine::drift`](crate::Engine::drift) found, one entry per row, by id.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Drift {
-    pub stage: StageId,
+    pub stage: StageAddress,
     pub rows: Vec<RowDrift>,
 }
 
@@ -242,7 +242,7 @@ fn walk(
 /// Read every row and judge it, `concurrency` reads at a time.
 pub(crate) async fn drift(
     providers: &Providers,
-    stage: &StageId,
+    stage: &StageAddress,
     rows: Vec<ResourceState>,
     concurrency: usize,
 ) -> Drift {
@@ -259,7 +259,7 @@ pub(crate) async fn drift(
 
 async fn judge(
     providers: &Providers,
-    stage: &StageId,
+    stage: &StageAddress,
     row: &ResourceState,
 ) -> (Verdict, Vec<String>) {
     if !settled(row) {
@@ -287,9 +287,9 @@ async fn judge(
 }
 
 /// The context for reading a row's current copy.
-pub(crate) fn read_cx(stage: &StageId, row: &ResourceState) -> Cx {
+pub(crate) fn read_cx(stage: &StageAddress, row: &ResourceState) -> Cx {
     Cx {
-        stack: stage.stack().to_owned(),
+        stack: stage.stack_name().to_owned(),
         stage: stage.stage().to_owned(),
         fqn: row.fqn.clone(),
         instance_id: row.instance_id.clone(),

@@ -11,8 +11,8 @@ use std::pin::Pin;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use crate::names::StageId;
 use crate::seal::{SealError, Sealer};
+use crate::{StageAddress, StageBinding};
 
 /// The row format this version writes. Rows from a newer format are refused, not misread.
 ///
@@ -147,6 +147,10 @@ impl ResourceState {
 /// A store failed. The engine stops at once: it cannot go on without recording progress.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StoreError {
+    #[error("the legacy state protocol cannot address {stage} outside the default project")]
+    UnsupportedProject { stage: String },
+    #[error("the store returned a binding for a different address than {stage}")]
+    BindingMismatch { stage: String },
     #[error("{stage} is locked by {holder} (at {at}); if that run is no longer running, unlock it")]
     Locked { stage: String, holder: String, at: String },
     #[error("state I/O failed at {at}: {message}")]
@@ -175,6 +179,17 @@ pub enum StoreError {
     /// `a remote store` for a URL).
     #[error("{stage} moved to {to}; {}", moved_hint(.to))]
     Moved { stage: String, to: String },
+}
+
+impl StageAddress {
+    /// Refuse to drop the project when calling a two-name store or provider.
+    pub fn require_default(&self) -> Result<(), StoreError> {
+        if self.project() == "default" {
+            Ok(())
+        } else {
+            Err(StoreError::UnsupportedProject { stage: self.to_string() })
+        }
+    }
 }
 
 pub(crate) fn moved_hint(to: &str) -> String {
@@ -341,6 +356,7 @@ pub type Close<'a> =
 /// Releases a stage's lock when dropped, or when [closed](Lock::close).
 #[must_use = "the lock is released as soon as this is dropped"]
 pub struct Lock<'a> {
+    binding: Option<StageBinding>,
     release: Option<Box<dyn FnOnce() + 'a>>,
     close: Option<Close<'a>>,
 }
@@ -348,7 +364,25 @@ pub struct Lock<'a> {
 impl<'a> Lock<'a> {
     /// A lock that `release` ends, when it is dropped or closed.
     pub fn new(release: impl FnOnce() + 'a) -> Self {
-        Self { release: Some(Box::new(release)), close: None }
+        Self { binding: None, release: Some(Box::new(release)), close: None }
+    }
+
+    /// Attach the store's authenticated resolution to this acquisition. A legacy lock
+    /// has no binding; never derive one from names or the store URL.
+    pub fn with_binding(mut self, binding: StageBinding) -> Self {
+        self.binding = Some(binding);
+        self
+    }
+
+    pub(crate) fn for_address(self, stage: &StageAddress) -> Result<Self, StoreError> {
+        if self.binding.as_ref().is_some_and(|binding| binding.address() != stage) {
+            return Err(StoreError::BindingMismatch { stage: stage.to_string() });
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn binding(&self) -> Option<&StageBinding> {
+        self.binding.as_ref()
     }
 
     /// A lock whose orderly release is a request (a remote lease): [`Lock::close`] runs `close`
@@ -378,6 +412,29 @@ impl<'a> Lock<'a> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn a_misdirected_binding_releases_the_lock_before_any_state_access() {
+    let released = std::cell::Cell::new(false);
+    let binding = serde_json::from_str::<StageBinding>(
+        r#"{
+        "address":"default/payments/prod","binding_generation":2,
+        "locator":"stage:00000000000000000000000000000005",
+        "project":"00000000000000000000000000000003","registered_at":3,
+        "stack":"00000000000000000000000000000004","stage":"00000000000000000000000000000005",
+        "store":"00000000000000000000000000000001"
+    }"#,
+    )
+    .unwrap();
+    let lock = Lock::new(|| released.set(true)).with_binding(binding.clone());
+    let lock = lock.for_address(binding.address()).unwrap();
+    assert_eq!(lock.binding(), Some(&binding));
+    assert!(!released.get());
+    let wrong = StageAddress::in_default("archive", "prod").unwrap();
+    assert!(matches!(lock.for_address(&wrong), Err(StoreError::BindingMismatch { .. })));
+    assert!(released.get());
+}
+
 impl Drop for Lock<'_> {
     fn drop(&mut self) {
         if let Some(release) = self.release.take() {
@@ -400,64 +457,75 @@ pub trait StateStore {
     /// Take the stage's lock, or fail with [`StoreError::Locked`] naming its holder.
     fn lock(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         holder: &str,
     ) -> impl Future<Output = Result<Lock<'_>, StoreError>>;
     /// Every row of the stage, by fqn, as stored.
     fn list(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
     ) -> impl Future<Output = Result<BTreeMap<String, Vec<u8>>, StoreError>>;
     /// Write a row durably before returning.
     fn put(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         fqn: &str,
         row: &[u8],
     ) -> impl Future<Output = Result<(), StoreError>>;
     /// Remove a row; removing a missing row succeeds.
-    fn delete(&self, stage: &StageId, fqn: &str) -> impl Future<Output = Result<(), StoreError>>;
+    fn delete(
+        &self,
+        stage: &StageAddress,
+        fqn: &str,
+    ) -> impl Future<Output = Result<(), StoreError>>;
     /// The stage's keyring, if its state is sealed (or being sealed).
-    fn keyring(&self, stage: &StageId)
-    -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>>;
+    fn keyring(
+        &self,
+        stage: &StageAddress,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>>;
     /// Write the stage's keyring durably before returning.
     fn put_keyring(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         keyring: &[u8],
     ) -> impl Future<Output = Result<(), StoreError>>;
     /// The stage's outputs record, as stored: written after a deploy whose every step
     /// succeeded, read by other stages' references.
-    fn outputs(&self, stage: &StageId)
-    -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>>;
+    fn outputs(
+        &self,
+        stage: &StageAddress,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, StoreError>>;
     /// Write the stage's outputs record durably before returning.
     fn put_outputs(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         record: &[u8],
     ) -> impl Future<Output = Result<(), StoreError>>;
     /// Remove the stage's outputs record; removing a missing one succeeds.
-    fn delete_outputs(&self, stage: &StageId) -> impl Future<Output = Result<(), StoreError>>;
+    fn delete_outputs(&self, stage: &StageAddress) -> impl Future<Output = Result<(), StoreError>>;
     /// Remove a lock left by a run that is no longer running, or break a remote lease. Returns
     /// the holder it removed, if there was one.
     fn force_unlock(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
     ) -> impl Future<Output = Result<Option<String>, StoreError>>;
     /// The store the stage moved to (`state migrate`), if it moved. Sessions refuse a moved
     /// stage with [`StoreError::Moved`]; a lock can still be taken, so a migrate can move it back.
-    fn moved(&self, stage: &StageId) -> impl Future<Output = Result<Option<String>, StoreError>>;
+    fn moved(
+        &self,
+        stage: &StageAddress,
+    ) -> impl Future<Output = Result<Option<String>, StoreError>>;
     /// Set the stage's moved marker, or clear it with `None`, under the lock.
     fn set_moved(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         to: Option<&str>,
     ) -> impl Future<Output = Result<(), StoreError>>;
     /// Log that `state migrate` copied the stage in from `from`: its version log starts there,
     /// so a restore cannot reach back past it. A store that keeps no log does nothing.
     fn migrated(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         from: &str,
     ) -> impl Future<Output = Result<(), StoreError>> {
         let _ = (stage, from);
@@ -467,7 +535,7 @@ pub trait StateStore {
     /// newest first. `Ok(None)` for a store that keeps no log.
     fn history(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         before: Option<u64>,
         limit: usize,
     ) -> impl Future<Output = Result<Option<History>, StoreError>> {
@@ -478,7 +546,7 @@ pub trait StateStore {
     /// data-key rotation seal the log again too.
     fn reseal_entry(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         seq: u64,
         bytes: &[u8],
     ) -> impl Future<Output = Result<(), StoreError>> {
@@ -489,48 +557,48 @@ pub trait StateStore {
 }
 
 impl<S: StateStore> StateStore for &S {
-    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+    async fn lock(&self, stage: &StageAddress, holder: &str) -> Result<Lock<'_>, StoreError> {
         (**self).lock(stage, holder).await
     }
-    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+    async fn list(&self, stage: &StageAddress) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         (**self).list(stage).await
     }
-    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+    async fn put(&self, stage: &StageAddress, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         (**self).put(stage, fqn, row).await
     }
-    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+    async fn delete(&self, stage: &StageAddress, fqn: &str) -> Result<(), StoreError> {
         (**self).delete(stage, fqn).await
     }
-    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn keyring(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         (**self).keyring(stage).await
     }
-    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+    async fn put_keyring(&self, stage: &StageAddress, keyring: &[u8]) -> Result<(), StoreError> {
         (**self).put_keyring(stage, keyring).await
     }
-    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn outputs(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         (**self).outputs(stage).await
     }
-    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
+    async fn put_outputs(&self, stage: &StageAddress, record: &[u8]) -> Result<(), StoreError> {
         (**self).put_outputs(stage, record).await
     }
-    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
+    async fn delete_outputs(&self, stage: &StageAddress) -> Result<(), StoreError> {
         (**self).delete_outputs(stage).await
     }
-    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn force_unlock(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         (**self).force_unlock(stage).await
     }
-    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn moved(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         (**self).moved(stage).await
     }
-    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
+    async fn set_moved(&self, stage: &StageAddress, to: Option<&str>) -> Result<(), StoreError> {
         (**self).set_moved(stage, to).await
     }
-    async fn migrated(&self, stage: &StageId, from: &str) -> Result<(), StoreError> {
+    async fn migrated(&self, stage: &StageAddress, from: &str) -> Result<(), StoreError> {
         (**self).migrated(stage, from).await
     }
     async fn history(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         before: Option<u64>,
         limit: usize,
     ) -> Result<Option<History>, StoreError> {
@@ -538,7 +606,7 @@ impl<S: StateStore> StateStore for &S {
     }
     async fn reseal_entry(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         seq: u64,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
@@ -549,12 +617,12 @@ impl<S: StateStore> StateStore for &S {
 /// How a session turns rows into what a store keeps, and back: JSON, or JSON sealed with the
 /// stage's data key.
 pub(crate) struct Codec {
-    stage: StageId,
+    stage: StageAddress,
     sealer: Option<Sealer>,
 }
 
 impl Codec {
-    pub(crate) fn new(stage: &StageId, sealer: Option<Sealer>) -> Self {
+    pub(crate) fn new(stage: &StageAddress, sealer: Option<Sealer>) -> Self {
         Self { stage: stage.clone(), sealer }
     }
 
@@ -562,7 +630,7 @@ impl Codec {
         format!("{} row {fqn}", self.stage)
     }
 
-    pub(crate) fn stage(&self) -> &StageId {
+    pub(crate) fn stage(&self) -> &StageAddress {
         &self.stage
     }
 
@@ -650,14 +718,14 @@ fn is_sealed(stored: &[u8]) -> bool {
 /// Rows in memory, for tests. It keeps a version log like a remote store's, never pruned.
 #[derive(Debug, Default)]
 pub struct MemoryStore {
-    rows: RefCell<BTreeMap<StageId, BTreeMap<String, Vec<u8>>>>,
-    keyrings: RefCell<BTreeMap<StageId, Vec<u8>>>,
-    outputs: RefCell<BTreeMap<StageId, Vec<u8>>>,
-    locks: RefCell<BTreeMap<StageId, String>>,
-    logs: RefCell<BTreeMap<StageId, Vec<Entry>>>,
-    moved: RefCell<BTreeMap<StageId, String>>,
+    rows: RefCell<BTreeMap<StageAddress, BTreeMap<String, Vec<u8>>>>,
+    keyrings: RefCell<BTreeMap<StageAddress, Vec<u8>>>,
+    outputs: RefCell<BTreeMap<StageAddress, Vec<u8>>>,
+    locks: RefCell<BTreeMap<StageAddress, String>>,
+    logs: RefCell<BTreeMap<StageAddress, Vec<Entry>>>,
+    moved: RefCell<BTreeMap<StageAddress, String>>,
     /// The seq of each stage's latest `migrated` entry: a restore cannot reach back past it.
-    floors: RefCell<BTreeMap<StageId, u64>>,
+    floors: RefCell<BTreeMap<StageAddress, u64>>,
     /// The log's clock, which never steps back.
     log_at: Cell<u64>,
 }
@@ -667,7 +735,7 @@ impl MemoryStore {
         Self::default()
     }
 
-    fn log(&self, stage: &StageId, op: Op, fqn: &str, bytes: Option<Vec<u8>>) -> u64 {
+    fn log(&self, stage: &StageAddress, op: Op, fqn: &str, bytes: Option<Vec<u8>>) -> u64 {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -683,7 +751,7 @@ impl MemoryStore {
 }
 
 impl StateStore for MemoryStore {
-    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+    async fn lock(&self, stage: &StageAddress, holder: &str) -> Result<Lock<'_>, StoreError> {
         if let Some(current) = self.locks.borrow().get(stage) {
             return Err(StoreError::Locked {
                 stage: stage.to_string(),
@@ -698,11 +766,11 @@ impl StateStore for MemoryStore {
         }))
     }
 
-    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+    async fn list(&self, stage: &StageAddress) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         Ok(self.rows.borrow().get(stage).cloned().unwrap_or_default())
     }
 
-    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+    async fn put(&self, stage: &StageAddress, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.rows
             .borrow_mut()
             .entry(stage.clone())
@@ -712,7 +780,7 @@ impl StateStore for MemoryStore {
         Ok(())
     }
 
-    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+    async fn delete(&self, stage: &StageAddress, fqn: &str) -> Result<(), StoreError> {
         if let Some(rows) = self.rows.borrow_mut().get_mut(stage) {
             rows.remove(fqn);
         }
@@ -720,42 +788,42 @@ impl StateStore for MemoryStore {
         Ok(())
     }
 
-    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn keyring(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.keyrings.borrow().get(stage).cloned())
     }
 
-    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+    async fn put_keyring(&self, stage: &StageAddress, keyring: &[u8]) -> Result<(), StoreError> {
         self.keyrings.borrow_mut().insert(stage.clone(), keyring.to_vec());
         let summary = KeyringSummary::of(keyring).and_then(|s| serde_json::to_vec(&s).ok());
         self.log(stage, Op::Keyring, KEYRING_NAME, summary);
         Ok(())
     }
 
-    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn outputs(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.outputs.borrow().get(stage).cloned())
     }
 
-    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
+    async fn put_outputs(&self, stage: &StageAddress, record: &[u8]) -> Result<(), StoreError> {
         self.outputs.borrow_mut().insert(stage.clone(), record.to_vec());
         self.log(stage, Op::Outputs, OUTPUTS_NAME, Some(record.to_vec()));
         Ok(())
     }
 
-    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
+    async fn delete_outputs(&self, stage: &StageAddress) -> Result<(), StoreError> {
         self.outputs.borrow_mut().remove(stage);
         self.log(stage, Op::DeleteOutputs, OUTPUTS_NAME, None);
         Ok(())
     }
 
-    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn force_unlock(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         Ok(self.locks.borrow_mut().remove(stage))
     }
 
-    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn moved(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         Ok(self.moved.borrow().get(stage).cloned())
     }
 
-    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
+    async fn set_moved(&self, stage: &StageAddress, to: Option<&str>) -> Result<(), StoreError> {
         match to {
             Some(to) => self.moved.borrow_mut().insert(stage.clone(), to.to_owned()),
             None => self.moved.borrow_mut().remove(stage),
@@ -764,7 +832,7 @@ impl StateStore for MemoryStore {
         Ok(())
     }
 
-    async fn migrated(&self, stage: &StageId, from: &str) -> Result<(), StoreError> {
+    async fn migrated(&self, stage: &StageAddress, from: &str) -> Result<(), StoreError> {
         let seq = self.log(stage, Op::Migrated, "", Some(from.as_bytes().to_vec()));
         self.floors.borrow_mut().insert(stage.clone(), seq);
         Ok(())
@@ -772,7 +840,7 @@ impl StateStore for MemoryStore {
 
     async fn history(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         before: Option<u64>,
         limit: usize,
     ) -> Result<Option<History>, StoreError> {
@@ -790,7 +858,7 @@ impl StateStore for MemoryStore {
 
     async fn reseal_entry(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         seq: u64,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
@@ -835,12 +903,14 @@ impl LocalFileStore {
         Self { root: root.into() }
     }
 
-    pub fn stage_dir(&self, stage: &StageId) -> PathBuf {
-        self.root.join(stage.stack()).join(stage.stage())
+    /// Existing two-name layout. Refuse a different project before touching the filesystem.
+    pub fn stage_dir(&self, stage: &StageAddress) -> Result<PathBuf, StoreError> {
+        stage.require_default()?;
+        Ok(self.root.join(stage.stack_name()).join(stage.stage()))
     }
 
-    fn row_file(&self, stage: &StageId, fqn: &str) -> PathBuf {
-        self.stage_dir(stage).join(format!("{}.json", fqn.replace('/', ".")))
+    fn row_file(dir: &Path, fqn: &str) -> PathBuf {
+        dir.join(format!("{}.json", fqn.replace('/', ".")))
     }
 
     fn ensure_dir(dir: &Path) -> Result<(), StoreError> {
@@ -881,8 +951,8 @@ impl LocalFileStore {
 }
 
 impl StateStore for LocalFileStore {
-    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
-        let dir = self.stage_dir(stage);
+    async fn lock(&self, stage: &StageAddress, holder: &str) -> Result<Lock<'_>, StoreError> {
+        let dir = self.stage_dir(stage)?;
         Self::ensure_dir(&dir)?;
         let path = dir.join(LOCK_FILE);
         match Self::create_private(&path) {
@@ -904,8 +974,8 @@ impl StateStore for LocalFileStore {
         }
     }
 
-    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
-        let dir = self.stage_dir(stage);
+    async fn list(&self, stage: &StageAddress) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+        let dir = self.stage_dir(stage)?;
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
@@ -924,12 +994,13 @@ impl StateStore for LocalFileStore {
         Ok(rows)
     }
 
-    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
-        Self::replace(&self.stage_dir(stage), &self.row_file(stage, fqn), row)
+    async fn put(&self, stage: &StageAddress, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+        let dir = self.stage_dir(stage)?;
+        Self::replace(&dir, &Self::row_file(&dir, fqn), row)
     }
 
-    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
-        let path = self.row_file(stage, fqn);
+    async fn delete(&self, stage: &StageAddress, fqn: &str) -> Result<(), StoreError> {
+        let path = Self::row_file(&self.stage_dir(stage)?, fqn);
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -937,26 +1008,26 @@ impl StateStore for LocalFileStore {
         }
     }
 
-    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
-        Self::read_optional(&self.stage_dir(stage).join(KEYRING_FILE))
+    async fn keyring(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
+        Self::read_optional(&self.stage_dir(stage)?.join(KEYRING_FILE))
     }
 
-    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
-        let dir = self.stage_dir(stage);
+    async fn put_keyring(&self, stage: &StageAddress, keyring: &[u8]) -> Result<(), StoreError> {
+        let dir = self.stage_dir(stage)?;
         Self::replace(&dir, &dir.join(KEYRING_FILE), keyring)
     }
 
-    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
-        Self::read_optional(&self.stage_dir(stage).join(OUTPUTS_FILE))
+    async fn outputs(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
+        Self::read_optional(&self.stage_dir(stage)?.join(OUTPUTS_FILE))
     }
 
-    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
-        let dir = self.stage_dir(stage);
+    async fn put_outputs(&self, stage: &StageAddress, record: &[u8]) -> Result<(), StoreError> {
+        let dir = self.stage_dir(stage)?;
         Self::replace(&dir, &dir.join(OUTPUTS_FILE), record)
     }
 
-    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
-        let path = self.stage_dir(stage).join(OUTPUTS_FILE);
+    async fn delete_outputs(&self, stage: &StageAddress) -> Result<(), StoreError> {
+        let path = self.stage_dir(stage)?.join(OUTPUTS_FILE);
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -964,8 +1035,8 @@ impl StateStore for LocalFileStore {
         }
     }
 
-    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
-        let path = self.stage_dir(stage).join(MOVED_FILE);
+    async fn moved(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
+        let path = self.stage_dir(stage)?.join(MOVED_FILE);
         let Some(bytes) = Self::read_optional(&path)? else {
             return Ok(None);
         };
@@ -975,8 +1046,8 @@ impl StateStore for LocalFileStore {
         })
     }
 
-    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
-        let dir = self.stage_dir(stage);
+    async fn set_moved(&self, stage: &StageAddress, to: Option<&str>) -> Result<(), StoreError> {
+        let dir = self.stage_dir(stage)?;
         let path = dir.join(MOVED_FILE);
         match to {
             Some(to) => Self::replace(&dir, &path, to.as_bytes()),
@@ -988,8 +1059,8 @@ impl StateStore for LocalFileStore {
         }
     }
 
-    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
-        let path = self.stage_dir(stage).join(LOCK_FILE);
+    async fn force_unlock(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
+        let path = self.stage_dir(stage)?.join(LOCK_FILE);
         let holder = fs::read_to_string(&path).unwrap_or_else(|_| "an unknown holder".into());
         match fs::remove_file(&path) {
             Ok(()) => Ok(Some(holder)),

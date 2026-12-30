@@ -19,8 +19,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::StageAddress;
 use crate::engine::Error;
-use crate::names::StageId;
 use crate::state::{StateStore, StoreError};
 
 /// What a migrate moved.
@@ -39,11 +39,12 @@ pub async fn migrate<A: StateStore, B: StateStore>(
     from: &str,
     target: &B,
     to: &str,
-    stage: &StageId,
+    stage: &StageAddress,
 ) -> Result<Migrated, Error> {
+    stage.require_default()?;
     let holder = format!("state migrate (process {})", std::process::id());
-    let source_lock = source.lock(stage, &holder).await?;
-    let target_lock = target.lock(stage, &holder).await?;
+    let source_lock = source.lock(stage, &holder).await?.for_address(stage)?;
+    let target_lock = target.lock(stage, &holder).await?.for_address(stage)?;
     let moved = migrate_locked(source, from, target, to, stage).await?;
     target_lock.close().await?;
     source_lock.close().await?;
@@ -55,7 +56,7 @@ async fn migrate_locked<A: StateStore, B: StateStore>(
     from: &str,
     target: &B,
     to: &str,
-    stage: &StageId,
+    stage: &StageAddress,
 ) -> Result<Migrated, Error> {
     let refuse = |message: String| Err(Error::Migrate(message));
     let source_moved = source.moved(stage).await?;
@@ -112,7 +113,7 @@ async fn migrate_locked<A: StateStore, B: StateStore>(
     Ok(Migrated { rows: rows.len(), keyring: keyring.is_some(), outputs: outputs.is_some() })
 }
 
-async fn holds_nothing<S: StateStore>(store: &S, stage: &StageId) -> Result<bool, StoreError> {
+async fn holds_nothing<S: StateStore>(store: &S, stage: &StageAddress) -> Result<bool, StoreError> {
     Ok(store.list(stage).await?.is_empty()
         && store.keyring(stage).await?.is_none()
         && store.outputs(stage).await?.is_none())
@@ -121,7 +122,7 @@ async fn holds_nothing<S: StateStore>(store: &S, stage: &StageId) -> Result<bool
 /// Make the target hold exactly these, writing only what differs.
 async fn copy<S: StateStore>(
     target: &S,
-    stage: &StageId,
+    stage: &StageAddress,
     keyring: Option<&[u8]>,
     rows: &BTreeMap<String, Vec<u8>>,
     outputs: Option<&[u8]>,
@@ -150,7 +151,7 @@ async fn copy<S: StateStore>(
     Ok(())
 }
 
-async fn clear_source<S: StateStore>(source: &S, stage: &StageId) -> Result<(), StoreError> {
+async fn clear_source<S: StateStore>(source: &S, stage: &StageAddress) -> Result<(), StoreError> {
     for fqn in source.list(stage).await?.keys() {
         source.delete(stage, fqn).await?;
     }

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use gesta_iac::seal::{Key, Passphrase, StateKey};
 use gesta_iac::{
-    Engine, LocalFileStore, MemoryStore, ResourceState, Sealing, Stack, StageId, StateStore,
+    Engine, LocalFileStore, MemoryStore, ResourceState, Sealing, Stack, StageAddress, StateStore,
     StoreError,
 };
 use pollster::FutureExt as _;
@@ -54,7 +54,7 @@ fn a_key_seals_a_stage_with_rows_only_when_asked() {
         engine.open(&stage()).block_on().expect_err("sealing rows needs Engine::seal").to_string();
     assert!(
         error.starts_with(
-            "the state of app/test is not sealed, but a key was given: seal its 3 rows"
+            "the state of default/app/test is not sealed, but a key was given: seal its 3 rows"
         ),
         "{error}"
     );
@@ -95,7 +95,7 @@ fn a_sealed_stage_whose_keyring_was_removed_is_not_sealed_again_with_forged_rows
 
     // Someone who can write the state directory removes the keyring, and puts plaintext rows of
     // their own in place of the sealed ones.
-    let stage_dir = store.stage_dir(&stage());
+    let stage_dir = store.stage_dir(&stage()).unwrap();
     std::fs::remove_file(stage_dir.join(".keyring.json")).unwrap();
     for mut row in rows {
         row.removal = gesta_iac::Removal::Destroy;
@@ -149,7 +149,7 @@ fn sealed_files_hold_no_known_plaintext() {
         let attrs = row.attrs.as_ref().unwrap();
         known.push(attrs["name"].as_str().unwrap().to_owned());
     }
-    let stage_dir = store.stage_dir(&stage());
+    let stage_dir = store.stage_dir(&stage()).unwrap();
     let mut files = 0;
     for entry in std::fs::read_dir(&stage_dir).unwrap() {
         let path = entry.unwrap().path();
@@ -236,7 +236,7 @@ fn rows_that_were_changed_moved_or_left_plaintext_are_refused() {
 fn rows_and_keyrings_from_another_stage_are_refused() {
     let world = World::sealed();
     deploy(&world, &app);
-    let other = StageId::new("app", "other").unwrap();
+    let other = StageAddress::in_default("app", "other").unwrap();
     let engine = world.engine();
     drop(engine.open(&other).block_on().unwrap()); // sealed, with its own data key, under the same key
     let (rows, keyring) = snapshot(&world.store);

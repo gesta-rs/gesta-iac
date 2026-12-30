@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::names::StageId;
+use crate::StageAddress;
 use crate::state::{Entry, OUTPUTS_NAME, Op, ResourceState, Status};
 
 /// Log entries asked for per request when reading the whole log.
@@ -44,7 +44,7 @@ pub struct OutputsChange {
 /// by [`Session::restore`](crate::Session::restore).
 #[derive(Clone)]
 pub struct Restore {
-    pub(crate) stage: StageId,
+    pub(crate) stage: StageAddress,
     /// The seq the stage is restored to.
     pub seq: u64,
     /// The newest seq before the restore: restoring to it undoes the restore.

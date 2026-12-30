@@ -11,7 +11,7 @@ use crate::apply::{Report, apply};
 use crate::drift::{self, Drift};
 use crate::history::{Change, OutputsChange, PAGE, Restore, RowAt, is_outputs, rebuild};
 use crate::input::{pick, resolve};
-use crate::names::{StageId, new_instance_id};
+use crate::names::new_instance_id;
 use crate::nuke::{self, Nuke, NukeOptions, NukeReport};
 use crate::outputs::{self, Externals, Record};
 use crate::plan::{Observations, Plan, Probe, plan, settle_probes};
@@ -23,6 +23,7 @@ use crate::stack::Stack;
 use crate::state::{
     Codec, Entry, History, Lock, OUTPUTS_NAME, Op, Removal, ResourceState, StateStore, StoreError,
 };
+use crate::{StageAddress, StageBinding};
 
 /// Concurrent provider calls by default.
 pub const DEFAULT_CONCURRENCY: usize = 8;
@@ -107,14 +108,14 @@ impl<S: StateStore> Engine<S> {
     /// a plaintext stage with rows is refused (see [`Engine::seal`]), and a sealing or rotation
     /// a crash interrupted is finished. Every row must open, or nothing is written and the error
     /// names the row.
-    pub async fn open(&self, stage: &StageId) -> Result<Session<'_, S>, StoreError> {
+    pub async fn open(&self, stage: &StageAddress) -> Result<Session<'_, S>, StoreError> {
         self.open_with(stage, &[]).await
     }
 
     /// [`Engine::open`] with `keys` as well as the engine's own.
     pub async fn open_with(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         keys: &[&dyn KeyWrapper],
     ) -> Result<Session<'_, S>, StoreError> {
         self.lock_and_open(stage, keys, false).await
@@ -122,14 +123,15 @@ impl<S: StateStore> Engine<S> {
 
     async fn lock_and_open(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         keys: &[&dyn KeyWrapper],
         seal: bool,
     ) -> Result<Session<'_, S>, StoreError> {
+        stage.require_default()?;
         let since =
             SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
         let holder = format!("process {} (since unix time {since})", std::process::id());
-        let lock = self.store.lock(stage, &holder).await?;
+        let lock = self.store.lock(stage, &holder).await?.for_address(stage)?;
         if let Some(to) = self.store.moved(stage).await? {
             return Err(StoreError::Moved { stage: stage.to_string(), to });
         }
@@ -141,14 +143,14 @@ impl<S: StateStore> Engine<S> {
     /// [`Engine::open`], sealing the stage first if it holds plaintext rows. `open` seals only
     /// an empty stage, and refuses a plaintext one with rows when it has keys: that is also what a
     /// sealed stage looks like after someone removed its keyring and replaced its rows.
-    pub async fn seal(&self, stage: &StageId) -> Result<Session<'_, S>, StoreError> {
+    pub async fn seal(&self, stage: &StageAddress) -> Result<Session<'_, S>, StoreError> {
         self.seal_with(stage, &[]).await
     }
 
     /// [`Engine::seal`] with `keys` as well as the engine's own.
     pub async fn seal_with(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         keys: &[&dyn KeyWrapper],
     ) -> Result<Session<'_, S>, StoreError> {
         self.lock_and_open(stage, keys, true).await
@@ -156,14 +158,14 @@ impl<S: StateStore> Engine<S> {
 
     /// The stage's rows, sorted by fqn, opened with the engine's keys, without taking the lock or
     /// writing anything.
-    pub async fn read(&self, stage: &StageId) -> Result<Vec<ResourceState>, StoreError> {
+    pub async fn read(&self, stage: &StageAddress) -> Result<Vec<ResourceState>, StoreError> {
         self.read_with(stage, &[]).await
     }
 
     /// [`Engine::read`] with `keys` as well as the engine's own.
     pub async fn read_with(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         keys: &[&dyn KeyWrapper],
     ) -> Result<Vec<ResourceState>, StoreError> {
         read_stage(&self.store, stage, &self.wrappers(keys)).await
@@ -172,7 +174,11 @@ impl<S: StateStore> Engine<S> {
     /// Read every settled row's resource from the cloud and compare it with what state recorded,
     /// without running a program, taking the lock, or changing anything. `keys` open a sealed
     /// stage, as for [`Session::plan_with`].
-    pub async fn drift(&self, stage: &StageId, keys: &[&dyn KeyWrapper]) -> Result<Drift, Error> {
+    pub async fn drift(
+        &self,
+        stage: &StageAddress,
+        keys: &[&dyn KeyWrapper],
+    ) -> Result<Drift, Error> {
         let rows = read_stage(&self.store, stage, &self.wrappers(keys)).await?;
         Ok(drift::drift(&self.providers, stage, rows, self.concurrency).await)
     }
@@ -204,7 +210,7 @@ pub enum Forgot {
 /// A locked stage: plan, apply and inspect it. Dropping the session releases the lock.
 pub struct Session<'e, S> {
     engine: &'e Engine<S>,
-    stage: StageId,
+    stage: StageAddress,
     codec: Codec,
     keyring: Option<OpenKeyring>,
     sealing: Sealing,
@@ -218,8 +224,14 @@ impl<S> std::fmt::Debug for Session<'_, S> {
 }
 
 impl<S: StateStore> Session<'_, S> {
-    pub fn stage(&self) -> &StageId {
+    pub fn address(&self) -> &StageAddress {
         &self.stage
+    }
+
+    /// The registration confirmed by the store when acquiring the lock. Legacy locks
+    /// have no registry identity. A binding alone never grants permission to write.
+    pub fn binding(&self) -> Option<&StageBinding> {
+        self.lock.binding()
     }
 
     /// An empty stack for this session's stage, for the program to fill in. It knows whether the
@@ -423,7 +435,7 @@ impl<S: StateStore> Session<'_, S> {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    fn check_stage(&self, stage: &StageId) -> Result<(), Error> {
+    fn check_stage(&self, stage: &StageAddress) -> Result<(), Error> {
         if stage != &self.stage {
             return Err(Error::WrongStage {
                 plan: stage.to_string(),
@@ -491,7 +503,7 @@ impl<S: StateStore> Session<'_, S> {
                     return (probe, Err(e));
                 };
                 let cx = Cx {
-                    stack: self.stage.stack().to_owned(),
+                    stack: self.stage.stack_name().to_owned(),
                     stage: self.stage.stage().to_owned(),
                     fqn: probe.fqn.clone(),
                     instance_id: probe.instance_id.clone(),

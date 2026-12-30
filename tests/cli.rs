@@ -10,7 +10,7 @@ use std::rc::Rc;
 use gesta_iac::kms::{Encrypted, KeyService, ServiceError, Zeroizing};
 use gesta_iac::seal::{Context, Key, KeyWrapper, Keyring, KeysFn, StateKey};
 use gesta_iac::secrets::{Command, DotEnv, Env, LocalBoxFuture, SecretSource, redact, setting};
-use gesta_iac::{Cli, GeneratedSecret, Removal, Stack, StageId, StateStore};
+use gesta_iac::{Cli, GeneratedSecret, Removal, Stack, StageAddress, StateStore};
 use pollster::FutureExt as _;
 use support::service::{FakeKey, Service};
 use support::*;
@@ -36,7 +36,7 @@ fn cli_styled(world: &World, args: &str, env: &[(&str, &str)], terminal: bool) -
     run_cli(world, &program, args, Opts { env, terminal, ..Opts::default() })
 }
 
-type Sources = dyn Fn(&StageId) -> Vec<Box<dyn SecretSource>>;
+type Sources = dyn Fn(&StageAddress) -> Vec<Box<dyn SecretSource>>;
 
 /// How a test runs the command line.
 #[derive(Default)]
@@ -135,7 +135,7 @@ fn the_environment_comes_first_then_the_sources_in_order() {
     let world = World::default();
     let file = scratch("order").join(".env");
     std::fs::write(&file, format!("{TOKEN}=from-file\n")).unwrap();
-    let sources = move |_: &StageId| -> Vec<Box<dyn SecretSource>> {
+    let sources = move |_: &StageAddress| -> Vec<Box<dyn SecretSource>> {
         let other = Env::from_fn(|key| (key == TOKEN).then(|| "from-other".to_owned()));
         vec![DotEnv::file(&file).into(), other.into()]
     };
@@ -151,7 +151,7 @@ fn the_environment_comes_first_then_the_sources_in_order() {
 #[test]
 fn each_stage_builds_its_own_sources() {
     let world = World::default();
-    let sources = |stage: &StageId| -> Vec<Box<dyn SecretSource>> {
+    let sources = |stage: &StageAddress| -> Vec<Box<dyn SecretSource>> {
         let value = format!("for-{}", stage.stage());
         vec![Env::from_fn(move |key| (key == TOKEN).then(|| value.clone())).into()]
     };
@@ -176,7 +176,7 @@ fn a_source_that_fails_to_load_stops_the_run_before_the_program() {
     let file = scratch("broken").join(".env");
     std::fs::write(&file, "OK=1\nnot a line with hunter2\n").unwrap();
     let sources =
-        move |_: &StageId| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
+        move |_: &StageAddress| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
     let opts = || Opts { sources: Some(&sources), ..Opts::default() };
 
     let (code, out, seen) = token(&world, "plan --stage test", opts());
@@ -275,7 +275,7 @@ fn deploy_asks_first_and_reports_what_it_did() {
     let world = World::default();
     let (code, out) = cli(&world, "deploy --stage test", "n\n");
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("Deploy app/test? [y/N]") && out.contains("Cancelled"), "{out}");
+    assert!(out.contains("Deploy default/app/test? [y/N]") && out.contains("Cancelled"), "{out}");
     assert!(world.cloud.shape().is_empty());
 
     // No --stage: the stage comes from $USER.
@@ -308,7 +308,7 @@ fn destroy_says_how_many_resources_it_deletes() {
     cli(&world, "deploy --stage test -y", "");
     let (code, out) = cli(&world, "destroy --stage test", "y\n");
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("Destroy app/test? This deletes 3 resource(s). [y/N]"), "{out}");
+    assert!(out.contains("Destroy default/app/test? This deletes 3 resource(s). [y/N]"), "{out}");
     assert!(world.cloud.shape().is_empty());
     assert!(world.rows().is_empty());
 }
@@ -329,9 +329,9 @@ fn outputs_come_from_state_and_unlock_frees_a_stuck_stage() {
     assert!(out.contains("is locked by process"), "{out}");
     let (code, out) = cli(&world, "unlock --stage test", "");
     assert_eq!(code, 0, "{out}");
-    assert!(out.starts_with("Unlocked app/test, held by process "), "{out}");
+    assert!(out.starts_with("Unlocked default/app/test, held by process "), "{out}");
     assert_eq!(cli(&world, "plan --stage test", "").0, 0);
-    assert_eq!(cli(&world, "unlock --stage test", "").1, "app/test was not locked.\n");
+    assert_eq!(cli(&world, "unlock --stage test", "").1, "default/app/test was not locked.\n");
 }
 
 #[test]
@@ -431,11 +431,11 @@ fn a_protected_resource_is_never_deleted_or_replaced_until_unprotected() {
     let (code, out) = cli_with(&world, &protected, "unprotect logs --stage test -y", "");
     assert_eq!(
         (code, out.as_str()),
-        (1, "logs is not a protected resource of app/test; nothing changed.\n")
+        (1, "logs is not a protected resource of default/app/test; nothing changed.\n")
     );
     let (code, out) = cli_with(&world, &protected, "unprotect photos --stage test", "y\n");
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains("Unprotected photos in app/test."), "{out}");
+    assert!(out.contains("Unprotected photos in default/app/test."), "{out}");
     let (code, out) = cli_with(&world, &protected, "destroy --stage test -y", "");
     assert_eq!(code, 0, "{out}");
     assert!(world.cloud.shape().is_empty());
@@ -463,7 +463,7 @@ fn destroy_forgets_a_retained_resource_and_asks_only_about_deletes() {
         ),
         "{out}"
     );
-    assert!(out.contains("Destroy app/test? This deletes 1 resource(s). [y/N]"), "{out}");
+    assert!(out.contains("Destroy default/app/test? This deletes 1 resource(s). [y/N]"), "{out}");
     assert!(out.contains("  - forget                     photos  done\n"), "{out}");
     assert_eq!(world.cloud.shape(), ["bucket eu []"]);
 }
@@ -480,12 +480,12 @@ fn state_forget_removes_one_row_and_leaves_the_cloud_alone() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(
         out,
-        "Forget logs in app/test? Its resources stay in the cloud, out of gesta's reach. \
-         [y/N] Forgot logs in app/test. Its resources are still in the cloud.\n"
+        "Forget logs in default/app/test? Its resources stay in the cloud, out of gesta's reach. \
+         [y/N] Forgot logs in default/app/test. Its resources are still in the cloud.\n"
     );
     assert_eq!(
         cli_with(&world, &protected, "state forget logs --stage test -y", ""),
-        (1, "logs is not a resource of app/test; nothing changed.\n".to_owned())
+        (1, "logs is not a resource of default/app/test; nothing changed.\n".to_owned())
     );
     let (code, out) = cli_with(&world, &protected, "state forget photos --stage test -y", "");
     assert_eq!(
@@ -527,7 +527,7 @@ fn a_state_key_seals_a_stage_with_rows_only_through_state_seal() {
     assert_eq!(code, 1, "{out}");
     assert!(
         out.starts_with(
-            "error: the state of app/test is not sealed, but a key was given: seal its 3 rows \
+            "error: the state of default/app/test is not sealed, but a key was given: seal its 3 rows \
              explicitly, with state seal."
         ),
         "{out}"
@@ -536,8 +536,10 @@ fn a_state_key_seals_a_stage_with_rows_only_through_state_seal() {
 
     let (code, out) = run_cli(&world, &program, "state seal --stage test", with_env(&env));
     assert_eq!(code, 0, "{out}");
-    let notice =
-        format!("Sealed the state of app/test (3 rows); its keyring holds {}.\n", key_id(&key));
+    let notice = format!(
+        "Sealed the state of default/app/test (3 rows); its keyring holds {}.\n",
+        key_id(&key)
+    );
     assert_eq!(out, notice);
     assert!(sealed_rows(&world));
 
@@ -554,7 +556,7 @@ fn a_state_key_seals_a_stage_with_rows_only_through_state_seal() {
         assert_eq!(code, 1, "{command}: {out}");
         assert!(
             out.starts_with(
-                "error: the state of app/test is sealed, and no key was given: set \
+                "error: the state of default/app/test is sealed, and no key was given: set \
                  GESTA_STATE_KEY or GESTA_STATE_PASSPHRASE"
             ),
             "{command}: {out}"
@@ -568,11 +570,11 @@ fn a_state_key_seals_a_stage_with_rows_only_through_state_seal() {
     let file = scratch("state-key").join(".env");
     std::fs::write(&file, format!("GESTA_STATE_KEY={key}\n")).unwrap();
     let sources =
-        move |_: &StageId| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
+        move |_: &StageAddress| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
     let opts = Opts { sources: Some(&sources), ..Opts::default() };
     let (code, out) = run_cli(&world, &program, "plan --stage test", opts);
     assert_eq!(code, 0, "{out}");
-    assert!(out.starts_with("Plan for app/test"), "{out}");
+    assert!(out.starts_with("Plan for default/app/test"), "{out}");
 }
 
 fn with_secret_output(stack: &mut Stack) {
@@ -633,7 +635,7 @@ fn a_state_key_that_is_not_a_key_is_refused_without_showing_it() {
 #[test]
 fn a_command_source_limited_to_its_keys_is_not_asked_for_the_state_key() {
     let world = World::default();
-    let sources = |_: &StageId| -> Vec<Box<dyn SecretSource>> {
+    let sources = |_: &StageAddress| -> Vec<Box<dyn SecretSource>> {
         vec![Command::new("sh", ["-c", "exit 1"]).keys(["SOMETHING_ELSE"]).into()]
     };
     let opts = Opts { sources: Some(&sources), ..Opts::default() };
@@ -647,21 +649,21 @@ fn a_sealed_stage_asks_for_its_passphrase_at_a_terminal() {
     let env = [("GESTA_STATE_PASSPHRASE", "correct horse battery")];
     let (code, out) = run_cli(&world, &program, "deploy --stage test -y", with_env(&env));
     assert_eq!(code, 0, "{out}");
-    assert!(
-        out.starts_with("Sealed the state of app/test (0 rows); its keyring holds passphrase:")
-    );
+    assert!(out.starts_with(
+        "Sealed the state of default/app/test (0 rows); its keyring holds passphrase:"
+    ));
 
     let typist = Typist::new(&["correct horse battery"]);
     let opts = Opts { typist: Some(&typist), ..Opts::default() };
     let (code, out) = run_cli(&world, &program, "plan --stage test", opts);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(typist.asked(), ["Passphrase for app/test: "]);
+    assert_eq!(typist.asked(), ["Passphrase for default/app/test: "]);
 
     let typist = Typist::new(&["wrong horse"]);
     let opts = Opts { typist: Some(&typist), ..Opts::default() };
     let (code, out) = run_cli(&world, &program, "plan --stage test", opts);
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("the passphrase does not open the keyring of app/test"), "{out}");
+    assert!(out.contains("the passphrase does not open the keyring of default/app/test"), "{out}");
     assert!(!out.contains("wrong horse"), "{out}");
 }
 
@@ -736,9 +738,11 @@ fn state_seal_asks_for_a_new_passphrase_twice() {
     let opts = Opts { typist: Some(&typist), ..Opts::default() };
     let (code, out) = run_cli(&world, &program, "state seal --stage test", opts);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(typist.asked(), ["New passphrase for app/test: ", "Again: "]);
+    assert_eq!(typist.asked(), ["New passphrase for default/app/test: ", "Again: "]);
     assert!(
-        out.starts_with("Sealed the state of app/test (3 rows); its keyring holds passphrase:"),
+        out.starts_with(
+            "Sealed the state of default/app/test (3 rows); its keyring holds passphrase:"
+        ),
         "{out}"
     );
     assert!(sealed_rows(&world));
@@ -747,13 +751,16 @@ fn state_seal_asks_for_a_new_passphrase_twice() {
     let opts = Opts { typist: Some(&typist), ..Opts::default() };
     let (code, out) = run_cli(&world, &program, "state seal --stage test", opts);
     assert_eq!(code, 0, "{out}");
-    assert!(out.starts_with("The state of app/test is already sealed; its keyring holds"), "{out}");
+    assert!(
+        out.starts_with("The state of default/app/test is already sealed; its keyring holds"),
+        "{out}"
+    );
 
     // With no key and nobody at a terminal, there is nothing to seal with.
     let plain = World::default();
     let (code, out) = cli(&plain, "state seal --stage test", "");
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("no key to seal app/test with"), "{out}");
+    assert!(out.contains("no key to seal default/app/test with"), "{out}");
 }
 
 #[test]
@@ -766,7 +773,7 @@ fn state_rekey_adds_removes_and_replaces_keys() {
     let env = [("GESTA_STATE_KEY", a.as_str()), ("GESTA_NEW_STATE_KEY", b.as_str())];
     let (code, out) = run_cli(&world, &program, "state rekey --add --stage test", with_env(&env));
     assert_eq!(code, 0, "{out}");
-    assert_eq!(out, format!("The keyring of app/test holds {id_a}, {id_b}.\n"));
+    assert_eq!(out, format!("The keyring of default/app/test holds {id_a}, {id_b}.\n"));
     let with_b = [("GESTA_STATE_KEY", b.as_str())];
     assert_eq!(run_cli(&world, &program, "plan --stage test", with_env(&with_b)).0, 0);
 
@@ -776,23 +783,23 @@ fn state_rekey_adds_removes_and_replaces_keys() {
     assert_eq!(code, 1, "{out}");
     let (code, out) = run_cli(&world, &program, &args, Opts { answer: "y\n", ..with_env(&with_b) });
     assert_eq!(code, 0, "{out}");
-    assert!(out.contains(&format!("Remove {id_a} from the keyring of app/test?")), "{out}");
-    assert!(out.ends_with(&format!("The keyring of app/test holds {id_b}.\n")), "{out}");
+    assert!(out.contains(&format!("Remove {id_a} from the keyring of default/app/test?")), "{out}");
+    assert!(out.ends_with(&format!("The keyring of default/app/test holds {id_b}.\n")), "{out}");
     let with_a = [("GESTA_STATE_KEY", a.as_str())];
     assert_eq!(run_cli(&world, &program, "plan --stage test", with_env(&with_a)).0, 1);
     let args = format!("state rekey --remove {id_b} --stage test -y");
     let (code, out) = run_cli(&world, &program, &args, with_env(&with_b));
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("is the only key that opens the state of app/test"), "{out}");
+    assert!(out.contains("is the only key that opens the state of default/app/test"), "{out}");
 
     // Replacing every key with a new passphrase, typed twice; it asks first.
     let typist = Typist::new(&["team passphrase", "team passphrase"]);
     let opts = Opts { answer: "y\n", typist: Some(&typist), ..with_env(&with_b) };
     let (code, out) = run_cli(&world, &program, "state rekey --stage test", opts);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(typist.asked(), ["New passphrase for app/test: ", "Again: "]);
+    assert_eq!(typist.asked(), ["New passphrase for default/app/test: ", "Again: "]);
     assert!(
-        out.contains("Replace every key that opens app/test with the new passphrase?"),
+        out.contains("Replace every key that opens default/app/test with the new passphrase?"),
         "{out}"
     );
     assert_eq!(run_cli(&world, &program, "plan --stage test", with_env(&with_b)).0, 1);
@@ -810,7 +817,10 @@ fn state_rekey_can_rotate_the_data_key() {
     let args = "state rekey --rotate-data-key --stage test";
     let (code, out) = run_cli(&world, &program, args, with_env(&env));
     assert_eq!(code, 0, "{out}");
-    assert_eq!(out, "Sealed the 3 rows of app/test under a new data key, d2, and dropped d1.\n");
+    assert_eq!(
+        out,
+        "Sealed the 3 rows of default/app/test under a new data key, d2, and dropped d1.\n"
+    );
     let after = world.store.list(&stage()).block_on().unwrap();
     assert!(after.values().all(|r| String::from_utf8_lossy(r).contains(r#""dek":"d2""#)));
 
@@ -841,7 +851,7 @@ fn state_show_prints_the_rows_opened() {
     assert_eq!(row, shown["photos"]);
 
     let (code, out) = run_cli(&world, &program, "state show nope --stage test", with_env(&env));
-    assert_eq!((code, out.as_str()), (1, "error: app/test has no row nope\n"));
+    assert_eq!((code, out.as_str()), (1, "error: default/app/test has no row nope\n"));
 }
 
 #[test]
@@ -869,7 +879,7 @@ fn state_history_lists_the_log_and_state_restore_asks_then_says_how_to_undo() {
     assert_eq!(code, 0, "{out}");
     let lines: Vec<&str> = out.lines().collect();
     assert_eq!(lines.len(), 3, "{out}");
-    assert!(lines[0].starts_with("The version log of app/test, newest first:"), "{out}");
+    assert!(lines[0].starts_with("The version log of default/app/test, newest first:"), "{out}");
     // The outputs record is written after every step; thumbs is the last row: it waits for
     // photos. Instance ids are minted when planning, in declaration order.
     assert!(lines[1].contains("     7  ") && lines[1].contains("outputs  .outputs"), "{out}");
@@ -887,7 +897,9 @@ fn state_history_lists_the_log_and_state_restore_asks_then_says_how_to_undo() {
     let (code, out) = cli(&world, "state restore --to 7", "n\n");
     assert_eq!(code, 1, "{out}");
     assert!(
-        out.contains("Restoring app/test to seq 7 changes 2 row(s) and the outputs record:"),
+        out.contains(
+            "Restoring default/app/test to seq 7 changes 2 row(s) and the outputs record:"
+        ),
         "{out}"
     );
     assert!(out.contains("  logs: (none) -> created i"), "{out}");
@@ -897,7 +909,7 @@ fn state_history_lists_the_log_and_state_restore_asks_then_says_how_to_undo() {
     assert_eq!(code, 0, "{out}");
     assert!(
         out.contains(
-            "Restored app/test to seq 7: 2 row(s) and the outputs record. To undo, restore to \
+            "Restored default/app/test to seq 7: 2 row(s) and the outputs record. To undo, restore to \
              seq 12."
         ),
         "{out}"
@@ -977,7 +989,7 @@ fn adopt_is_needed_to_take_over_what_is_not_ours_and_the_question_counts_it() {
 
     let (code, out) = cli_with(&world, &fixed_name, "deploy --stage test --adopt", "n\n");
     assert_eq!(code, 1, "{out}");
-    assert!(out.contains("Deploy app/test? This takes over 1 resource(s). [y/N]"), "{out}");
+    assert!(out.contains("Deploy default/app/test? This takes over 1 resource(s). [y/N]"), "{out}");
     assert!(world.rows().is_empty());
 
     let (code, out) = cli_with(&world, &fixed_name, "deploy --stage test --adopt", "y\n");
@@ -1002,7 +1014,7 @@ fn nuke_lists_without_the_program_and_deletes_only_with_yes() {
     world.take_log();
     let (code, out) = cli(&world, "nuke --stage test", "");
     assert_eq!(code, 0, "{out}");
-    assert!(out.starts_with("Nuke for app/test (state: 3 rows):\n"), "{out}");
+    assert!(out.starts_with("Nuke for default/app/test (state: 3 rows):\n"), "{out}");
     assert!(out.ends_with("Run again with --yes to delete 3 resources.\n"), "{out}");
     assert!(world.take_log().is_empty(), "a dry run deletes nothing");
     assert_eq!(world.rows().len(), 3);
@@ -1042,9 +1054,9 @@ fn with_service<'a>(service: &'a KeysFn, env: &'a [(&'a str, &'a str)]) -> Opts<
     Opts { keys: Some(service), ..with_env(env) }
 }
 
-fn keys_of(service: &Rc<Service>) -> impl Fn(&StageId) -> Vec<Box<dyn KeyWrapper>> + 'static {
+fn keys_of(service: &Rc<Service>) -> impl Fn(&StageAddress) -> Vec<Box<dyn KeyWrapper>> + 'static {
     let service = service.clone();
-    move |_: &StageId| vec![service.key("state").into()]
+    move |_: &StageAddress| vec![service.key("state").into()]
 }
 
 fn ids(world: &World) -> Vec<String> {
@@ -1059,7 +1071,9 @@ fn a_new_stage_is_sealed_under_a_configured_key_and_later_runs_open_it() {
     let (code, out) = run_cli(&world, &program, "deploy --stage test -y", with_service(&keys, &[]));
     assert_eq!(code, 0, "{out}");
     assert!(
-        out.starts_with("Sealed the state of app/test (0 rows); its keyring holds fake-kms:"),
+        out.starts_with(
+            "Sealed the state of default/app/test (0 rows); its keyring holds fake-kms:"
+        ),
         "{out}"
     );
     assert!(out.contains("Only a key service opens it"), "{out}");
@@ -1106,14 +1120,14 @@ fn a_run_seals_a_new_stage_under_every_key_it_holds() {
         run_cli(&world, &program, "deploy --stage fresh -y", with_service(&keys, &env));
     assert_eq!(code, 1, "{out}");
     assert!(out.contains("fake key state could not be asked: no answer"), "{out}");
-    let fresh = StageId::new("app", "fresh").unwrap();
+    let fresh = StageAddress::in_default("app", "fresh").unwrap();
     assert!(world.store.keyring(&fresh).block_on().unwrap().is_none());
 }
 
 #[test]
 fn commands_that_need_no_key_build_none() {
     let world = World::default();
-    let keys = |_: &StageId| -> Vec<Box<dyn KeyWrapper>> { panic!("built a key wrapper") };
+    let keys = |_: &StageAddress| -> Vec<Box<dyn KeyWrapper>> { panic!("built a key wrapper") };
     for args in ["unlock --stage test", "state keygen"] {
         let (code, out) = run_cli(&world, &program, args, with_service(&keys, &[]));
         assert_eq!(code, 0, "{args}: {out}");
@@ -1137,7 +1151,7 @@ fn a_stage_moves_from_a_state_key_to_a_key_service() {
     assert_eq!(code, 0, "{out}");
     let held = ids(&world);
     assert_eq!(held.len(), 2, "{held:?}");
-    assert_eq!(out, format!("The keyring of app/test holds {}, {}.\n", held[0], held[1]));
+    assert_eq!(out, format!("The keyring of default/app/test holds {}, {}.\n", held[0], held[1]));
     // Again, it replaces its own wrapping.
     run_cli(&world, &program, add, with_service(&keys, &env));
     assert_eq!(ids(&world), held);
@@ -1179,8 +1193,10 @@ fn replacing_every_key_keeps_the_configured_ones() {
     let opts = Opts { answer: "y\n", ..with_service(&keys, &env) };
     let (code, out) = run_cli(&world, &program, "state rekey --stage test", opts);
     assert_eq!(code, 0, "{out}");
-    let question =
-        format!("Replace every key that opens app/test with {} and fake key state?", key_id(&new));
+    let question = format!(
+        "Replace every key that opens default/app/test with {} and fake key state?",
+        key_id(&new)
+    );
     assert!(out.contains(&question), "{out}");
     let held = ids(&world);
     assert_eq!((held.len(), &held[0]), (2, &key_id(&new)), "{held:?}");
@@ -1215,7 +1231,7 @@ fn a_passphrase_is_asked_for_when_no_other_key_opens_the_stage() {
     let opts = Opts { typist: Some(&typist), ..with_service(&keys, &[]) };
     let (code, out) = run_cli(&world, &program, "plan --stage test", opts);
     assert_eq!(code, 0, "{out}");
-    assert_eq!(typist.asked(), ["Passphrase for app/test: "]);
+    assert_eq!(typist.asked(), ["Passphrase for default/app/test: "]);
     assert_eq!(service.take_calls(), ["decrypt state"]);
 
     // With nobody to ask, the error says what every key answered.
@@ -1223,7 +1239,10 @@ fn a_passphrase_is_asked_for_when_no_other_key_opens_the_stage() {
     let env = [("GESTA_STATE_KEY", wrong.as_str())];
     let (code, out) = run_cli(&world, &program, "plan --stage test", with_service(&keys, &env));
     assert_eq!(code, 1, "{out}");
-    assert!(out.starts_with("error: no key opens the state of app/test (its keyring"), "{out}");
+    assert!(
+        out.starts_with("error: no key opens the state of default/app/test (its keyring"),
+        "{out}"
+    );
     assert!(out.contains(&format!("{} is not among them", key_id(&wrong))), "{out}");
     assert!(out.contains("fake key state could not be asked: no answer"), "{out}");
 }
@@ -1263,11 +1282,11 @@ fn a_configured_key_reads_its_credentials_from_the_secret_sources() {
     let file = dir.join(".env");
     std::fs::write(&file, "SERVICE_TOKEN=a-token-from-the-file\n").unwrap();
     let sources =
-        move |_: &StageId| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
+        move |_: &StageAddress| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] };
     let (world, service) = (World::default(), Rc::new(Service::default()));
     let read = Rc::new(RefCell::new(Vec::new()));
     let (seen, key) = (read.clone(), service.clone());
-    let keys = move |_: &StageId| -> Vec<Box<dyn KeyWrapper>> {
+    let keys = move |_: &StageAddress| -> Vec<Box<dyn KeyWrapper>> {
         vec![Prepared(key.key("state"), seen.clone()).into()]
     };
     let env = [("SERVICE_ROLE", "photos")];

@@ -7,9 +7,10 @@ use std::rc::Rc;
 use serde::Serialize;
 use serde_json::Value as Json;
 
+use crate::StageAddress;
 use crate::generated::{GeneratedSecret, MAX_GENERATED_BYTES, MIN_GENERATED_BYTES, generate};
 use crate::input::{Input, Reference, references, resolve_known};
-use crate::names::{StageId, check_id};
+use crate::names::check_id;
 use crate::outputs::{self, Read, StackRef, is_external};
 use crate::resource::Resource;
 use crate::seal::KeyWrapper;
@@ -39,7 +40,7 @@ pub struct Declared {
 /// duplicate ids, unserializable props) are collected and reported together when planning.
 #[derive(Debug)]
 pub struct Stack {
-    stage: StageId,
+    stage: StageAddress,
     dev: bool,
     resources: Vec<Declared>,
     outputs: BTreeMap<String, Json>,
@@ -57,7 +58,7 @@ pub struct Stack {
 
 impl Stack {
     /// An empty stack for `stage`, whose secrets come from the process environment.
-    pub fn new(stage: StageId) -> Self {
+    pub fn new(stage: StageAddress) -> Self {
         Self {
             stage,
             dev: false,
@@ -73,7 +74,7 @@ impl Stack {
     }
 
     /// The stack for a stage whose state is sealed or not, and holds `rows`.
-    pub(crate) fn from_state(stage: StageId, sealed: bool, rows: &[ResourceState]) -> Self {
+    pub(crate) fn from_state(stage: StageAddress, sealed: bool, rows: &[ResourceState]) -> Self {
         crate::generated::remember_values(rows);
         let stored = rows
             .iter()
@@ -98,7 +99,7 @@ impl Stack {
     }
 
     /// A stack declared to run locally (e.g. under `wrangler dev`), never deployed.
-    pub fn for_dev(stage: StageId) -> Self {
+    pub fn for_dev(stage: StageAddress) -> Self {
         Self { dev: true, ..Self::new(stage) }
     }
 
@@ -108,7 +109,7 @@ impl Stack {
         self.dev
     }
 
-    pub fn stage(&self) -> &StageId {
+    pub fn stage(&self) -> &StageAddress {
         &self.stage
     }
 
@@ -275,7 +276,7 @@ impl Stack {
     /// successful deploy wrote. The record is opened with this run's keys, so one of them must
     /// be in the other stage's keyring. A bad stack or stage name is a stack error.
     pub fn reference(&mut self, stack: &str, stage: &str) -> StackRef {
-        if let Err(e) = StageId::new(stack, stage) {
+        if let Err(e) = StageAddress::in_default(stack, stage) {
             self.errors.push(format!("cannot reference {stack}/{stage}: {e}"));
         }
         StackRef { fqn: format!("@{stack}/{stage}") }

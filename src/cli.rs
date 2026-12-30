@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 
+use crate::StageAddress;
 use crate::apply::Report;
 use crate::engine::{Engine, Error, Forgot, PlanOptions};
-use crate::names::StageId;
 use crate::nuke::NukeOptions;
 use crate::plan::{Action, Plan};
 use crate::resource::Providers;
@@ -151,7 +151,7 @@ impl Runner {
     /// order. A source may read its own credentials from the ones before it.
     pub fn secrets(
         mut self,
-        sources: impl Fn(&StageId) -> Vec<Box<dyn SecretSource>> + 'static,
+        sources: impl Fn(&StageAddress) -> Vec<Box<dyn SecretSource>> + 'static,
     ) -> Self {
         self.sources = Some(Box::new(sources));
         self
@@ -166,7 +166,7 @@ impl Runner {
     /// ```
     pub fn key_wrappers(
         mut self,
-        keys: impl Fn(&StageId) -> Vec<Box<dyn KeyWrapper>> + 'static,
+        keys: impl Fn(&StageAddress) -> Vec<Box<dyn KeyWrapper>> + 'static,
     ) -> Self {
         self.keys = Some(Box::new(keys));
         self
@@ -559,7 +559,7 @@ fn ask(prompt: &PromptFn<'_>, question: &str) -> Result<String, SealError> {
 
 /// Whether one of `keys` opens `keyring`. The keys remember what they opened, so opening the
 /// stage with them afterwards asks no service again.
-async fn opens(stage: &StageId, keyring: &Keyring, keys: &Keys) -> Result<bool, SealError> {
+async fn opens(stage: &StageAddress, keyring: &Keyring, keys: &Keys) -> Result<bool, SealError> {
     match OpenKeyring::open(stage, keyring.clone(), &keys.refs()).await {
         Ok(_) => Ok(true),
         Err(SealError::NoKey(_) | SealError::Unavailable(_)) => Ok(false),
@@ -568,7 +568,7 @@ async fn opens(stage: &StageId, keyring: &Keyring, keys: &Keys) -> Result<bool, 
 }
 
 /// A new passphrase, typed twice.
-fn new_passphrase(prompt: &PromptFn<'_>, stage: &StageId) -> Result<String, SealError> {
+fn new_passphrase(prompt: &PromptFn<'_>, stage: &StageAddress) -> Result<String, SealError> {
     let first = ask(prompt, &format!("New passphrase for {stage}: "))?;
     secret::remember(&first);
     if ask(prompt, "Again: ")? != first {
@@ -583,7 +583,7 @@ fn holds(keyring: Option<&Keyring>) -> String {
 
 /// What the keyring of `session`'s stage holds, after a change to it.
 fn print_keyring<S: StateStore>(session: &crate::engine::Session<'_, S>, out: &mut dyn Write) {
-    let (stage, keyring) = (session.stage(), session.keyring());
+    let (stage, keyring) = (session.address(), session.keyring());
     let warning = only_services(keyring);
     let _ = writeln!(out, "The keyring of {stage} holds {}.{warning}", holds(keyring));
 }
@@ -662,7 +662,7 @@ impl<S: StateStore> Cli<'_, S> {
             let _ = writeln!(out, "no stage: pass --stage, or set GESTA_STAGE\n\n{USAGE}");
             return 2;
         };
-        let stage = match StageId::new(self.stack, stage) {
+        let stage = match StageAddress::in_default(self.stack, stage) {
             Ok(stage) => stage,
             Err(e) => {
                 let _ = writeln!(out, "{e}");
@@ -683,7 +683,7 @@ impl<S: StateStore> Cli<'_, S> {
     async fn command(
         &self,
         args: &Args,
-        stage: &StageId,
+        stage: &StageAddress,
         env: &Rc<Lookup>,
         input: &mut dyn BufRead,
         out: &mut dyn Write,
@@ -798,7 +798,7 @@ impl<S: StateStore> Cli<'_, S> {
     async fn in_session(
         &self,
         args: &Args,
-        stage: &StageId,
+        stage: &StageAddress,
         session: &mut crate::engine::Session<'_, S>,
         secrets: Rc<Secrets>,
         keys: Keys,
@@ -888,7 +888,7 @@ impl<S: StateStore> Cli<'_, S> {
         selector: &SelectedStore,
         from: StoreChoice,
         to: &str,
-        stage: &StageId,
+        stage: &StageAddress,
         secrets: &Secrets,
         yes: bool,
         input: &mut dyn BufRead,
@@ -945,7 +945,7 @@ impl<S: StateStore> Cli<'_, S> {
     fn new_keys(
         &self,
         secrets: &Secrets,
-        stage: &StageId,
+        stage: &StageAddress,
         opening: &mut Keys,
         adding: bool,
     ) -> Result<Keys, Error> {
@@ -978,7 +978,7 @@ impl<S: StateStore> Cli<'_, S> {
         out: &mut dyn Write,
         styles: Styles,
     ) -> Result<u8, Error> {
-        let stage = session.stage().clone();
+        let stage = session.address().clone();
         match command {
             // Handled before a session is opened.
             StateCommand::Keygen { .. }
@@ -1144,7 +1144,7 @@ async fn print_history<S: StateStore>(
     out: &mut dyn Write,
     styles: Styles,
 ) -> Result<u8, Error> {
-    let stage = session.stage();
+    let stage = session.address();
     let (mut shown, mut before) = (0usize, None);
     let _ = writeln!(out, "The version log of {stage}, newest first:");
     while shown < limit {

@@ -367,23 +367,23 @@ pub trait Provider<R: Resource>: 'static {
 
     /// Every resource of this type in the account that `scope`'s stage made, for `nuke`: found
     /// by the markers it carries ([`Evidence::Tags`]) or by a name of the stage's shape
-    /// ([`Scope::derived`], [`Evidence::Name`]), never by anything looser. Read whole pages, and
+    /// ([`DiscoveryScope::derived`], [`Evidence::Name`]), never by anything looser. Read whole pages, and
     /// keep only matches. Lists nothing by default.
     fn list(
         &self,
-        scope: &Scope<'_>,
+        scope: &DiscoveryScope<'_>,
     ) -> impl Future<Output = Result<Vec<Listed<R>>, ProviderError>> {
         let _ = scope;
         async { Ok(Vec::new()) }
     }
 
     /// How `nuke` deletes one resource it found, listed or held in state and not kept by it:
-    /// the props to pass `delete` (a bucket's `force_destroy` from [`Scope::empty_buckets`]), a
+    /// the props to pass `delete` (a bucket's `force_destroy` from [`DiscoveryScope::empty_buckets`]), a
     /// note on what goes with it, or why it is kept instead. Deletes `props` as they are by
     /// default.
     fn nuking(
         &self,
-        scope: &Scope<'_>,
+        scope: &DiscoveryScope<'_>,
         props: R,
         attrs: &R::Attrs,
     ) -> impl Future<Output = Result<Nuking<R>, ProviderError>> {
@@ -423,14 +423,14 @@ impl<R> Nuking<R> {
 
 /// The stage `nuke` looks for.
 #[derive(Clone, Copy, Debug)]
-pub struct Scope<'a> {
+pub struct DiscoveryScope<'a> {
     pub stack: &'a str,
     pub stage: &'a str,
     /// Delete what a non-empty bucket holds, so the bucket can go too (`--empty-buckets`).
     pub empty_buckets: bool,
 }
 
-impl Scope<'_> {
+impl DiscoveryScope<'_> {
     /// Whether `name` has the shape of a name derived for this stage: the stage's cleaned
     /// `{stack}-{stage}-` prefix, then lowercase letters, digits and `-`, then `-` and the eight
     /// characters of an instance id, at most 63 characters in all. Stack `a-b`, stage `c` and
@@ -459,7 +459,7 @@ impl Scope<'_> {
 pub enum Evidence {
     /// Markers it carries name the stage (a Worker's tags, a store secret's comment).
     Tags,
-    /// Its name has the shape of one derived for the stage ([`Scope::derived`]).
+    /// Its name has the shape of one derived for the stage ([`DiscoveryScope::derived`]).
     Name,
     /// The stage's state holds it.
     State,
@@ -531,11 +531,11 @@ pub(crate) trait Erased {
     fn nuke_rank(&self) -> Option<u8>;
     fn list<'a>(
         &'a self,
-        scope: &'a Scope<'a>,
+        scope: &'a DiscoveryScope<'a>,
     ) -> LocalBoxFuture<'a, Result<Vec<ListedJson>, String>>;
     fn nuking<'a>(
         &'a self,
-        scope: &'a Scope<'a>,
+        scope: &'a DiscoveryScope<'a>,
         props: &'a Json,
         attrs: &'a Json,
     ) -> LocalBoxFuture<'a, Result<Nuking<Json>, String>>;
@@ -655,7 +655,7 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
 
     fn list<'a>(
         &'a self,
-        scope: &'a Scope<'a>,
+        scope: &'a DiscoveryScope<'a>,
     ) -> LocalBoxFuture<'a, Result<Vec<ListedJson>, String>> {
         Box::pin(async move {
             let listed = self.provider.list(scope).await.map_err(|e| e.to_string())?;
@@ -674,7 +674,7 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
 
     fn nuking<'a>(
         &'a self,
-        scope: &'a Scope<'a>,
+        scope: &'a DiscoveryScope<'a>,
         props: &'a Json,
         attrs: &'a Json,
     ) -> LocalBoxFuture<'a, Result<Nuking<Json>, String>> {
@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn a_derived_name_has_the_stage_s_prefix_a_readable_part_and_an_instance_suffix() {
-        let scope = Scope { stack: "My_App", stage: "test", empty_buckets: false };
+        let scope = DiscoveryScope { stack: "My_App", stage: "test", empty_buckets: false };
         assert!(scope.derived("my-app-test-photos-abcd2345"));
         assert!(scope.derived("my-app-test-api-v2-i0000001"));
         for name in [

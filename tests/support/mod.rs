@@ -17,9 +17,9 @@ use std::task::{Context, Poll};
 
 use gesta_iac::seal::{Key, StateKey};
 use gesta_iac::{
-    Cx, Diff, Engine, Error, Evidence, Input, Listed, Lock, MemoryStore, Nuking, Observed, Owner,
-    Plan, Preflight, Prior, Provider, ProviderError, Providers, Report, Resource, ResourceState,
-    Scope, Stack, StageId, StateStore, Status, StoreError,
+    Cx, Diff, DiscoveryScope, Engine, Error, Evidence, Input, Listed, Lock, MemoryStore, Nuking,
+    Observed, Owner, Plan, Preflight, Prior, Provider, ProviderError, Providers, Report, Resource,
+    ResourceState, Stack, StageAddress, StateStore, Status, StoreError,
 };
 use serde::{Deserialize, Serialize};
 
@@ -297,7 +297,7 @@ impl Provider<Bucket> for Buckets {
 
     /// Buckets whose marker names the stage, and unmarked ones under a name of its shape. A
     /// marker naming another stage wins over the name.
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<Bucket>>, ProviderError> {
+    async fn list(&self, scope: &DiscoveryScope<'_>) -> Result<Vec<Listed<Bucket>>, ProviderError> {
         let ours = format!("{}/{} ", scope.stack, scope.stage);
         let buckets = self.0.buckets.borrow();
         Ok(buckets
@@ -322,7 +322,7 @@ impl Provider<Bucket> for Buckets {
     /// A bucket tagged `full` stands for one that holds objects: kept unless `empty_buckets`.
     async fn nuking(
         &self,
-        scope: &Scope<'_>,
+        scope: &DiscoveryScope<'_>,
         props: Bucket,
         attrs: &BucketAttrs,
     ) -> Result<Nuking<Bucket>, ProviderError> {
@@ -490,7 +490,10 @@ impl Provider<Function> for Functions {
     }
 
     /// Functions under a name of the stage's shape: they carry no marker.
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<Function>>, ProviderError> {
+    async fn list(
+        &self,
+        scope: &DiscoveryScope<'_>,
+    ) -> Result<Vec<Listed<Function>>, ProviderError> {
         let functions = self.0.functions.borrow();
         Ok(functions
             .iter()
@@ -634,7 +637,10 @@ impl Provider<Trigger> for Triggers {
     const NUKE_RANK: Option<u8> = Some(0);
 
     /// Triggers under a name of the stage's shape: they carry no marker.
-    async fn list(&self, scope: &Scope<'_>) -> Result<Vec<Listed<Trigger>>, ProviderError> {
+    async fn list(
+        &self,
+        scope: &DiscoveryScope<'_>,
+    ) -> Result<Vec<Listed<Trigger>>, ProviderError> {
         let triggers = self.cloud.triggers.borrow();
         Ok(triggers
             .iter()
@@ -785,55 +791,55 @@ impl<'a, S> Crashing<'a, S> {
 }
 
 impl<S: StateStore> StateStore for Crashing<'_, S> {
-    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+    async fn lock(&self, stage: &StageAddress, holder: &str) -> Result<Lock<'_>, StoreError> {
         self.inner.lock(stage, holder).await
     }
-    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+    async fn list(&self, stage: &StageAddress) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         self.inner.list(stage).await
     }
-    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+    async fn put(&self, stage: &StageAddress, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.write()?;
         self.inner.put(stage, fqn, row).await
     }
-    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+    async fn delete(&self, stage: &StageAddress, fqn: &str) -> Result<(), StoreError> {
         self.write()?;
         self.inner.delete(stage, fqn).await
     }
-    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn keyring(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.keyring(stage).await
     }
-    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+    async fn put_keyring(&self, stage: &StageAddress, keyring: &[u8]) -> Result<(), StoreError> {
         self.write()?;
         self.inner.put_keyring(stage, keyring).await
     }
-    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn outputs(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.outputs(stage).await
     }
-    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
+    async fn put_outputs(&self, stage: &StageAddress, record: &[u8]) -> Result<(), StoreError> {
         self.write()?;
         self.inner.put_outputs(stage, record).await
     }
-    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
+    async fn delete_outputs(&self, stage: &StageAddress) -> Result<(), StoreError> {
         self.write()?;
         self.inner.delete_outputs(stage).await
     }
-    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn moved(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         self.inner.moved(stage).await
     }
-    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
+    async fn set_moved(&self, stage: &StageAddress, to: Option<&str>) -> Result<(), StoreError> {
         self.write()?;
         self.inner.set_moved(stage, to).await
     }
-    async fn migrated(&self, stage: &StageId, from: &str) -> Result<(), StoreError> {
+    async fn migrated(&self, stage: &StageAddress, from: &str) -> Result<(), StoreError> {
         self.write()?;
         self.inner.migrated(stage, from).await
     }
-    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn force_unlock(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         self.inner.force_unlock(stage).await
     }
     async fn history(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         before: Option<u64>,
         limit: usize,
     ) -> Result<Option<gesta_iac::History>, StoreError> {
@@ -841,7 +847,7 @@ impl<S: StateStore> StateStore for Crashing<'_, S> {
     }
     async fn reseal_entry(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         seq: u64,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
@@ -876,8 +882,8 @@ impl Drop for TempDir {
 
 // ---- driving the engine -------------------------------------------------------------------
 
-pub fn stage() -> StageId {
-    StageId::new("app", "test").unwrap()
+pub fn stage() -> StageAddress {
+    StageAddress::in_default("app", "test").unwrap()
 }
 
 /// A cloud, a state store, and deterministic instance ids shared by every engine made here.

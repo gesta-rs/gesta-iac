@@ -6,11 +6,16 @@
 //!
 //! - [`Resource`] is a kind of infrastructure: its props, and the [`Resource::Attrs`] the cloud
 //!   reports back. A [`Provider`] creates, updates and deletes it.
-//! - A [`Stack`] holds the declared resources of one [`StageId`]. Props can reference other
+//! - A [`Stack`] holds the declared resources of one [`StageAddress`]. Props can reference other
 //!   resources' attributes through [`Handle::output`] ([`Input::Ref`]); those references are the
 //!   dependency graph.
 //! - An [`Engine`] opens a [`Session`] (locking the stage), which [plans](Session::plan) and
 //!   [applies](Session::apply), recording [`ResourceState`] rows in a [`StateStore`].
+//!
+//! [`identity`] defines the registry's opaque ids and typed address grammar. In particular,
+//! [`StageId`] identifies a registered stage. [`StageAddress`] names it as `project/stack/stage`.
+//! [`StageAddress::in_default`] selects the `default` project for an existing program.
+//! [`StageBinding`] records the registry's resolution of an address, not write authority.
 //!
 //! ## How a run works
 //!
@@ -47,6 +52,10 @@
 //! state key, a passphrase, or a key that a service such as AWS KMS holds ([`kms`]). [`http`] and
 //! [`oidc`] are what a service's crate sends its requests and signs in with.
 //!
+//! [`record`] defines the registry engine's private format 3 records and strict transport.
+//! A journal read authenticates the destination before comparing the pinned index. This
+//! codec does not change the current store format or migrate existing rows.
+//!
 //! ## The command line
 //!
 //! An infra binary hands its program to [`run`], which provides `plan`, `deploy`, `destroy`,
@@ -63,6 +72,7 @@ mod engine;
 mod generated;
 mod history;
 pub mod http;
+pub mod identity;
 mod input;
 pub mod kms;
 mod migrate;
@@ -71,6 +81,7 @@ mod nuke;
 pub mod oidc;
 mod outputs;
 mod plan;
+pub mod record;
 mod resource;
 pub mod seal;
 mod secret;
@@ -88,15 +99,16 @@ pub use generated::{
     GeneratedSecret, GeneratedSecretAttrs, MAX_GENERATED_BYTES, MIN_GENERATED_BYTES,
 };
 pub use history::{Change, OutputsChange, Restore, RowAt};
+pub use identity::{StackAddress, StageAddress, StageBinding, StageId};
 pub use input::{Input, REF_KEY, Reference, Unresolved};
 pub use migrate::{Migrated, migrate};
-pub use names::{InvalidName, MAX_NAME_LEN, StageId};
+pub use names::{InvalidName, MAX_NAME_LEN};
 pub use nuke::{Entry as NukeEntry, Nuke, NukeOptions, NukeReport};
 pub use outputs::{Read, StackRef};
 pub use plan::{Action, Finding, Plan, Step, Summary};
 pub use resource::{
-    Cx, Detail, Diff, Evidence, Listed, Nuking, Observed, Owner, Preflight, Prior, Provider,
-    ProviderError, Providers, Resource, Scope,
+    Cx, Detail, Diff, DiscoveryScope, Evidence, Listed, Nuking, Observed, Owner, Preflight, Prior,
+    Provider, ProviderError, Providers, Resource,
 };
 pub use seal::Sealing;
 pub use secret::{SECRET_KEY, Secret, SecretError};
