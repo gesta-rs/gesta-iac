@@ -45,9 +45,9 @@ struct Manifest {
     stage: StageId,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Install {
+pub(crate) struct Install {
     stage: StageId,
     operation: OperationId,
     revision: u64,
@@ -56,6 +56,21 @@ struct Install {
     participant: String,
     gate_sequence: u64,
     ownership_epoch: u64,
+}
+
+impl Install {
+    pub(crate) fn stage(d: &Decision, head: &str, epoch: u64) -> Self {
+        Self {
+            stage: d.stage,
+            operation: d.operation,
+            revision: d.revision,
+            manifest: d.manifest.clone(),
+            installed: head.to_owned(),
+            participant: "stage".into(),
+            gate_sequence: d.gate_sequence,
+            ownership_epoch: epoch,
+        }
+    }
 }
 
 /// The closed gate and invisible owner changes for one decided manifest. An installation
@@ -69,7 +84,21 @@ pub struct Publication {
     phase: Phase,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Publication", deny_unknown_fields)]
+struct StoredPublication {
+    decision: Decision,
+    installed: String,
+    epoch: u64,
+    #[serde(with = "shadow::StoredShadow")]
+    shadow: Shadow,
+    phase: Phase,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ActivePublication(#[serde(with = "StoredPublication")] pub(crate) Publication);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Phase {
     Staging,
     Flipped,
@@ -147,6 +176,28 @@ impl Publication {
             shadow,
             phase: Phase::Staging,
         })
+    }
+
+    pub(crate) fn check_start(
+        &self,
+        d: &Decision,
+        ack: &Install,
+        root: &str,
+        branch: Option<Value>,
+    ) -> Result<(), Error> {
+        let mut expected = Shadow::new(d.stage, d.operation, d.manifest.clone(), root.to_owned())?;
+        if let Some(page) = branch {
+            expected.expand(page)?;
+        }
+        if self.decision != *d
+            || self.installed != ack.installed
+            || self.epoch != ack.ownership_epoch
+            || self.phase != Phase::Staging
+            || self.shadow != expected
+        {
+            return Err(Error::DecisionMismatch);
+        }
+        Ok(())
     }
 
     pub fn progress(&self) -> &Progress {

@@ -37,6 +37,7 @@ pub(super) struct Ledger {
     costs: Costs,
     operations: BTreeMap<StageId, Work>,
     decisions: BTreeMap<StageId, crate::ownership::Decision>,
+    publications: BTreeMap<StageId, crate::ownership::ActivePublication>,
     claims: Claims,
 }
 
@@ -461,6 +462,7 @@ impl Registry {
                 costs,
                 operations: BTreeMap::new(),
                 decisions: BTreeMap::new(),
+                publications: BTreeMap::new(),
                 claims: Claims::default(),
             });
             s.writer_changed = true;

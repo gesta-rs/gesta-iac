@@ -215,6 +215,8 @@ pub(super) fn check(
     assert_eq!(a.verify_inventory(g, &request, now), Err(D::StaleCursor.into()));
     let id = &request.manifest;
     assert_eq!(a.publication_result(g, op, now), Ok(None));
+    assert_eq!(a.install_publication(g, op, id, now), Err(D::Blocked.into()));
+    assert_eq!(b.begin_ownership(g, op, id, now), Err(D::Blocked.into()));
     assert!(publish(a, g, id, g.expires_ms).is_err());
     assert_eq!(publish(a, g, &wrong.manifest, now()), Err(Error::DecisionMismatch));
     let wrong_path =
@@ -238,6 +240,27 @@ pub(super) fn check(
     };
     assert_eq!(b.current_base(binding), current);
     assert_eq!(publish(b, g, &wrong.manifest, now()), Err(Error::DecisionMismatch));
+    if local {
+        assert_eq!(a.install_publication(g, op, id, now), Err(D::Blocked.into()));
+        assert_eq!(b.begin_ownership(g, op, id, now), Err(D::Blocked.into()));
+    } else {
+        assert_eq!(a.installed_head(g, op, id, now), Ok(None));
+        assert_eq!(
+            a.install_publication(g, op, &wrong.manifest, now),
+            Err(Error::DecisionMismatch)
+        );
+        assert_eq!(b.begin_ownership(g, op, id, now), Err(D::Blocked.into()));
+        assert!(a.install_publication(g, op, id, || g.expires_ms).is_err());
+        assert_eq!(b.installed_head(g, op, id, now), Ok(None));
+        // Lose the writer at a different durable boundary for each order.
+        if name != "first" {
+            a.install_publication(g, op, id, now).unwrap();
+            assert_eq!(b.current_base(binding), Err(Error::Fenced));
+            if name == "create-first" {
+                b.begin_ownership(g, op, id, now).unwrap();
+            }
+        }
+    }
     let mut lease = body("takeover");
     lease["nonce"] = json!("0000000000000000000000000000fafa");
     lease["holder"] = json!("recover-decision");
@@ -249,4 +272,34 @@ pub(super) fn check(
     assert_eq!(a.publication_result(&next, op, later), Ok(Some(result.clone())));
     assert_eq!(publish(b, &next, id, later()), Ok(result));
     assert_eq!(a.current_base(binding), current);
+    if local {
+        return;
+    }
+    assert!(a.install_publication(g, op, id, later).is_err());
+    assert!(a.begin_ownership(g, op, id, later).is_err());
+    let mut ack = P[&format!("{name}-install")]["expect"]["ok"].clone();
+    let mut progress = P[&format!("{name}-begin")]["expect"]["ok"].clone();
+    if name != "first" {
+        ack["manifest"] = json!(id);
+        progress["manifest"] = json!(id);
+    }
+    assert_eq!(a.install_publication(&next, op, id, later), Ok(ack.clone()));
+    assert_eq!(
+        b.installed_head(&next, op, id, later).unwrap().unwrap(),
+        *page(&manifest["candidate_head"])
+    );
+    assert_eq!(b.current_base(binding), Err(Error::Fenced));
+    assert_eq!(b.begin_ownership(&next, op, &wrong.manifest, later), Err(Error::DecisionMismatch));
+    for registry in [a, b] {
+        assert_eq!(
+            to_value(registry.begin_ownership(&next, op, id, later).unwrap()).unwrap(),
+            progress
+        );
+        assert_eq!(registry.install_publication(&next, op, id, later), Ok(ack.clone()));
+        assert_eq!(registry.current_base(binding), Err(Error::Fenced));
+        assert_eq!(
+            to_value(registry.dispatch_roots(&next, plan, later).unwrap().dirty).unwrap(),
+            cp["dirty"]
+        );
+    }
 }

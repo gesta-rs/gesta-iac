@@ -17,7 +17,8 @@ use std::collections::BTreeMap;
 pub type OwnerChanges = BTreeMap<ResourceId, Option<Owner>>;
 
 /// Public cursor only. A message never supplies its own completion or visibility flag.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Progress {
     pub operation: OperationId,
     pub manifest: String,
@@ -41,7 +42,8 @@ struct Branch {
     kind: String,
     children: Vec<Child>,
 }
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct Page {
     hash: String,
     min: Option<ResourceId>,
@@ -67,7 +69,7 @@ struct Change {
 }
 
 /// Removal evidence is retained separately from the new set of active copies.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub enum CopyDisposition {
     Deleted {
@@ -121,7 +123,7 @@ impl Change {
 
 /// Already admitted delta pages only. Verify the transferred bytes independently of
 /// the stage's object dictionary. Keep the remaining suffix private to this transaction.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct Shadow {
     stage: StageId,
     cursor: Progress,
@@ -131,6 +133,21 @@ pub struct Shadow {
     last: Option<[u8; 32]>,
     pub(super) changes: OwnerChanges,
     pub(super) dispositions: BTreeMap<ResourceId, CopyDisposition>,
+}
+
+// Only the local transaction codec can deserialize a shadow. Participant
+// messages must go through the checked branch and batch transitions.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Shadow", deny_unknown_fields)]
+pub(super) struct StoredShadow {
+    stage: StageId,
+    cursor: Progress,
+    frontier: Vec<Page>,
+    pages: usize,
+    cached: Vec<Value>,
+    last: Option<[u8; 32]>,
+    changes: OwnerChanges,
+    dispositions: BTreeMap<ResourceId, CopyDisposition>,
 }
 
 #[derive(Deserialize)]

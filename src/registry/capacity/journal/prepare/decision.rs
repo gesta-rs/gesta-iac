@@ -47,7 +47,7 @@ impl Prepared {
         }
         Ok(digest(proof, "manifest")?.to_owned())
     }
-    fn decision(&self, w: &Work, stage: StageId) -> Result<Decision, Error> {
+    pub(super) fn decision(&self, w: &Work, stage: StageId) -> Result<Decision, Error> {
         let manifest = self.verified_manifest(w, stage)?;
         if self.swap.is_some() || self.manifest.get("acks") != Some(&json!(["stage", "registry"])) {
             return Err(Error::DecisionMismatch);
@@ -88,7 +88,7 @@ impl Prepared {
     }
 }
 
-fn receipt(d: &Decision) -> Result<Value, Error> {
+pub(super) fn receipt(d: &Decision) -> Result<Value, Error> {
     serde_json::to_value(d).map_err(|_| Error::Recovery)
 }
 
@@ -101,9 +101,13 @@ impl Ledger {
                 return Err(Error::Recovery);
             }
         }
-        Ok(())
+        self.validate_installs()
     }
-    fn publication(&self, g: &Grant, operation: OperationId) -> Result<(&Work, &Prepared), Error> {
+    pub(super) fn publication(
+        &self,
+        g: &Grant,
+        operation: OperationId,
+    ) -> Result<(&Work, &Prepared), Error> {
         self.require_admission(g.stage, operation)?;
         let w = self.operations.get(&g.stage).ok_or(Error::Recovery)?;
         w.check(g, operation, w.open.requested_capacity)?;
