@@ -2,17 +2,22 @@
 //! Registration does not acquire a lease. A replay returns historical metadata, so resolve
 //! the current binding and membership again before acquiring writer authority.
 
+mod grant;
 mod local;
+mod stage;
 mod state;
+mod writer;
 use crate::identity::{
     OperationId, ProjectId, StackId, StageAddress, StageBinding, StageId, StoreId,
 };
+pub use grant::{Action, Grant, Mode};
 use serde::{Deserialize, Serialize};
 use state::State;
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+pub use writer::Lease;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -51,6 +56,40 @@ pub enum Error {
     InvalidLimit,
     #[error("counter_exhausted")]
     CounterExhausted,
+    #[error("lease_lost")]
+    LeaseLost,
+    #[error("lease_busy")]
+    LeaseBusy,
+    #[error("stale_writer")]
+    StaleWriter,
+    #[error("stale_permit")]
+    StalePermit,
+    #[error("stale_binding")]
+    StaleBinding,
+    #[error("wrong_store")]
+    WrongStore,
+    #[error("wrong_stage")]
+    WrongStage,
+    #[error("grant_mismatch")]
+    GrantMismatch,
+    #[error("wrong_operation")]
+    WrongOperation,
+    #[error("recovery_only")]
+    RecoveryOnly,
+    #[error("outside_scope")]
+    OutsideScope,
+    #[error("bad_request")]
+    BadRequest,
+    #[error("lease_mismatch")]
+    LeaseMismatch,
+    #[error("unknown_stage")]
+    UnknownStage,
+    #[error("key_reserved")]
+    KeyReserved,
+    #[error("invalid_parent")]
+    InvalidParent,
+    #[error("reservation_mismatch")]
+    ReservationMismatch,
 }
 
 /// One conditional bootstrap. Retry with the original request and candidates.

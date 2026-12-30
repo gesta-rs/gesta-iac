@@ -1,4 +1,7 @@
+use super::stage::Pending;
+use super::writer::Writer;
 use super::{CreateProject, Error, Initialize, Metadata, Page, Project, Register};
+use crate::identity::StageId;
 use crate::identity::{
     self, OperationId, ProjectId, StackAddress, StackId, StageAddress, StageBinding, StoreId,
 };
@@ -27,17 +30,26 @@ pub(super) struct State {
     names: BTreeMap<ProjectId, String>,
     stacks: BTreeMap<StackAddress, StackId>,
     bindings: BTreeMap<StageAddress, StageBinding>,
+    pub(super) stages: BTreeMap<StageId, u64>,
+    pub(super) writers: BTreeMap<StageId, Writer>,
+    pub(super) pending: BTreeMap<StageId, Pending>,
+    pub(super) writer_changed: bool,
 }
 
 impl Serialize for State {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.receipts.serialize(serializer)
+        // A local transaction holds separate registry and stage partitions. No
+        // declaration key is part of a registration receipt or a writer grant.
+        (&self.receipts, &self.writers, &self.pending).serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for State {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let receipts = Vec::<Receipt>::deserialize(d)?;
+        let (receipts, writers, pending) =
+            <(Vec<Receipt>, BTreeMap<StageId, Writer>, BTreeMap<StageId, Pending>)>::deserialize(
+                d,
+            )?;
         let mut state = Self::default();
         if receipts.is_empty() {
             return Err(D::Error::custom(Error::Recovery));
@@ -58,6 +70,26 @@ impl<'de> Deserialize<'de> for State {
                 return Err(D::Error::custom(Error::Recovery));
             }
         }
+        let store = state.discover(None).map_err(D::Error::custom)?.store;
+        for (stage, writer) in &writers {
+            let binding =
+                state.stages.get(stage).ok_or_else(|| D::Error::custom(Error::Recovery))?;
+            writer
+                .validate(store, *stage, *binding, state.generation())
+                .map_err(D::Error::custom)?;
+            if let Some(operation) = writer.operation()
+                && pending.get(stage).map(Pending::operation) != Some(operation)
+            {
+                return Err(D::Error::custom(Error::Recovery));
+            }
+        }
+        for (stage, rows) in &pending {
+            if rows.stage() != *stage || !writers.contains_key(stage) {
+                return Err(D::Error::custom(Error::Recovery));
+            }
+        }
+        state.pending = pending;
+        state.writers = writers;
         Ok(state)
     }
 }
@@ -216,6 +248,7 @@ impl State {
         self.ids.insert(stack_id);
         self.ids.insert(stage_id);
         self.stacks.insert(response.address().stack().clone(), req.stack);
+        self.stages.insert(req.stage, response.generation());
         self.bindings.insert(response.address().clone(), response.clone());
         self.record(req.request, Receipt::Register { request: req, response: response.clone() });
         Ok(response)

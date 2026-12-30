@@ -185,7 +185,7 @@ pub(super) fn update<T>(
     let (mut state, previous) = load(&root, &dir)?;
     let before = state.generation();
     let result = f(&mut state)?;
-    if state.generation() > before {
+    if state.generation() > before || state.writer_changed {
         if previous.is_none() {
             let mut builder = fs::DirBuilder::new();
             #[cfg(unix)]
