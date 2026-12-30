@@ -32,6 +32,8 @@ struct Stored {
     outcome_limit: u64,
     locator_limit: u64,
     admitted_by: Option<u64>,
+    attempt: u64,
+    not_applied_final: bool,
 }
 
 fn version(bytes: &[u8]) -> String {
@@ -81,6 +83,11 @@ impl Journal {
                 || slot.resolution.action != "create"
                 || slot.resolution.mode != "approved"
                 || slot.admitted_by.is_some() != (claim.status != ClaimStatus::Reserved)
+                || slot.admitted_by.is_some() != (slot.attempt != 0)
+                || slot.attempt > MAX_COUNTER
+                || (slot.not_applied_final && e.outcome != "unknown")
+                || (slot.attempt == 0 && e.outcome != "pending")
+                || (slot.attempt > 1 && e.outcome == "pending")
             {
                 return Err(Error::Recovery);
             }
@@ -243,6 +250,17 @@ impl Registry {
         write: JournalWrite<'_>,
         clock: impl FnOnce() -> u64,
     ) -> Result<JournalEntry, Error> {
+        self.record_attempt(g, c, write, 1, clock)
+    }
+
+    fn record_attempt(
+        &self,
+        g: &Grant,
+        c: &Create<'_>,
+        write: JournalWrite<'_>,
+        attempt: u64,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<JournalEntry, Error> {
         self.update(false, |s| {
             s.check_writer(g, clock())?;
             check_binding(s, g, c)?;
@@ -297,6 +315,11 @@ impl Registry {
                 && slot.entry.version == version
             {
                 return Ok(slot.entry.clone());
+            }
+            if old.is_some_and(|slot| {
+                slot.not_applied_final || (slot.attempt != 0 && slot.attempt != attempt)
+            }) {
+                return Err(Denied::StaleJournal.into());
             }
             if old.map(|r| r.entry.version.as_str()) != write.expected {
                 return Err(Denied::StaleJournal.into());
@@ -374,6 +397,8 @@ impl Registry {
                 outcome_limit,
                 locator_limit,
                 admitted_by: old.and_then(|s| s.admitted_by),
+                attempt: old.map_or(0, |s| s.attempt),
+                not_applied_final: false,
             };
             let work = book.operations.get_mut(&g.stage).ok_or(Error::Recovery)?;
             if entry.outcome == "unknown" {
@@ -433,6 +458,7 @@ impl Registry {
                 .ok_or(Error::Recovery)?;
             book.claims.0.dispatch(claim).map_err(|_| Denied::DispatchConflict)?;
             slot.admitted_by = Some(g.writer_generation);
+            slot.attempt = 1;
             s.writer_changed = true;
             Ok(())
         })
@@ -463,6 +489,8 @@ impl Registry {
                 intent: transport::decode(&stored.intent).map_err(Denied::from)?,
                 frame: transport::decode(&stored.frame).map_err(Denied::from)?,
                 admitted: stored.admitted_by.is_some(),
+                attempt: stored.attempt,
+                not_applied_final: stored.not_applied_final,
             })
         })
     }

@@ -2,8 +2,8 @@ use super::{Denied, Error, Grant, Mode, Refusal, Registry, check_binding, check_
 use crate::{
     Action, Cx, Preflight, Resource,
     dispatch::{
-        Create, CreateProvider, CreateResult, JournalWrite, Recovery, RecoveryRequest, Snapshot,
-        field,
+        Correlation, Create, CreateProvider, CreateResult, JournalWrite, Recovery, RecoveryRequest,
+        Retry, Snapshot, field,
     },
     record::{JournalIndex, Record, Slot, Value, transport},
     resource::Adopt,
@@ -78,7 +78,30 @@ impl Registry {
         dirty_generation: u64,
         clock: impl Fn() -> u64,
     ) -> Result<CreateResult, Error> {
-        self.drive_create(g, c, provider, Some((proposed, dirty_generation)), clock).await
+        self.drive_create(
+            g,
+            c,
+            provider,
+            Some(Retry { attempt: 0, proposed, dirty_generation }),
+            clock,
+        )
+        .await
+    }
+
+    /// Reissue exactly one approved call after `NotAppliedFinal`. Recheck the grant,
+    /// scope, dirty generation and destination before consuming the durable proof.
+    pub async fn retry_create<R: Resource>(
+        &self,
+        g: &Grant,
+        c: &Create<'_>,
+        provider: &impl CreateProvider<R>,
+        retry: Retry<'_>,
+        clock: impl Fn() -> u64,
+    ) -> Result<CreateResult, Error> {
+        if retry.attempt == 0 {
+            return Err(Denied::Inconclusive.into());
+        }
+        self.drive_create(g, c, provider, Some(retry), clock).await
     }
 
     /// Ask for evidence about an admitted create. A successor can settle the original
@@ -123,7 +146,10 @@ impl Registry {
             check_binding(s, g, c)?;
             let w = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?.checked(g, c.plan)?;
             let slot = w.journal.slots.get(&c.dispatch).ok_or(Denied::MissingObject)?;
-            if slot.entry != *entry || slot.admitted_by.is_some() != snapshot.admitted {
+            if slot.entry != *entry
+                || slot.attempt != snapshot.attempt
+                || slot.not_applied_final != snapshot.not_applied_final
+            {
                 return Err(Denied::StaleJournal.into());
             }
             if c.predecessor.len() > 4096
@@ -157,12 +183,70 @@ impl Registry {
         Ok(Attempt { snapshot, journal, index, limit, cx, generation })
     }
 
+    // The journal remains unknown across retries. Its digest alone cannot fence
+    // an answer from an earlier attempt, so both transitions also compare the ordinal.
+    fn change_finality(
+        &self,
+        g: &Grant,
+        c: &Create<'_>,
+        entry: &crate::dispatch::JournalEntry,
+        attempt: u64,
+        consume_at: Option<u64>,
+        now: u64,
+    ) -> Result<(), Error> {
+        self.update(false, |s| {
+            s.check_writer(g, now)?;
+            check_binding(s, g, c)?;
+            let book = s.ledger.as_mut().ok_or(Refusal::BoundsPending)?;
+            let w = book.checked(g, c.plan)?;
+            if let Some(generation) = consume_at {
+                g.authorize(
+                    crate::registry::Action::DispatchNext,
+                    c.plan.operation(),
+                    Some(c.dispatch),
+                    Some(entry.dispatch),
+                )?;
+                w.journal.covers(entry.resource, generation)?;
+            }
+            let slot = book
+                .operations
+                .get_mut(&g.stage)
+                .and_then(|w| w.journal.slots.get_mut(&c.dispatch))
+                .ok_or(Denied::MissingObject)?;
+            if slot.entry != *entry
+                || slot.entry.outcome != "unknown"
+                || slot.attempt != attempt
+                || attempt == 0
+            {
+                return Err(Denied::StaleJournal.into());
+            }
+            if consume_at.is_some() {
+                if !slot.not_applied_final {
+                    return Err(Denied::Inconclusive.into());
+                }
+                if attempt >= crate::record::MAX_COUNTER {
+                    return Err(Error::CounterExhausted);
+                }
+                slot.attempt += 1;
+                slot.admitted_by = Some(g.writer_generation);
+                slot.not_applied_final = false;
+            } else {
+                if slot.not_applied_final {
+                    return Ok(());
+                }
+                slot.not_applied_final = true;
+            }
+            s.writer_changed = true;
+            Ok(())
+        })
+    }
+
     async fn drive_create<R: Resource>(
         &self,
         g: &Grant,
         c: &Create<'_>,
         provider: &impl CreateProvider<R>,
-        start: Option<(&crate::record::Map, u64)>,
+        start: Option<Retry<'_>>,
         clock: impl Fn() -> u64,
     ) -> Result<CreateResult, Error> {
         let approval = c.plan.open_intent(c.binding, c.key, c.dispatch, c.intent)?;
@@ -179,11 +263,39 @@ impl Registry {
         let props: R =
             serde_json::from_slice(field(proposal, "props")?.bytes().map_err(Denied::from)?)
                 .map_err(|_| Denied::InvalidProps)?;
+        let attempt = self.attempt(g, c, &approval, clock())?;
+        let entry = &attempt.snapshot.entry;
+        let previous = attempt.snapshot.attempt;
+        let number = if let Some(send) = &start {
+            if send.attempt != previous {
+                return Err(Denied::DispatchConflict.into());
+            }
+            if previous != 0 && !attempt.snapshot.not_applied_final {
+                return Err(Denied::Inconclusive.into());
+            }
+            if previous >= crate::record::MAX_COUNTER {
+                return Err(Error::CounterExhausted);
+            }
+            previous + 1
+        } else {
+            if previous == 0 {
+                return Err(Denied::DispatchConflict.into());
+            }
+            if attempt.snapshot.not_applied_final {
+                return Ok(CreateResult::NotAppliedFinal);
+            }
+            match entry.outcome.as_str() {
+                "observed" => return Ok(CreateResult::Observed),
+                "failed" => return Ok(CreateResult::Failed),
+                _ => previous,
+            }
+        };
         let request = RecoveryRequest {
             stage: g.stage,
             operation: c.plan.operation(),
             resource: step.resource,
             dispatch: c.dispatch,
+            attempt: number,
             intent: &step.version,
             action: step.action(),
             instance: step.instance,
@@ -192,26 +304,15 @@ impl Registry {
             props: &props,
             prior: None,
         };
-        let attempt = self.attempt(g, c, &approval, clock())?;
-        let entry = &attempt.snapshot.entry;
-        if start.is_none() {
-            match entry.outcome.as_str() {
-                "observed" => return Ok(CreateResult::Observed),
-                "failed" => return Ok(CreateResult::Failed),
-                _ => {}
-            }
-        }
-        if start.is_some() == attempt.snapshot.admitted {
-            return Err(Denied::DispatchConflict.into());
-        }
+        let evidence = request.correlation();
         let unknown = if entry.outcome == "pending" {
             Some(attempt.frame(c, "unknown", None)?)
         } else {
             None
         };
         let cx = &attempt.cx;
-        let result = if let Some((proposed, generation)) = start {
-            if g.mode != Mode::Active {
+        let result = if let Some(Retry { proposed, dirty_generation: generation, .. }) = start {
+            if previous == 0 && g.mode != Mode::Active {
                 return Err(Error::RecoveryOnly);
             }
             if generation != attempt.generation {
@@ -237,38 +338,57 @@ impl Registry {
             if provider.scope() != scope {
                 return Err(Denied::ScopeChanged.into());
             }
-            self.admit_create(g, c, proposed, &entry.version, generation, &clock)?;
+            if previous == 0 {
+                self.admit_create(g, c, proposed, &entry.version, generation, &clock)?;
+            } else {
+                self.change_finality(g, c, entry, previous, Some(generation), clock())?;
+            }
             provider.create(cx, &request).await.map(Recovery::Applied)
         } else {
             self.check_writer(g, &clock)?;
             provider.recover(cx, request).await
         };
+        let result = result.unwrap_or(Recovery::Inconclusive);
+        let journal = attempt.journal.payload().map_err(Denied::from)?;
+        let target = field(journal, "proposed")?.map().map_err(Denied::from)?;
+        let verdict = Correlation {
+            dispatch: entry.dispatch,
+            intent: &step.version,
+            action: field(journal, "action")?.text().map_err(Denied::from)?,
+            instance: step.instance,
+            scope: provider.scope(),
+            lookup: field(target, "lookup")?.bytes().map_err(Denied::from)?,
+        }
+        .check(&evidence, &result)?;
+        use crate::dispatch::Verdict;
         let mut status = CreateResult::Unknown;
-        let mut invalid = false;
-        let frame = match result {
-            Ok(Recovery::Applied(attrs)) => match attempt.observed(c, &attrs) {
-                Ok(frame) => {
-                    status = CreateResult::Observed;
-                    Some(frame)
+        let frame = match verdict {
+            Verdict::Record => {
+                let Recovery::Applied(attrs) = result else {
+                    return Err(Denied::InvalidRecovery.into());
+                };
+                match attempt.observed(c, &attrs) {
+                    Ok(frame) => {
+                        status = CreateResult::Observed;
+                        Some(frame)
+                    }
+                    Err(_) => unknown,
                 }
-                Err(_) => unknown,
-            },
-            Ok(Recovery::RefusedFinal) => {
+            }
+            Verdict::Fail => {
                 status = CreateResult::Failed;
                 Some(attempt.frame(c, "failed", None)?)
             }
-            Ok(Recovery::NotAppliedFinal) => {
+            Verdict::Retry => {
                 status = CreateResult::NotAppliedFinal;
                 unknown
             }
-            Ok(Recovery::Deleted) => {
-                invalid = true;
-                unknown
-            }
-            Err(_) | Ok(Recovery::Inconclusive) => unknown,
+            Verdict::RecordDeleted => return Err(Denied::InvalidRecovery.into()),
+            Verdict::Wait => unknown,
         };
-        if let Some(frame) = frame {
-            self.record_create(
+        let written;
+        let current = if let Some(frame) = frame {
+            written = self.record_attempt(
                 g,
                 c,
                 JournalWrite {
@@ -276,16 +396,20 @@ impl Registry {
                     expected: Some(&entry.version),
                     dirty_generation: None,
                 },
-                clock,
+                number,
+                &clock,
             )?;
+            &written
         } else {
-            let current = self.read_dispatch(g, c.plan, c.dispatch, clock)?;
-            if current.entry != *entry {
+            entry
+        };
+        if status == CreateResult::NotAppliedFinal {
+            self.change_finality(g, c, current, number, None, clock())?;
+        } else if status == CreateResult::Unknown && entry.outcome == "unknown" {
+            let latest = self.read_dispatch(g, c.plan, c.dispatch, clock)?;
+            if latest.entry != *current || latest.attempt != number || latest.not_applied_final {
                 return Err(Denied::StaleJournal.into());
             }
-        }
-        if invalid {
-            return Err(Denied::InvalidRecovery.into());
         }
         Ok(status)
     }

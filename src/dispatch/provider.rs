@@ -23,6 +23,8 @@ pub struct RecoveryRequest<'a, P, A> {
     pub operation: OperationId,
     pub resource: ResourceId,
     pub dispatch: DispatchId,
+    /// One-based attempt within this dispatch. A finality proof must cover this attempt.
+    pub attempt: u64,
     pub intent: &'a str,
     pub action: &'a str,
     pub instance: InstanceId,
@@ -50,6 +52,14 @@ pub trait CreateProvider<R: Resource>: Provider<R> {
         cx: &Cx,
         request: &RecoveryRequest<'_, R, R::Attrs>,
     ) -> impl Future<Output = Result<R::Attrs, ProviderError>>;
+}
+
+/// An explicit retry of the given attempt, not of whichever attempt is current
+/// when the request arrives. A repeated request cannot consume a later proof.
+pub struct Retry<'a> {
+    pub attempt: u64,
+    pub dirty_generation: u64,
+    pub proposed: &'a crate::record::Map,
 }
 
 /// A terminal result is reported only after the journal CAS. Neither unresolved

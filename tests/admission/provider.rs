@@ -1,7 +1,7 @@
 use super::*;
 use gesta_iac::{
     Cx, Observed, Prior, Provider, ProviderError, Resource,
-    dispatch::{CreateProvider, CreateResult as Outcome, Recovery, RecoveryRequest},
+    dispatch::{CreateProvider, CreateResult as Outcome, Recovery, RecoveryRequest, Retry},
     record::{JournalIndex, Map, Slot},
 };
 use pollster::FutureExt as _;
@@ -26,6 +26,7 @@ struct Account {
     proof: RefCell<Option<Recovery<String>>>,
     clock: Cell<u64>,
     expire_at: Cell<Option<u64>>,
+    delay_next: Cell<bool>,
 }
 fn correlation(cx: &Cx, r: &Request<'_>) -> Value {
     assert!(!cx.fresh());
@@ -89,7 +90,21 @@ impl Provider<Queue> for Account {
     async fn recover(&self, cx: &Cx, r: Request<'_>) -> Result<Recovery<String>, ProviderError> {
         self.probes.set(self.probes.get() + 1);
         assert_eq!(self.correlation.borrow().as_ref(), Some(&correlation(cx, &r)));
-        match self.proof.take() {
+        assert_eq!(r.attempt, u64::from(self.calls.get()));
+        let proof = self.proof.take();
+        if self.delay_next.replace(false) {
+            let mut waiting = true;
+            std::future::poll_fn(|cx| {
+                if std::mem::take(&mut waiting) {
+                    cx.waker().wake_by_ref();
+                    std::task::Poll::Pending
+                } else {
+                    std::task::Poll::Ready(())
+                }
+            })
+            .await;
+        }
+        match proof {
             Some(Recovery::Inconclusive) => Legacy.recover(cx, r).await,
             Some(proof) => Ok(proof),
             None => Err(ProviderError::new("transport")),
@@ -105,7 +120,11 @@ impl CreateProvider<Queue> for Account {
     }
     async fn create(&self, cx: &Cx, r: &Request<'_>) -> Result<String, ProviderError> {
         self.calls.set(self.calls.get() + 1);
-        self.correlation.replace(Some(correlation(cx, r)));
+        assert_eq!(r.attempt, u64::from(self.calls.get()));
+        let current = correlation(cx, r);
+        if let Some(original) = self.correlation.replace(Some(current.clone())) {
+            assert_eq!(original, current);
+        }
         if let Some(expiry) = self.expire_at.get() {
             self.clock.set(expiry);
         }
@@ -220,6 +239,110 @@ fn validate_before_create_and_settle_once() {
 }
 
 #[test]
+fn only_one_retry_consumes_a_durable_final_proof_after_takeover() {
+    prepared(|a, b, g, c, p, account| {
+        let retry = |number| Retry { attempt: number, dirty_generation: 1, proposed: p };
+        let now = || 3000;
+        assert_eq!(a.execute_create(&g, &c, &account, p, 1, now).block_on(), Ok(Outcome::Unknown));
+        assert_eq!(
+            b.retry_create(&g, &c, &account, retry(1), now).block_on(),
+            Err(D::Inconclusive.into())
+        );
+        account.proof.replace(Some(Recovery::NotAppliedFinal));
+        assert_eq!(
+            a.recover_create(&g, &c, &account, now).block_on(),
+            Ok(Outcome::NotAppliedFinal)
+        );
+        let later = || g.expires_ms;
+        let successor = b.acquire(g.stage, from_value(body("takeover")).unwrap(), later).unwrap();
+        let stored = b.read_dispatch(&successor, c.plan, c.dispatch, later).unwrap();
+        assert_eq!(stored.attempt, 1);
+        assert!(stored.not_applied_final);
+        assert_eq!(
+            b.recover_create(&successor, &c, &account, later).block_on(),
+            Ok(Outcome::NotAppliedFinal)
+        );
+        assert_eq!(account.probes.get(), 1);
+        assert!(a.retry_create(&g, &c, &account, retry(1), later).block_on().is_err());
+        assert_eq!(
+            b.retry_create(
+                &successor,
+                &c,
+                &account,
+                Retry { dirty_generation: 0, ..retry(1) },
+                later
+            )
+            .block_on(),
+            Err(D::StaleDirty.into())
+        );
+        account.occupied.set(true);
+        assert_eq!(
+            b.retry_create(&successor, &c, &account, retry(1), later).block_on(),
+            Err(D::ForeignOwner.into())
+        );
+        account.occupied.set(false);
+        assert_eq!(account.calls.get(), 1);
+        account.reply.replace(Some("retried".into()));
+        assert_eq!(
+            a.retry_create(&successor, &c, &account, retry(1), later).block_on(),
+            Ok(Outcome::Observed)
+        );
+        assert_eq!(
+            b.retry_create(&successor, &c, &account, retry(1), later).block_on(),
+            Err(D::DispatchConflict.into())
+        );
+        let settled = b.read_dispatch(&successor, c.plan, c.dispatch, later).unwrap();
+        assert_eq!(settled.entry.outcome, "observed");
+        assert_eq!(settled.attempt, 2);
+        assert!(!settled.not_applied_final);
+        assert_eq!(account.calls.get(), 2);
+    });
+}
+
+#[test]
+fn late_proof_cannot_authorize_another_call_under_the_same_unknown_digest() {
+    use std::task::{Context, Waker};
+    prepared(|a, b, g, c, p, account| {
+        let now = || 3000;
+        let retry = |number| Retry { attempt: number, dirty_generation: 1, proposed: p };
+        assert_eq!(a.execute_create(&g, &c, &account, p, 1, now).block_on(), Ok(Outcome::Unknown));
+        let before = b.read_dispatch(&g, c.plan, c.dispatch, now).unwrap();
+        account.proof.replace(Some(Recovery::NotAppliedFinal));
+        account.delay_next.set(true);
+        let mut delayed = std::pin::pin!(a.recover_create(&g, &c, &account, now));
+        assert!(delayed.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        account.proof.replace(Some(Recovery::NotAppliedFinal));
+        assert_eq!(
+            b.recover_create(&g, &c, &account, now).block_on(),
+            Ok(Outcome::NotAppliedFinal)
+        );
+        assert_eq!(
+            b.retry_create(&g, &c, &account, retry(1), now).block_on(),
+            Ok(Outcome::Unknown)
+        );
+        assert_eq!(delayed.block_on(), Err(D::StaleJournal.into()));
+        let second = a.read_dispatch(&g, c.plan, c.dispatch, now).unwrap();
+        assert_eq!(second.entry, before.entry);
+        assert_eq!(second.attempt, 2);
+        assert!(!second.not_applied_final);
+        assert_eq!(
+            b.retry_create(&g, &c, &account, retry(2), now).block_on(),
+            Err(D::Inconclusive.into())
+        );
+        account.proof.replace(Some(Recovery::NotAppliedFinal));
+        assert_eq!(
+            a.recover_create(&g, &c, &account, now).block_on(),
+            Ok(Outcome::NotAppliedFinal)
+        );
+        assert_eq!(
+            b.retry_create(&g, &c, &account, retry(1), now).block_on(),
+            Err(D::DispatchConflict.into())
+        );
+        assert_eq!(account.calls.get(), 2);
+    });
+}
+
+#[test]
 fn oversized_success_and_transport_failure_keep_the_reservation() {
     for oversized in [false, true] {
         prepared(|a, b, g, c, p, account| {
@@ -243,16 +366,6 @@ fn oversized_success_and_transport_failure_keep_the_reservation() {
                     Ok(Outcome::Observed)
                 );
             } else {
-                account.proof.replace(Some(Recovery::NotAppliedFinal));
-                assert_eq!(
-                    b.recover_create(&g, &c, &account, now).block_on(),
-                    Ok(Outcome::NotAppliedFinal)
-                );
-                assert_eq!(
-                    a.read_dispatch(&g, c.plan, c.dispatch, now).unwrap().entry,
-                    snapshot.entry
-                );
-                assert!(b.execute_create(&g, &c, &account, p, 1, now).block_on().is_err());
                 account.proof.replace(Some(Recovery::RefusedFinal));
                 assert_eq!(a.recover_create(&g, &c, &account, now).block_on(), Ok(Outcome::Failed));
                 assert_eq!(

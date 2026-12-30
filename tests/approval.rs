@@ -52,6 +52,49 @@ fn proposal(value: Json) -> Map {
 }
 
 #[test]
+fn provider_evidence_is_bound_to_every_pinned_field() {
+    use gesta_iac::dispatch::{Correlation, Recovery, Verdict};
+    fn correlation(m: &Map) -> Correlation<'_> {
+        Correlation {
+            dispatch: m["dispatch"].text().unwrap().parse().unwrap(),
+            intent: m["intent"].text().unwrap(),
+            action: m["action"].text().unwrap(),
+            instance: m["instance"].text().unwrap().parse().unwrap(),
+            lookup: m["lookup"].bytes().unwrap(),
+            scope: m["scope"].bytes().unwrap(),
+        }
+    }
+    let mut count = 0;
+    for line in APPROVAL.lines() {
+        let mut case: Json = serde_json::from_str(line).unwrap();
+        if case["check"] != "provider_evidence" {
+            continue;
+        }
+        count += 1;
+        let input = proposal(case["input"].take());
+        let evidence = input["evidence"].map().unwrap();
+        let proof = match evidence["proof"].text().unwrap() {
+            "absent" | "present" => Recovery::Inconclusive,
+            "deleted" => Recovery::Deleted,
+            "applied" => Recovery::Applied(()),
+            "not_applied_final" => Recovery::NotAppliedFinal,
+            "refusal_final" => Recovery::RefusedFinal,
+            other => panic!("unknown proof {other}"),
+        };
+        let actual = correlation(&input).check(&correlation(evidence), &proof);
+        let result = match actual {
+            Ok(v) => serde_json::json!({"ok":match v{
+                Verdict::Wait=>"wait",Verdict::Record=>"record",Verdict::RecordDeleted=>"record_deleted",
+                Verdict::Retry=>"retry",Verdict::Fail=>"fail",_=>panic!("unknown verdict")
+            }}),
+            Err(e) => serde_json::json!({"error":e.to_string()}),
+        };
+        assert_eq!(case["expect"], result, "{}", case["case"]);
+    }
+    assert_eq!(count, 14);
+}
+
+#[test]
 fn frozen_approval_ceiling() {
     let versions = serde_json::from_str(VERSIONS).unwrap();
     for mut case in cases() {

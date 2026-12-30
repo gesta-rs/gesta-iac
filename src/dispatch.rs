@@ -1,6 +1,8 @@
 //! Dispatch preparation. A public plan proves membership, not consent. Authenticate
 //! the exact sealed approval before comparing a provider's proposed action.
 mod approval;
+mod evidence;
+pub use evidence::*;
 mod index;
 mod provider;
 use crate::{
@@ -16,6 +18,10 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("evidence_mismatch")]
+    EvidenceMismatch,
+    #[error("inconclusive")]
+    Inconclusive,
     #[error("invalid_recovery")]
     InvalidRecovery,
     #[error("provider_preflight")]
@@ -122,6 +128,9 @@ pub struct Snapshot {
     pub intent: Vec<u8>,
     pub frame: Vec<u8>,
     pub admitted: bool,
+    /// Zero before admission. An explicit retry consumes the proof for this number.
+    pub attempt: u64,
+    pub not_applied_final: bool,
 }
 
 /// Current commitments for a single operation. None denotes an empty index.
