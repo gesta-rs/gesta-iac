@@ -3,6 +3,7 @@
 
 mod address;
 mod binding;
+pub(crate) use address::MAX_DEPTH;
 
 pub use binding::{BindingError, StageBinding};
 

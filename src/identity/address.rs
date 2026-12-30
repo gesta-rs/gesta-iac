@@ -3,7 +3,7 @@ use crate::{MAX_NAME_LEN, names::check_id};
 use std::{borrow::Cow, fmt, str::FromStr};
 
 const ADDRESS_BYTES: usize = 4096;
-const MAX_DEPTH: usize = 32;
+pub(crate) const MAX_DEPTH: usize = 32;
 
 /// Address validation and lookup failures. Ambiguity lists canonical addresses in byte order.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

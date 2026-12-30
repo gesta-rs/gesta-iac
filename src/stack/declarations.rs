@@ -154,6 +154,13 @@ impl Stack {
         &self,
         previous: &BTreeMap<ResourceKey, ResourceId>,
     ) -> Result<Vec<DeclarationMatch<'_>>, Vec<String>> {
+        self.match_published(|key| previous.get(key).copied())
+    }
+
+    pub(crate) fn match_published(
+        &self,
+        lookup: impl Fn(&ResourceKey) -> Option<ResourceId>,
+    ) -> Result<Vec<DeclarationMatch<'_>>, Vec<String>> {
         let mut errors = self.errors.clone();
         errors.extend(self.declarations.unresolved());
         if !errors.is_empty() {
@@ -171,7 +178,7 @@ impl Stack {
                     None => None,
                     Some(parent) => Some(*matched.get(parent)?),
                 };
-                previous.get(&ResourceKey::new(id, segment.clone())).copied()
+                lookup(&ResourceKey::new(id, segment.clone()))
             });
             if let Some(id) = existing {
                 matched.insert(path.as_ref(), id);
