@@ -187,13 +187,28 @@ impl Publication {
         if self.decision != *d
             || self.installed != ack.installed
             || self.epoch != ack.ownership_epoch
-            || self.phase > Phase::Flipped
-            || (self.phase == Phase::Flipped && !self.progress().complete)
+            || (self.phase >= Phase::Flipped && !self.progress().complete)
             || !self.shadow.valid(d, root)
         {
             return Err(Error::DecisionMismatch);
         }
         Ok(())
+    }
+
+    pub(crate) fn published(&self) -> bool {
+        self.phase >= Phase::Published
+    }
+
+    pub(crate) fn open_base(
+        &self,
+        dirty: &crate::capacity::Dirty,
+    ) -> Option<crate::capacity::Base> {
+        (self.phase >= Phase::Open).then(|| crate::capacity::Base {
+            head: self.installed.clone(),
+            ownership_epoch: self.epoch,
+            gate_sequence: self.decision.gate_sequence + 1,
+            dirty: dirty.clone(),
+        })
     }
 
     pub fn progress(&self) -> &Progress {

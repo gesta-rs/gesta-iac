@@ -40,6 +40,14 @@ impl Ledger {
     pub(super) fn validate_installs(&self) -> Result<(), Error> {
         for (&stage, w) in &self.operations {
             let Some(p) = &w.journal.prepared else { continue };
+            if p.published_dirty.is_some()
+                != self.publications.get(&stage).is_some_and(|a| a.0.published())
+                || p.published_dirty
+                    .as_ref()
+                    .is_some_and(|dirty| p.cleared(w.journal.dirty.as_ref()).as_ref() != Ok(dirty))
+            {
+                return Err(Error::Recovery);
+            }
             if let Some(ack) = &p.installed {
                 let d = self.decisions.get(&stage).ok_or(Error::Recovery)?;
                 if &p.installation(w, d)? != ack {

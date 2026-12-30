@@ -274,6 +274,7 @@ pub(super) fn check(
     assert_eq!(a.current_base(binding), current);
     if local {
         assert_eq!(a.publish_owners(&next, op, id, 0, later), Err(D::Blocked.into()));
+        assert_eq!(b.dispatch_roots(&next, plan, later).unwrap().dirty, current.unwrap().dirty);
         return;
     }
     assert!(a.install_publication(g, op, id, later).is_err());
@@ -331,6 +332,16 @@ pub(super) fn check(
     assert_eq!(to_value(send(a, &batch).unwrap()).unwrap(), done);
     assert_eq!(send(b, &changed), Err(Error::BatchConflict));
     assert_eq!(b.publish_owners(&next, op, id, 2, later), Err(Error::Incomplete));
+    let fixture = |suffix: &str| {
+        let mut v = P[&format!("{name}-{suffix}")]["expect"]["ok"].clone();
+        v["manifest"] = json!(id);
+        v
+    };
+    let stage = fixture("release");
+    let gate = fixture("reopen");
+    let terminal = fixture("terminal");
+    let seq = stage["gate_sequence"].as_u64().unwrap();
+    assert_eq!(a.publish_stage(&next, op, id, &flipped, seq, later), Err(Error::Incomplete));
     if name == "replacement" {
         assert_eq!(a.publish_owners(&next, op, id, 1, later), Ok(flipped.clone()));
     }
@@ -356,5 +367,60 @@ pub(super) fn check(
             to_value(r.dispatch_roots(&successor, plan, resume).unwrap().dirty).unwrap(),
             cp["dirty"]
         );
+    }
+    assert_eq!(b.open_gate(&successor, op, id, &stage, resume), Err(Error::Incomplete));
+    assert_eq!(
+        a.publish_stage(&successor, op, id, &flipped, seq + 1, resume),
+        Err(Error::AckMismatch)
+    );
+    assert_eq!(a.publish_stage(&successor, op, id, &ack, seq, resume), Err(Error::AckMismatch));
+    assert_eq!(
+        to_value(b.dispatch_roots(&successor, plan, resume).unwrap().dirty).unwrap(),
+        cp["dirty"]
+    );
+    assert_eq!(a.publish_stage(&successor, op, id, &flipped, seq, resume), Ok(stage.clone()));
+    let published = Base {
+        head: manifest["candidate_head"].as_str().unwrap().into(),
+        gate_sequence: seq + 1,
+        ownership_epoch: page(&manifest["candidate_head"])["ownership_epoch"].as_u64().unwrap(),
+        dirty: Dirty { generation: cp["dirty"]["generation"].as_u64().unwrap() + 1, root: None },
+    };
+    assert_eq!(b.dispatch_roots(&successor, plan, resume).unwrap().dirty, published.dirty);
+    assert_eq!(b.finish_publication(&successor, op, id, &gate, resume), Err(Error::Incomplete));
+    for field in ["installed", "ownership_epoch", "gate_sequence", "manifest"] {
+        let mut stale = stage.clone();
+        stale[field] = if field == "installed" || field == "manifest" {
+            json!("0".repeat(64))
+        } else {
+            json!(0)
+        };
+        assert_eq!(b.open_gate(&successor, op, id, &stale, resume), Err(Error::AckMismatch));
+        assert_eq!(a.current_base(binding), Err(Error::Fenced));
+    }
+    if name != "first" {
+        assert_eq!(b.open_gate(&successor, op, id, &stage, resume), Ok(gate.clone()));
+        assert_eq!(a.current_base(binding), Ok(published.clone()));
+        if name == "create-first" {
+            assert_eq!(
+                a.finish_publication(&successor, op, id, &gate, resume),
+                Ok(terminal.clone())
+            );
+        }
+    }
+    let mut lease = body("takeover");
+    lease["nonce"] = json!("0000000000000000000000000000fafc");
+    lease["holder"] = json!("recover-terminal");
+    let last = || successor.expires_ms;
+    let writer = b.acquire(g.stage, from_value(lease).unwrap(), last).unwrap();
+    assert!(a.publish_stage(&successor, op, id, &flipped, seq, last).is_err());
+    assert!(a.open_gate(&successor, op, id, &stage, last).is_err());
+    assert!(a.finish_publication(&successor, op, id, &gate, last).is_err());
+    for r in [a, b] {
+        assert_eq!(r.publish_stage(&writer, op, id, &flipped, seq, last), Ok(stage.clone()));
+        assert_eq!(r.open_gate(&writer, op, id, &stage, last), Ok(gate.clone()));
+        assert_eq!(r.finish_publication(&writer, op, id, &stage, last), Err(Error::AckMismatch));
+        assert_eq!(r.finish_publication(&writer, op, id, &gate, last), Ok(terminal.clone()));
+        assert_eq!(r.current_base(binding), Ok(published.clone()));
+        assert_eq!(r.dispatch_roots(&writer, plan, last).unwrap().dirty, published.dirty);
     }
 }

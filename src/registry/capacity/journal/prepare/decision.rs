@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Swap {
-    published: Base,
+    pub(super) published: Base,
     receipt: Value,
 }
 
@@ -53,6 +53,8 @@ impl Prepared {
             return Err(Error::DecisionMismatch);
         }
         digest(&self.manifest, "delta_root")?;
+        // A decision must still have room for the mandatory dirty clear.
+        self.cleared(w.journal.dirty.as_ref())?;
         Ok(Decision {
             operation: w.open.operation,
             stage,
@@ -70,21 +72,25 @@ impl Prepared {
         {
             return Err(Error::DecisionMismatch);
         }
-        let dirty = w.journal.dirty.as_ref().ok_or(Denied::MissingDirty)?;
+        let published = Base {
+            head: digest(&self.manifest, "candidate_head")?.to_owned(),
+            ownership_epoch: w.base.ownership_epoch,
+            gate_sequence: w.base.gate_sequence,
+            dirty: self.cleared(w.journal.dirty.as_ref())?,
+        };
+        let receipt = json!({"stage":stage,"operation":w.open.operation,"manifest":manifest,"revision":counter(&self.manifest,"revision")?});
+        Ok(Swap { published, receipt })
+    }
+
+    pub(super) fn cleared(&self, dirty: Option<&Dirty>) -> Result<Dirty, Error> {
+        let dirty = dirty.ok_or(Denied::MissingDirty)?;
         if self.checkpoint.get("dirty") != Some(&json!(dirty)) {
             return Err(Denied::StaleDirty.into());
         }
         if dirty.generation >= MAX_COUNTER {
             return Err(Error::CounterExhausted);
         }
-        let published = Base {
-            head: digest(&self.manifest, "candidate_head")?.to_owned(),
-            ownership_epoch: w.base.ownership_epoch,
-            gate_sequence: w.base.gate_sequence,
-            dirty: Dirty { generation: dirty.generation + 1, root: None },
-        };
-        let receipt = json!({"stage":stage,"operation":w.open.operation,"manifest":manifest,"revision":counter(&self.manifest,"revision")?});
-        Ok(Swap { published, receipt })
+        Ok(Dirty { generation: dirty.generation + 1, root: None })
     }
 }
 
@@ -213,10 +219,20 @@ impl Registry {
             }
             let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
             let stage = binding.stage();
-            if book.decisions.contains_key(&stage) {
-                return Err(Error::Fenced);
-            }
             let w = book.operations.get(&stage).ok_or(Refusal::BoundsPending)?;
+            if book.decisions.contains_key(&stage) {
+                let dirty = w
+                    .journal
+                    .prepared
+                    .as_ref()
+                    .and_then(|p| p.published_dirty.as_ref())
+                    .ok_or(Error::Fenced)?;
+                return book
+                    .publications
+                    .get(&stage)
+                    .and_then(|a| a.0.open_base(dirty))
+                    .ok_or(Error::Fenced);
+            }
             if let Some(swap) = w.journal.prepared.as_ref().and_then(|p| p.swap.as_ref()) {
                 return Ok(swap.published.clone());
             }

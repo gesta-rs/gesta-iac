@@ -28,6 +28,7 @@ pub(super) struct Prepared {
     verified: Option<Value>,
     swap: Option<decision::Swap>,
     installed: Option<crate::ownership::Install>,
+    published_dirty: Option<crate::capacity::Dirty>,
     prior_owners: BTreeMap<crate::identity::ResourceId, crate::ownership::Owner>,
     pins: BTreeMap<String, String>,
 }
@@ -53,9 +54,16 @@ fn counter(v: &Value, name: &str) -> Result<u64, Denied> {
 
 impl Work {
     pub(super) fn roots(&self) -> Result<dispatch::Roots, Error> {
+        let published = self.journal.prepared.as_ref().and_then(|p| {
+            p.published_dirty.as_ref().or_else(|| p.swap.as_ref().map(|swap| &swap.published.dirty))
+        });
+        self.roots_with(published.or(self.journal.dirty.as_ref()))
+    }
+
+    fn roots_with(&self, dirty: Option<&crate::capacity::Dirty>) -> Result<dispatch::Roots, Error> {
         let slots = &self.journal.slots;
         Ok(dispatch::Roots {
-            dirty: self.journal.dirty.as_ref().unwrap_or(&self.base.dirty).clone(),
+            dirty: dirty.unwrap_or(&self.base.dirty).clone(),
             journal_root: dispatch::journal_root(slots.values().map(|s| &s.entry))?,
             resolution_root: dispatch::resolution_root(
                 slots.iter().map(|(&id, s)| (id, &s.resolution)),
@@ -74,7 +82,7 @@ impl Work {
 
 impl Prepared {
     pub(super) fn validate(&self, w: &Work, stage: StageId) -> Result<(), Error> {
-        let roots = w.roots()?;
+        let roots = w.roots_with(w.journal.dirty.as_ref())?;
         let cp = &self.checkpoint;
         let m = &self.manifest;
         let frozen = w.frozen.as_ref().ok_or(Refusal::StalePlan)?;
@@ -216,7 +224,7 @@ impl Registry {
             let j=&w.journal;
             if j.slots.len()!=reader.plan.dispatch_count() || !candidates.iter().map(|c|c.after.resource()).eq(j.members.iter().copied()) || candidates.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!j.members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
             let first=candidates.first().ok_or(Denied::MissingDirty)?;
-            let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),verified:None,swap:None,installed:None,prior_owners:BTreeMap::new(),manifest:m,checkpoint:object(first.proof.checkpoint)?,head:object(first.proof.head)?,pins:BTreeMap::new()};
+            let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),verified:None,swap:None,installed:None,published_dirty:None,prior_owners:BTreeMap::new(),manifest:m,checkpoint:object(first.proof.checkpoint)?,head:object(first.proof.head)?,pins:BTreeMap::new()};
             p.validate(w,g.stage)?;
             let mut remaining=w.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds.engine_bytes;
             let mut slots=BTreeMap::new();

@@ -37,6 +37,8 @@ pub enum Error {
     Fenced,
     #[error("decision_mismatch")]
     DecisionMismatch,
+    #[error("ack_mismatch")]
+    AckMismatch,
     #[error("batch_conflict")]
     BatchConflict,
     #[error("stale_batch")]
