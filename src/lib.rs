@@ -80,6 +80,7 @@ mod names;
 mod nuke;
 pub mod oidc;
 mod outputs;
+pub mod ownership;
 mod plan;
 pub mod record;
 pub mod registry;

@@ -1,0 +1,388 @@
+use super::{canonical, matches_digest, valid_hash};
+use crate::{
+    identity::{DispatchId, EvidenceId, InstanceId},
+    ownership::{CleanupPolicy, RemovalPolicy},
+};
+use crate::{
+    identity::{OperationId, ResourceId, StageId},
+    ownership::{Error, Owner},
+    record::transport,
+    registry::Grant,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+pub type OwnerChanges = BTreeMap<ResourceId, Option<Owner>>;
+
+/// Public cursor only. A message never supplies its own completion or visibility flag.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Progress {
+    pub operation: OperationId,
+    pub manifest: String,
+    pub root: String,
+    pub next_batch: u64,
+    pub offset: usize,
+    pub leaf_index: u64,
+    pub complete: bool,
+    pub visible: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Child {
+    first: ResourceId,
+    page: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Branch {
+    kind: String,
+    children: Vec<Child>,
+}
+#[derive(Debug)]
+struct Page {
+    hash: String,
+    min: Option<ResourceId>,
+    end: Option<ResourceId>,
+    depth: u8,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    key: ResourceId,
+    value: Change,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Change {
+    #[serde(deserialize_with = "Option::deserialize")]
+    before: Option<Owner>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    after: Option<Owner>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    disposition: Option<CopyDisposition>,
+}
+
+/// Removal evidence is retained separately from the new set of active copies.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
+pub enum CopyDisposition {
+    Deleted {
+        dispatch: DispatchId,
+        instance: InstanceId,
+    },
+    Retained {
+        stage: StageId,
+        resource: ResourceId,
+        operation: OperationId,
+        instance: InstanceId,
+        evidence: EvidenceId,
+        safeguard: CleanupPolicy,
+    },
+}
+
+impl Change {
+    fn check_disposition(&self, operation: OperationId) -> Result<(), Error> {
+        let Some(action) = &self.disposition else { return Ok(()) };
+        let old = self.before.as_ref().ok_or(Error::InvalidOwner)?;
+        let id = match action {
+            CopyDisposition::Deleted { instance, .. } => instance,
+            CopyDisposition::Retained {
+                stage,
+                resource,
+                operation: op,
+                instance,
+                evidence,
+                safeguard,
+            } => {
+                if *stage != old.stage()
+                    || *resource != old.resource()
+                    || *op != operation
+                    || safeguard.protect
+                    || safeguard.removal != RemovalPolicy::Retain
+                    || !old.instances().iter().any(|c| c.id == *instance && c.evidence == *evidence)
+                {
+                    return Err(Error::InvalidOwner);
+                }
+                instance
+            }
+        };
+        if !old.instances().iter().any(|c| c.id == *id)
+            || self.after.as_ref().is_some_and(|a| a.instances().iter().any(|c| c.id == *id))
+        {
+            return Err(Error::WrongInstance);
+        }
+        Ok(())
+    }
+}
+
+/// Already admitted delta pages only. Verify the transferred bytes independently of
+/// the stage's object dictionary. Keep the remaining suffix private to this transaction.
+#[derive(Debug)]
+pub struct Shadow {
+    stage: StageId,
+    cursor: Progress,
+    frontier: Vec<Page>,
+    pages: usize,
+    cached: Vec<Value>,
+    last: Option<[u8; 32]>,
+    pub(super) changes: OwnerChanges,
+    pub(super) dispositions: BTreeMap<ResourceId, CopyDisposition>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Batch {
+    operation: OperationId,
+    manifest: String,
+    index: u64,
+    leaf: String,
+    offset: usize,
+    limit: usize,
+    entries: Vec<Value>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    suffix: Option<Vec<Value>>,
+}
+
+impl Shadow {
+    /// Create only from the commitment in the decided manifest. No stage data is visible.
+    pub fn new(
+        stage: StageId,
+        operation: OperationId,
+        manifest: String,
+        root: String,
+    ) -> Result<Self, Error> {
+        if !valid_hash(&manifest) || !valid_hash(&root) {
+            return Err(Error::DecisionMismatch);
+        }
+        let page = Page { hash: root.clone(), min: None, end: None, depth: 1 };
+        let cursor = Progress {
+            operation,
+            manifest,
+            root,
+            next_batch: 0,
+            offset: 0,
+            leaf_index: 0,
+            complete: false,
+            visible: false,
+        };
+        Ok(Self {
+            stage,
+            cursor,
+            frontier: vec![page],
+            pages: 1,
+            cached: Vec::new(),
+            last: None,
+            changes: BTreeMap::new(),
+            dispositions: BTreeMap::new(),
+        })
+    }
+    pub fn progress(&self) -> &Progress {
+        &self.cursor
+    }
+
+    /// Replace exactly the next branch with its children in ascending traversal order.
+    pub fn expand(&mut self, page: Value) -> Result<(), Error> {
+        let top = self.frontier.last().ok_or(Error::WrongPage)?;
+        let bytes = canonical(&page)?;
+        if bytes.len() > 65536 {
+            return Err(Error::TooLarge);
+        }
+        if self.cursor.offset != 0 || !matches_digest(&top.hash, &Sha256::digest(&bytes)) {
+            return Err(Error::WrongPage);
+        }
+        let branch: Branch = serde_json::from_value(page).map_err(|_| Error::WrongPage)?;
+        let children = branch.children;
+        if branch.kind != "branch"
+            || children.is_empty()
+            || children.len() > 256
+            || top.depth >= 16
+            || self.pages + children.len() > 4096
+        {
+            return Err(Error::WrongPage);
+        }
+        let mut end = top.end;
+        for child in children.iter().rev() {
+            if !valid_hash(&child.page) || end.is_some_and(|bound| child.first >= bound) {
+                return Err(Error::WrongPage);
+            }
+            end = Some(child.first);
+        }
+        if top.min.is_some() && top.min != end {
+            return Err(Error::WrongPage);
+        }
+        let mut end = top.end;
+        let depth = top.depth + 1;
+        self.frontier.pop();
+        self.pages += children.len();
+        for child in children.into_iter().rev() {
+            self.frontier.push(Page { hash: child.page, min: Some(child.first), end, depth });
+            end = Some(child.first);
+        }
+        Ok(())
+    }
+
+    /// Accept a canonical authenticated stage message. `existing` reads the pinned registry
+    /// predecessor, not the shadow or a claim supplied in the incoming batch.
+    pub fn apply<'a>(
+        &mut self,
+        bytes: &[u8],
+        active: &Grant,
+        now_ms: u64,
+        existing: impl Fn(ResourceId) -> Option<&'a Owner>,
+    ) -> Result<&Progress, Error> {
+        if bytes.len() > 69632 {
+            return Err(Error::TooLarge);
+        }
+        let mut value = transport::parse(bytes).map_err(|_| Error::BatchConflict)?;
+        let assertion =
+            value.as_object_mut().and_then(|m| m.remove("grant")).ok_or(Error::BatchConflict)?;
+        let grant: Grant = serde_json::from_value(assertion).map_err(|_| Error::BatchConflict)?;
+        active.check(&grant, now_ms)?;
+        // The approved slice survives a renewal or takeover; its temporary grant does not.
+        let fingerprint: [u8; 32] = Sha256::digest(canonical(&value)?).into();
+        let batch: Batch = serde_json::from_value(value).map_err(|_| Error::BatchConflict)?;
+        if active.stage != self.stage {
+            return Err(Error::WrongStage);
+        }
+        let p = &self.cursor;
+        if batch.operation != p.operation || active.operation.is_some_and(|id| id != p.operation) {
+            return Err(Error::SupersededOperation);
+        }
+        if batch.manifest != p.manifest {
+            return Err(Error::DecisionMismatch);
+        }
+        if batch.index.checked_add(1) == Some(p.next_batch) {
+            return if self.last == Some(fingerprint) {
+                Ok(&self.cursor)
+            } else {
+                Err(Error::BatchConflict)
+            };
+        }
+        if batch.index != p.next_batch || batch.offset != p.offset {
+            return Err(Error::StaleBatch);
+        }
+        let page = self.frontier.last().ok_or(Error::WrongLeaf)?;
+        if batch.leaf != page.hash {
+            return Err(Error::WrongLeaf);
+        }
+        let count = batch.entries.len();
+        if count == 0 || batch.limit == 0 || count > batch.limit.min(64) {
+            return Err(Error::BatchConflict);
+        }
+        let mut entries = batch.entries;
+        let full = if p.offset == 0 {
+            entries.extend(batch.suffix.ok_or(Error::BatchConflict)?);
+            if entries.len() > 256 {
+                return Err(Error::TooLarge);
+            }
+            // The only leaf fields in canonical key order are entries and kind.
+            let array = Value::Array(entries);
+            let encoded = canonical(&array)?;
+            let Value::Array(values) = array else { return Err(Error::WrongLeaf) };
+            entries = values;
+            let mut hash = Sha256::new();
+            hash.update(b"{\"entries\":");
+            hash.update(&encoded);
+            hash.update(b",\"kind\":\"leaf\"}");
+            if encoded.len() + br#"{"entries":,"kind":"leaf"}"#.len() > 65536 {
+                return Err(Error::TooLarge);
+            }
+            if !matches_digest(&page.hash, &hash.finalize()) {
+                return Err(Error::BatchConflict);
+            }
+            let mut prior = None;
+            for entry in &entries {
+                let key = entry
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<ResourceId>().ok())
+                    .ok_or(Error::WrongLeaf)?;
+                if prior.is_none() && page.min.is_some_and(|min| min != key)
+                    || prior.is_some_and(|id| id >= key)
+                    || page.end.is_some_and(|end| end <= key)
+                {
+                    return Err(Error::WrongLeaf);
+                }
+                prior = Some(key);
+            }
+            entries.as_slice()
+        } else {
+            if batch.suffix.is_some()
+                || self.cached.get(p.offset..p.offset + count) != Some(entries.as_slice())
+            {
+                return Err(Error::BatchConflict);
+            }
+            self.cached.as_slice()
+        };
+        let remaining = full.get(p.offset..).ok_or(Error::StaleBatch)?;
+        let mut size = 2;
+        let mut allowed = 0;
+        for entry in remaining.iter().take(batch.limit.min(64)) {
+            size += canonical(entry)?.len() + usize::from(allowed > 0);
+            if size > 32768 {
+                break;
+            }
+            allowed += 1;
+        }
+        if allowed == 0 {
+            return Err(Error::TooLarge);
+        }
+        if allowed != count {
+            return Err(Error::BatchConflict);
+        }
+        // Validate the entire slice before advancing any durable state.
+        let mut changes = Vec::with_capacity(count);
+        for item in remaining.iter().take(count) {
+            let entry = Entry::deserialize(item).map_err(|_| Error::InvalidOwner)?;
+            let change = entry.value;
+            if change.before.as_ref() != existing(entry.key) {
+                return Err(Error::StaleOwner);
+            }
+            if change.before.is_none() && change.after.is_none() {
+                return Err(Error::InvalidOwner);
+            }
+            for owner in change.before.iter().chain(&change.after) {
+                if owner.stage() != self.stage || owner.resource() != entry.key {
+                    return Err(Error::InvalidOwner);
+                }
+            }
+            if let Some(after) = &change.after
+                && (after.operation() != p.operation
+                    || after.generation() != change.before.as_ref().map_or(1, Owner::generation)
+                    || change.before.as_ref().is_some_and(|old| {
+                        old.kind() != after.kind() || old.token() != after.token()
+                    }))
+            {
+                return Err(Error::InvalidOwner);
+            }
+            change.check_disposition(p.operation)?;
+            changes.push((entry.key, change.after, change.disposition));
+        }
+        let exhausted = count == remaining.len();
+        for (id, owner, disposition) in changes {
+            self.changes.insert(id, owner);
+            if let Some(action) = disposition {
+                self.dispositions.insert(id, action);
+            }
+        }
+        self.last = Some(fingerprint);
+        self.cursor.next_batch += 1;
+        if exhausted {
+            self.cached = Vec::new();
+            self.frontier.pop();
+            self.cursor.leaf_index += 1;
+            self.cursor.offset = 0;
+            self.cursor.complete = self.frontier.is_empty();
+        } else {
+            if self.cursor.offset == 0 {
+                self.cached = entries;
+            }
+            self.cursor.offset += count;
+        }
+        Ok(&self.cursor)
+    }
+}
