@@ -211,7 +211,7 @@ pub enum Step<'a> {
     Freeze(&'a FrozenPlan),
     Admit,
     ConfirmBounds(&'a Admission),
-    /// Start a clean abort while no claim or provider work has begun.
+    /// Close admission after publication, or start a clean abort before provider work.
     BeginRelease,
     ReleaseIndex,
     FinishRelease(Release),

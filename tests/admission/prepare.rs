@@ -270,11 +270,12 @@ pub(super) fn check(
     assert!(a.publication_result(g, op, later).is_err());
     assert!(publish(a, g, id, later()).is_err());
     assert_eq!(a.publication_result(&next, op, later), Ok(Some(result.clone())));
-    assert_eq!(publish(b, &next, id, later()), Ok(result));
+    assert_eq!(publish(b, &next, id, later()), Ok(result.clone()));
     assert_eq!(a.current_base(binding), current);
     if local {
         assert_eq!(a.publish_owners(&next, op, id, 0, later), Err(D::Blocked.into()));
         assert_eq!(b.dispatch_roots(&next, plan, later).unwrap().dirty, current.unwrap().dirty);
+        cleanup(a, b, binding, &next, &result, false);
         return;
     }
     assert!(a.install_publication(g, op, id, later).is_err());
@@ -340,6 +341,8 @@ pub(super) fn check(
     let stage = fixture("release");
     let gate = fixture("reopen");
     let terminal = fixture("terminal");
+    assert_eq!(a.promote(&next, &terminal, later), Err(Error::Incomplete));
+    assert_eq!(call(b, &next, Step::BeginRelease), Err(Error::Reserved));
     let seq = stage["gate_sequence"].as_u64().unwrap();
     assert_eq!(a.publish_stage(&next, op, id, &flipped, seq, later), Err(Error::Incomplete));
     if name == "replacement" {
@@ -400,6 +403,8 @@ pub(super) fn check(
     if name != "first" {
         assert_eq!(b.open_gate(&successor, op, id, &stage, resume), Ok(gate.clone()));
         assert_eq!(a.current_base(binding), Ok(published.clone()));
+        assert_eq!(a.promote(&successor, &terminal, resume), Err(Error::Incomplete));
+        assert_eq!(b.completed_operation(&successor, op, resume), Ok(None));
         if name == "create-first" {
             assert_eq!(
                 a.finish_publication(&successor, op, id, &gate, resume),
@@ -423,4 +428,81 @@ pub(super) fn check(
         assert_eq!(r.current_base(binding), Ok(published.clone()));
         assert_eq!(r.dispatch_roots(&writer, plan, last).unwrap().dirty, published.dirty);
     }
+    cleanup(a, b, binding, &writer, &terminal, name == "first");
+}
+
+fn promote(a: &Registry, b: &Registry, g: &Grant, receipt: &Value) -> Grant {
+    let now = || g.expires_ms - 1;
+    let mut expected = g.clone();
+    expected.operation = None;
+    expected.mode = Mode::Active;
+    assert_eq!(a.activate(&expected, now), Err(Error::Incomplete));
+    assert_eq!(b.promote(g, &Value::Null, now), Err(Error::AckMismatch));
+    let proposal = a.promote(g, receipt, now).unwrap();
+    assert_eq!(proposal, expected);
+    assert_eq!(b.promote(g, receipt, now), Ok(expected.clone()));
+    assert_eq!(a.check_writer(&proposal, now), Err(Error::GrantMismatch));
+    assert_eq!(call(a, g, Step::BeginRelease), Err(Error::RecoveryOnly));
+    let mut changed = proposal.clone();
+    changed.token += 1;
+    assert!(b.activate(&changed, now).is_err());
+    assert_eq!(b.activate(&proposal, now), Ok(expected.clone()));
+    assert_eq!(a.activate(&proposal, now), Ok(expected));
+    assert_eq!(b.check_writer(g, now), Err(Error::GrantMismatch));
+    proposal
+}
+
+fn cleanup(
+    a: &Registry,
+    b: &Registry,
+    binding: &StageBinding,
+    g: &Grant,
+    receipt: &Value,
+    takeover: bool,
+) {
+    let op = g.operation.unwrap();
+    let base = a.current_base(binding).unwrap();
+    assert_eq!(b.completed_operation(g, op, || g.expires_ms - 1), Ok(Some(receipt.clone())));
+    let mut active = promote(a, b, g, receipt);
+    call(a, &active, Step::BeginRelease).unwrap();
+    let Receipt::Release(ack) = call(b, &active, Step::ReleaseIndex).unwrap() else { panic!() };
+    assert_eq!(free(a, &active), Quota { opening: 0, stage: 0, index: QUOTA.index });
+    if takeover {
+        let mut lease = body("takeover");
+        lease["nonce"] = json!("0000000000000000000000000000fafd");
+        let next = a.acquire(g.stage, from_value(lease).unwrap(), || active.expires_ms).unwrap();
+        assert_eq!(b.activate(&active, || active.expires_ms), Err(Error::StaleWriter));
+        assert_eq!(next.operation, Some(op));
+        active = promote(b, a, &next, receipt);
+    }
+    let mut bad = ack;
+    bad.phase = gesta_iac::capacity::Phase::Released;
+    assert_eq!(call(b, &active, Step::FinishRelease(bad)), Err(C::AckMismatch.into()));
+    let closed = call(a, &active, Step::FinishRelease(ack)).unwrap();
+    let now = || active.expires_ms - 1;
+    assert_eq!(free(b, &active), QUOTA);
+    assert_eq!(b.current_base(binding), Ok(base.clone()));
+    assert_eq!(call(b, &active, Step::FinishRelease(ack)), Ok(closed.clone()));
+    assert_eq!(call(a, &active, Step::ChargeIndex), Err(C::Released.into()));
+    assert_eq!(a.completed_operation(&active, op, now), Ok(Some(receipt.clone())));
+    let mut fresh = open();
+    fresh.predecessor = base.head.clone();
+    assert_eq!(
+        a.open_operation(&active, fresh.clone(), base.clone(), now),
+        Err(C::Released.into())
+    );
+    fresh.operation = from_value(json!("0000000000000000000000000000fafe")).unwrap();
+    assert_eq!(
+        a.open_operation(&active, fresh.clone(), base.clone(), now),
+        Err(Error::IdCollision)
+    );
+    fresh.requested_capacity = from_value(json!("0000000000000000000000000000faff")).unwrap();
+    let mut stale = base.clone();
+    stale.dirty.generation += 1;
+    assert_eq!(a.open_operation(&active, fresh.clone(), stale, now), Err(C::StalePlan.into()));
+    b.open_operation(&active, fresh, base.clone(), now).unwrap();
+    assert_eq!(call(a, &active, Step::FinishRelease(ack)), Ok(closed));
+    assert_eq!(free(a, &active), Quota { opening: 0, ..QUOTA });
+    assert_eq!(a.completed_operation(&active, op, now), Ok(Some(receipt.clone())));
+    assert_eq!(a.current_base(binding), Ok(base));
 }

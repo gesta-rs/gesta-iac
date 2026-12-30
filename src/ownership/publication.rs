@@ -195,6 +195,10 @@ impl Publication {
         Ok(())
     }
 
+    pub(crate) fn terminal(&self) -> Option<Value> {
+        (self.phase == Phase::Finished).then(|| Value::Object(self.receipt()))
+    }
+
     pub(crate) fn published(&self) -> bool {
         self.phase >= Phase::Published
     }

@@ -14,13 +14,13 @@ pub(super) struct Pending {
 
 impl Pending {
     pub(super) fn rows(&self) -> impl Iterator<Item = &Row> {
-        self.declarations.rows()
+        self.declarations.rows().filter(|row| row.status() == Status::Reserved)
     }
     pub(super) fn contains(&self, row: &Row) -> bool {
         self.declarations.lookup(row.key()) == Some(row)
     }
     pub(super) fn by_resource(&self, id: crate::identity::ResourceId) -> Option<&Row> {
-        self.declarations.by_resource(id)
+        self.declarations.by_resource(id).filter(|row| row.status() == Status::Reserved)
     }
     pub(super) fn stage(&self) -> StageId {
         self.stage
@@ -39,10 +39,13 @@ impl Serialize for Pending {
 impl<'de> Deserialize<'de> for Pending {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let rows = Vec::<Row>::deserialize(d)?;
-        let first = rows.first().ok_or_else(|| D::Error::custom(Error::Recovery))?;
+        let first = rows
+            .iter()
+            .find(|r| r.status() == Status::Reserved)
+            .ok_or_else(|| D::Error::custom(Error::Recovery))?;
         let stage = first.stage();
         let operation = first.operation();
-        if rows.iter().any(|r| r.status() != Status::Reserved || r.operation() != operation) {
+        if rows.iter().any(|r| r.status() == Status::Reserved && r.operation() != operation) {
             return Err(D::Error::custom(Error::Recovery));
         }
         let declarations = DeclarationIndex::restore(stage, rows, []).map_err(D::Error::custom)?;
@@ -72,7 +75,10 @@ impl Registry {
             let operation = row.operation();
             if let Some(book) = &s.ledger {
                 book.require_admission(stage, operation)?;
-                if book.prepared(stage) || book.bound_existing(row.resource()) {
+                if book.prepared(stage)
+                    || book.bound_existing(row.resource())
+                    || book.published_owner(row.resource()).is_some()
+                {
                     return Err(Error::Reserved);
                 }
             }
@@ -94,7 +100,10 @@ impl Registry {
             if grant.mode != Mode::Active {
                 return Err(Error::RecoveryOnly);
             }
-            let mut declarations = DeclarationIndex::new(stage);
+            let published =
+                s.ledger.iter().flat_map(|book| book.published_declarations(stage)).cloned();
+            let mut declarations =
+                DeclarationIndex::restore(stage, published, []).map_err(map_reservation)?;
             declarations.reserve(row).map_err(map_reservation)?;
             s.pending.insert(stage, Pending { stage, operation, declarations });
             s.writer_changed = true;

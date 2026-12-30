@@ -58,6 +58,7 @@ pub(super) struct Writer {
     grant: Grant,
     ttl_ms: u64,
     renewal: Option<Renewal>,
+    promotion: Option<OperationId>,
     status: Status,
 }
 
@@ -82,6 +83,7 @@ impl Writer {
     ) -> Result<(), Error> {
         let g = &self.grant;
         if g.store != store
+            || self.promotion.is_some_and(|op| g.operation.is_some_and(|pending| pending != op))
             || g.stage != stage
             || g.binding_generation != binding
             || !(1..=membership).contains(&g.membership_generation)
@@ -156,7 +158,13 @@ impl Writer {
             mode: if pending.is_some() { Mode::RecoveryOnly } else { Mode::Active },
             operation: pending,
         };
-        Ok(Some(Self { grant, ttl_ms: lease.ttl_ms, renewal: None, status: Status::Open }))
+        Ok(Some(Self {
+            grant,
+            ttl_ms: lease.ttl_ms,
+            renewal: None,
+            promotion: None,
+            status: Status::Open,
+        }))
     }
 
     fn renew(&mut self, grant: &Grant, ttl_ms: u64, now: u64) -> Result<bool, Error> {
@@ -254,6 +262,60 @@ impl Registry {
         })
     }
 
+    /// Propose an active grant after checking the stage's durable terminal receipt.
+    /// The recovery grant remains authoritative until the stage activates the proposal.
+    pub fn promote(
+        &self,
+        g: &Grant,
+        receipt: &serde_json::Value,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Grant, Error> {
+        self.update(false, |s| {
+            let now = clock();
+            s.check_writer(g, now)?;
+            let op = g.operation.ok_or(Error::OutsideScope)?;
+            let book = s.ledger.as_ref().ok_or(Error::Incomplete)?;
+            if book.operation(g.stage) != Some(op) {
+                return Err(Error::WrongOperation);
+            }
+            if book.terminal(g.stage).as_ref().ok_or(Error::Incomplete)? != receipt {
+                return Err(Error::AckMismatch);
+            }
+            let writer = s.writers.get_mut(&g.stage).ok_or(Error::LeaseLost)?;
+            s.writer_changed = writer.promotion != Some(op);
+            writer.promotion = Some(op);
+            let mut proposal = g.clone();
+            proposal.mode = Mode::Active;
+            proposal.operation = None;
+            Ok(proposal)
+        })
+    }
+
+    /// Confirm the registry's exact promotion at the stage. A later lease,
+    /// renewal or takeover fences an earlier confirmation.
+    pub fn activate(&self, proposal: &Grant, clock: impl FnOnce() -> u64) -> Result<Grant, Error> {
+        self.update(false, |s| {
+            s.validate_permit(proposal)?;
+            let writer = s.writers.get_mut(&proposal.stage).ok_or(Error::LeaseLost)?;
+            let now = clock();
+            let mut expected = writer.grant.clone();
+            expected.mode = Mode::Active;
+            expected.operation = None;
+            expected.check(proposal, now)?;
+            writer.check(&writer.grant, now)?;
+            let op = writer.promotion.ok_or(Error::Incomplete)?;
+            if writer.grant.mode == Mode::RecoveryOnly {
+                if writer.grant.operation != Some(op) {
+                    return Err(Error::WrongOperation);
+                }
+                writer.grant = expected;
+                writer.renewal = None;
+                s.writer_changed = true;
+            }
+            Ok(writer.grant.clone())
+        })
+    }
+
     /// Check the exact grant at this instant. This is not authorization for a later write.
     pub fn check_writer(&self, grant: &Grant, clock: impl FnOnce() -> u64) -> Result<(), Error> {
         self.read(|s| s.check_writer(grant, clock()))
@@ -336,7 +398,8 @@ mod tests {
         let lease: Lease =
             serde_json::from_value(case["input"]["request"]["body"].clone()).unwrap();
         let stage = grant.stage;
-        let mut old = Writer { grant, ttl_ms: 60_000, renewal: None, status: Status::Open };
+        let mut old =
+            Writer { grant, ttl_ms: 60_000, renewal: None, promotion: None, status: Status::Open };
         let pending = serde_json::from_value(case["input"]["before"]["pending"].clone()).unwrap();
         let next =
             Writer::acquire(Some(&old), stage, lease.clone(), 61_000, pending).unwrap().unwrap();

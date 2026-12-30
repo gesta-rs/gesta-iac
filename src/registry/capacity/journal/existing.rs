@@ -18,7 +18,9 @@ use crate::{
 
 impl Ledger {
     pub(in crate::registry) fn bound_existing(&self, id: ResourceId) -> bool {
-        self.operations.values().any(|w| !w.closing() && w.journal.existing.contains_key(&id))
+        self.operations
+            .values()
+            .any(|w| (!w.closing() || w.journal.prepared()) && w.journal.existing.contains_key(&id))
     }
 }
 
@@ -180,7 +182,7 @@ impl Registry {
         if book.bound_existing(id) {
             return Err(Error::Reserved);
         }
-        book.check_instances(&binding)?;
+        book.check_instances(g.stage, id, &binding)?;
         edit(s, g)?.journal.existing.insert(id, binding);
         s.writer_changed = true;
         Ok(())

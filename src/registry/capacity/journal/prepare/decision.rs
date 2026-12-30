@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 #[serde(deny_unknown_fields)]
 pub(super) struct Swap {
     pub(super) published: Base,
-    receipt: Value,
+    pub(super) receipt: Value,
 }
 
 fn close(sequence: u64) -> Result<u64, Error> {
@@ -209,8 +209,8 @@ impl Registry {
         })
     }
 
-    /// Sample the published head and live dirty set for a bound stage with an open
-    /// operation. Recheck the sample before returning a current read. A closed gate
+    /// Sample the published head and live dirty set, including after capacity
+    /// release. Recheck the sample before returning a current read. A closed gate
     /// refuses new samples without invalidating historical pins or recovery reads.
     pub fn current_base(&self, binding: &StageBinding) -> Result<Base, Error> {
         self.read(|s| {
@@ -219,7 +219,13 @@ impl Registry {
             }
             let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
             let stage = binding.stage();
-            let w = book.operations.get(&stage).ok_or(Refusal::BoundsPending)?;
+            let Some(w) = book.operations.get(&stage) else {
+                return book
+                    .published
+                    .get(&stage)
+                    .map(|p| p.base.clone())
+                    .ok_or(Refusal::BoundsPending.into());
+            };
             if book.decisions.contains_key(&stage) {
                 let dirty = w
                     .journal

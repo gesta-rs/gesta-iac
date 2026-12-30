@@ -222,6 +222,12 @@ impl ClaimIndex {
         }
     }
 
+    pub(crate) fn consume(&mut self, resource: ResourceId) {
+        if let Some(id) = self.rows.remove(&resource).and_then(|row| row.instance) {
+            self.instances.remove(&id);
+        }
+    }
+
     /// Clean abort before dispatch. The stage can release its key after this commits.
     pub fn abort(&mut self, request: ClaimRequest) -> Result<(), Error> {
         if self.matching(request)?.status != ClaimStatus::Reserved {

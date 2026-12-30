@@ -1,0 +1,244 @@
+use super::{Error, Grant, Refusal, Registry, Value, hash, transport, version};
+use crate::{
+    capacity::{Base, Open, Phase, Receipt, Release, Step},
+    identity::{CapacityId, InstanceId, OperationId, ResourceId, StageId},
+    ownership::Owner,
+    registry::{State, capacity::Ledger, stage::Pending},
+    reservation::{Row, Status},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Completed {
+    capacity: CapacityId,
+    receipt: Value,
+}
+
+// Current state outlives the operation slot. Receipts keep no journal or page pins.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::registry::capacity) struct Published {
+    pub(super) base: Base,
+    head: Value,
+    objects: BTreeMap<String, String>,
+    declarations: BTreeMap<ResourceId, Row>,
+    owners: BTreeMap<ResourceId, Owner>,
+    completed: BTreeMap<OperationId, Completed>,
+}
+
+impl Ledger {
+    pub(in crate::registry) fn terminal(&self, stage: StageId) -> Option<Value> {
+        let p = self.operations.get(&stage)?.journal.prepared.as_ref()?;
+        if let Some(swap) = &p.swap {
+            return Some(swap.receipt.clone());
+        }
+        self.publications.get(&stage)?.0.terminal()
+    }
+
+    pub(in crate::registry) fn published_owner(&self, id: ResourceId) -> Option<&Owner> {
+        self.published.values().find_map(|p| p.owners.get(&id))
+    }
+    pub(in crate::registry) fn published_declarations(
+        &self,
+        stage: StageId,
+    ) -> impl Iterator<Item = &Row> {
+        self.published.get(&stage).into_iter().flat_map(|p| p.declarations.values())
+    }
+    pub(in crate::registry::capacity) fn published_instance(&self, id: InstanceId) -> bool {
+        self.published
+            .values()
+            .any(|p| p.owners.values().any(|o| o.instances().iter().any(|copy| copy.id == id)))
+    }
+    pub(in crate::registry::capacity) fn validate_published(
+        &self,
+        s: &State,
+        ids: &mut BTreeSet<CapacityId>,
+    ) -> Result<(), Error> {
+        let mut resources = BTreeSet::new();
+        let mut copies = BTreeSet::new();
+        for (&stage, p) in &self.published {
+            if !s.stages.contains_key(&stage)
+                || p.completed.is_empty()
+                || hash(&p.head)? != p.base.head
+                || self.operations.get(&stage).is_some_and(|w| w.base != p.base)
+            {
+                return Err(Error::Recovery);
+            }
+            for (op, c) in &p.completed {
+                if !ids.insert(c.capacity)
+                    || c.receipt
+                        .get("operation")
+                        .and_then(Value::as_str)
+                        .and_then(|v| v.parse().ok())
+                        != Some(*op)
+                    || c.receipt.get("stage").and_then(Value::as_str).and_then(|v| v.parse().ok())
+                        != Some(stage)
+                {
+                    return Err(Error::Recovery);
+                }
+            }
+            for (&id, owner) in &p.owners {
+                if owner.stage() != stage
+                    || owner.resource() != id
+                    || !resources.insert(id)
+                    || self.claims.0.get(id).is_some()
+                    || owner.instances().iter().any(|copy| !copies.insert(copy.id))
+                {
+                    return Err(Error::Recovery);
+                }
+            }
+            for (&id, row) in &p.declarations {
+                if row.stage() != stage
+                    || row.resource() != id
+                    || row.status() != Status::Published
+                    || p.owners.get(&id).is_none_or(|owner| {
+                        owner.instances().first().map(|copy| copy.id) != row.instance()
+                    })
+                {
+                    return Err(Error::Recovery);
+                }
+            }
+            for (id, bytes) in &p.objects {
+                if version(&transport::decode(bytes).map_err(|_| Error::Recovery)?) != *id {
+                    return Err(Error::Recovery);
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(in crate::registry::capacity) fn check_history(
+        &self,
+        stage: StageId,
+        open: &Open,
+        base: &Base,
+    ) -> Result<(), Error> {
+        if let Some(p) = self.published.get(&stage) {
+            if p.completed.contains_key(&open.operation) {
+                return Err(Refusal::Released.into());
+            }
+            if p.base != *base {
+                return Err(Refusal::StalePlan.into());
+            }
+        }
+        if self
+            .published
+            .values()
+            .any(|p| p.completed.values().any(|c| c.capacity == open.requested_capacity))
+        {
+            return Err(Error::IdCollision);
+        }
+        Ok(())
+    }
+    pub(in crate::registry::capacity) fn replay_release(
+        &self,
+        g: &Grant,
+        operation: OperationId,
+        id: CapacityId,
+        step: &Step<'_>,
+    ) -> Option<Result<Receipt, Error>> {
+        let stage = g.stage;
+        let completed = self.published.get(&stage)?.completed.get(&operation)?;
+        if g.mode != crate::registry::Mode::Active {
+            return Some(Err(Error::RecoveryOnly));
+        }
+        if completed.capacity != id {
+            return Some(Err(Error::ReservationMismatch));
+        }
+        let release = |phase| Release { id, stage, operation, phase };
+        Some(match step {
+            Step::BeginRelease => Ok(Receipt::Release(release(Phase::Releasing))),
+            Step::ReleaseIndex => Ok(Receipt::Release(release(Phase::IndexReleased))),
+            Step::FinishRelease(ack) if *ack == release(Phase::IndexReleased) => {
+                Ok(Receipt::Release(release(Phase::Released)))
+            }
+            Step::FinishRelease(_) => Err(Refusal::AckMismatch.into()),
+            _ => Err(Refusal::Released.into()),
+        })
+    }
+
+    pub(in crate::registry::capacity) fn complete(
+        &mut self,
+        stage: StageId,
+        receipt: Value,
+        pending: &mut BTreeMap<StageId, Pending>,
+    ) -> Result<(), Error> {
+        let w = self.operations.get(&stage).ok_or(Error::Recovery)?;
+        let p = w.journal.prepared.as_ref().ok_or(Error::Recovery)?;
+        let publication = self.publications.get(&stage);
+        let base = match &p.swap {
+            Some(swap) => swap.published.clone(),
+            None => publication
+                .and_then(|a| a.0.open_base(p.published_dirty.as_ref()?))
+                .ok_or(Error::Incomplete)?,
+        };
+        let changes = publication.and_then(|a| a.0.visible_changes());
+        if changes.is_some_and(|rows| rows.values().any(Option::is_none)) {
+            return Err(Error::Incomplete);
+        }
+        let operation = w.open.operation;
+        let capacity = w.open.requested_capacity;
+        let mut p = self
+            .operations
+            .remove(&stage)
+            .and_then(|w| w.journal.prepared)
+            .ok_or(Error::Recovery)?;
+        let prior = self.published.remove(&stage);
+        let (mut objects, mut declarations, mut owners, mut completed) =
+            prior.map(|p| (p.objects, p.declarations, p.owners, p.completed)).unwrap_or_default();
+        objects.append(&mut p.pins);
+        owners.append(&mut p.prior_owners);
+        if let Some(rows) = changes {
+            for (&id, owner) in rows {
+                if let Some(owner) = owner {
+                    owners.insert(id, owner.clone());
+                }
+            }
+        }
+        if let Some(keys) = pending.remove(&stage) {
+            for row in keys.rows() {
+                self.claims.0.consume(row.resource());
+                declarations.insert(row.resource(), row.clone());
+            }
+        }
+        for (id, row) in &mut declarations {
+            if let Some(owner) = owners.get(id) {
+                row.install(owner.instances().first().map(|copy| copy.id));
+            }
+        }
+        completed.insert(operation, Completed { capacity, receipt });
+        self.published.insert(
+            stage,
+            Published { base, head: p.head, objects, declarations, owners, completed },
+        );
+        self.decisions.remove(&stage);
+        self.publications.remove(&stage);
+        Ok(())
+    }
+}
+
+impl Registry {
+    /// Read the terminal receipt during cleanup or after the stage has opened a
+    /// later operation. Neither a decision nor an open gate is a terminal receipt.
+    pub fn completed_operation(
+        &self,
+        g: &Grant,
+        operation: OperationId,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Option<Value>, Error> {
+        self.read(|s| {
+            s.check_writer(g, clock())?;
+            g.authorize(crate::registry::Action::Observe, operation, None, None)?;
+            let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+            if book.operation(g.stage) == Some(operation) {
+                return Ok(book.terminal(g.stage));
+            }
+            Ok(book
+                .published
+                .get(&g.stage)
+                .and_then(|p| p.completed.get(&operation))
+                .map(|c| c.receipt.clone()))
+        })
+    }
+}

@@ -38,6 +38,7 @@ pub(super) struct Ledger {
     operations: BTreeMap<StageId, Work>,
     decisions: BTreeMap<StageId, crate::ownership::Decision>,
     publications: BTreeMap<StageId, crate::ownership::ActivePublication>,
+    published: BTreeMap<StageId, journal::Published>,
     claims: Claims,
 }
 
@@ -402,7 +403,12 @@ impl Ledger {
                 return Err(Error::Recovery);
             }
             w.journal.validate(stage, w, &self.claims.0)?;
-            if !w.closing() && w.journal.instances().any(|id| !instances.insert(id)) {
+            if w.closing() && w.journal.prepared() && self.terminal(stage).is_none() {
+                return Err(Error::Recovery);
+            }
+            if (!w.closing() || w.journal.prepared())
+                && w.journal.instances().any(|id| !instances.insert(id))
+            {
                 return Err(Error::Recovery);
             }
             if w.phase == Phase::Reserved && !w.admitted {
@@ -410,7 +416,13 @@ impl Ledger {
             }
         }
         self.validate_decisions().map_err(|_| Error::Recovery)?;
+        self.validate_published(s, &mut ids)?;
         for (&stage, pending) in &s.pending {
+            if self.operations.get(&stage).is_some_and(|w| {
+                w.closing() && w.journal.prepared() && w.open.operation == pending.operation()
+            }) {
+                continue;
+            }
             self.require_admission(stage, pending.operation())?;
         }
         for claim in self.claims.0.rows() {
@@ -463,6 +475,7 @@ impl Registry {
                 operations: BTreeMap::new(),
                 decisions: BTreeMap::new(),
                 publications: BTreeMap::new(),
+                published: BTreeMap::new(),
                 claims: Claims::default(),
             });
             s.writer_changed = true;
@@ -494,6 +507,7 @@ impl Registry {
             s.check_writer(g, clock())?;
             let book = s.ledger.as_mut().ok_or(Refusal::Capacity)?;
             check_open(&open, &base)?;
+            book.check_history(g.stage, &open, &base)?;
             if let Some(w) = book.operations.get(&g.stage) {
                 w.check(g, open.operation, open.requested_capacity)?;
                 if w.open != open || w.base != base {
@@ -535,7 +549,8 @@ impl Registry {
     }
 
     /// Commit one participant step. A lost reply can be replayed under the successor
-    /// grant. Closing admission never frees the header slot or promotes the writer.
+    /// grant. A successful publication requires its terminal receipt and an active
+    /// writer. The last credit frees its header slot and retains the completed result.
     pub fn capacity_step(
         &self,
         g: &Grant,
@@ -547,17 +562,43 @@ impl Registry {
         self.update(false, |s| {
             s.check_writer(g, clock())?;
             let book = s.ledger.as_mut().ok_or(Refusal::Capacity)?;
+            if let Some(result) = book.replay_release(g, operation, id, &step) {
+                return result;
+            }
             let free = book.free(g.stage)?;
-            let w = book.operations.get_mut(&g.stage).ok_or(Refusal::MissingCharge)?;
+            let w = book.operations.get(&g.stage).ok_or(Refusal::MissingCharge)?;
             w.check(g, operation, id)?;
             if w.journal.prepared() {
-                return Err(Error::Reserved);
-            }
-            if matches!(step, Step::BeginRelease)
+                if !matches!(step, Step::BeginRelease | Step::ReleaseIndex | Step::FinishRelease(_))
+                {
+                    return Err(if w.closing() {
+                        Refusal::Released.into()
+                    } else {
+                        Error::Reserved
+                    });
+                }
+                let terminal = book.terminal(g.stage).ok_or(Error::Reserved)?;
+                if g.mode != Mode::Active {
+                    return Err(Error::RecoveryOnly);
+                }
+                if let Step::FinishRelease(ack) = step {
+                    if w.phase != Phase::IndexReleased {
+                        return Err(Refusal::Incomplete.into());
+                    }
+                    if ack != w.release(g.stage, Phase::IndexReleased) {
+                        return Err(Refusal::AckMismatch.into());
+                    }
+                    let result = w.release(g.stage, Phase::Released);
+                    book.complete(g.stage, terminal, &mut s.pending)?;
+                    s.writer_changed = true;
+                    return Ok(Receipt::Release(result));
+                }
+            } else if matches!(step, Step::BeginRelease)
                 && (s.pending.contains_key(&g.stage) || w.journal.is_dirty())
             {
                 return Err(Error::Reserved);
             }
+            let w = book.operations.get_mut(&g.stage).ok_or(Error::Recovery)?;
             let (receipt, changed) = w.advance(g, step, book.costs, free)?;
             s.writer_changed = changed;
             Ok(receipt)
@@ -594,7 +635,10 @@ impl Registry {
             if !row.instance().is_some_and(|id| plan.approves_initial(row.resource(), id)) {
                 return Err(Error::OutsideScope);
             }
-            if row.instance().is_some_and(|id| book.bound_instance(id)) {
+            if row
+                .instance()
+                .is_some_and(|id| book.bound_instance(id) || book.published_instance(id))
+            {
                 return Err(Error::DuplicateInstance);
             }
             let inserted = book.claims.0.get(row.resource()).is_none();

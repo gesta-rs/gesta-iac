@@ -1,6 +1,7 @@
 mod execution;
 mod existing;
 mod prepare;
+pub(super) use prepare::Published;
 mod replacement;
 use super::{Error, Grant, Ledger, Mode, Phase, Refusal, Registry, State, Work};
 use crate::{
@@ -73,7 +74,7 @@ impl Journal {
                 Err(Error::Recovery)
             };
         };
-        if w.phase != Phase::Reserved
+        if !(w.phase == Phase::Reserved || w.closing() && self.prepared.is_some())
             || self.members.is_empty()
             || dirty.generation <= w.base.dirty.generation
             || dirty.generation > MAX_COUNTER

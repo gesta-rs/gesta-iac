@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 mod batches;
+mod closed;
+pub(in crate::registry::capacity) use closed::Published;
 mod decision;
 mod install;
 mod inventory;
@@ -242,10 +244,9 @@ impl Registry {
                 let deletion=step.requires.map(|d|open(reader,j.slots.get(&d).ok_or(Denied::Blocked)?,&[])).transpose()?;
                 let verified=if let Some(d)=&deletion{open(reader,slot,&[d])?}else{open(reader,slot,&[])?};
                 verified.verify_checkpoint(digest(&p.manifest,"checkpoint")?,digest(&p.manifest,"candidate_head")?,c.after,&c.proof)?;
-                if let Some(row)=change(w,&book.claims.0,c,slot,&verified)?{
-                    if let Some(before)=c.before{p.prior_owners.insert(id,before.clone());}
-                    delta.push((id,row));
-                }
+                if let Some(owner)=book.published_owner(id) && Some(owner)!=c.before{return Err(Denied::StaleOwner.into());}
+                if let Some(row)=change(w,&book.claims.0,c,slot,&verified)?{delta.push((id,row));}
+                if let Some(before)=c.before{p.prior_owners.insert(id,before.clone());}
                 for bytes in c.proof.pages.iter().copied().chain([c.proof.resource]).chain(c.proof.observations.iter().map(|o|o.evidence)){p.pin(bytes,&mut remaining)?;}
             }
             let affected=dispatch::ordered_root(candidates.iter().map(|c|(c.after.resource(),c.after.generation())))?;

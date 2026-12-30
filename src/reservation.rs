@@ -125,6 +125,10 @@ impl Row {
     pub fn instance(&self) -> Option<InstanceId> {
         self.instance
     }
+    pub(crate) fn install(&mut self, instance: Option<InstanceId>) {
+        self.status = Status::Published;
+        self.instance = instance;
+    }
     pub fn status(&self) -> Status {
         self.status
     }

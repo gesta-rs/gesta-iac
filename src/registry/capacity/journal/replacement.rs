@@ -26,11 +26,27 @@ pub(super) struct Hold {
 
 impl Ledger {
     pub(in crate::registry::capacity) fn bound_instance(&self, id: InstanceId) -> bool {
-        self.operations.values().any(|w| !w.closing() && w.journal.instances().any(|i| i == id))
+        self.operations.values().any(|w| {
+            (!w.closing() || w.journal.prepared()) && w.journal.instances().any(|i| i == id)
+        })
     }
-    pub(super) fn check_instances(&self, binding: &Binding) -> Result<(), Error> {
+    pub(super) fn check_instances(
+        &self,
+        stage: crate::identity::StageId,
+        resource: crate::identity::ResourceId,
+        binding: &Binding,
+    ) -> Result<(), Error> {
+        let prior = self.published_owner(resource);
+        if prior.is_some_and(|owner| {
+            owner.stage() != stage
+                || !owner.instances().iter().map(|c| c.id).eq(binding.copies.iter().copied())
+        }) {
+            return Err(Denied::StaleOwner.into());
+        }
         if binding.instances().any(|id| {
-            self.bound_instance(id) || self.claims.0.rows().any(|r| r.instance == Some(id))
+            self.bound_instance(id)
+                || self.claims.0.rows().any(|r| r.instance == Some(id))
+                || (prior.is_none() || !binding.copies.contains(&id)) && self.published_instance(id)
         }) {
             return Err(Error::DuplicateInstance);
         }
