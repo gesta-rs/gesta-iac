@@ -86,6 +86,7 @@ fn open() -> Open {
 fn base() -> Base {
     Base {
         head: open().predecessor,
+        gate_sequence: 0,
         ownership_epoch: 0,
         dirty: Dirty { generation: 0, root: None },
     }

@@ -153,6 +153,7 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
         let generation = mark["expected_generation"].as_u64().unwrap();
         let base = Base {
             head: opening.predecessor.clone(),
+            gate_sequence: 14,
             ownership_epoch: head["ownership_epoch"].as_u64().unwrap(),
             dirty: Dirty { generation, root: None },
         };

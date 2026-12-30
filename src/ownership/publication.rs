@@ -19,13 +19,13 @@ use crate::record::transport::{matches_digest, valid_hash};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Decision {
-    operation: OperationId,
-    stage: StageId,
-    revision: u64,
-    manifest: String,
-    gate_sequence: u64,
-    phase: String,
+pub(crate) struct Decision {
+    pub(crate) operation: OperationId,
+    pub(crate) stage: StageId,
+    pub(crate) revision: u64,
+    pub(crate) manifest: String,
+    pub(crate) gate_sequence: u64,
+    pub(crate) phase: String,
 }
 
 #[derive(Deserialize)]

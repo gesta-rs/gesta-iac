@@ -124,6 +124,9 @@ impl Costs {
 #[serde(deny_unknown_fields)]
 pub struct Base {
     pub head: String,
+    /// Sequence of the open registry gate sampled with this head. Registration starts
+    /// at zero. Stage-only swaps do not advance it.
+    pub gate_sequence: u64,
     pub ownership_epoch: u64,
     pub dirty: Dirty,
 }

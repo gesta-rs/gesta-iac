@@ -1,0 +1,238 @@
+use super::{
+    Action, Denied, Error, Grant, Prepared, Refusal, Registry, Value, Work, counter, digest, hash,
+    json,
+};
+use crate::{
+    capacity::{Base, Dirty},
+    identity::{OperationId, StageBinding, StageId},
+    ownership::Decision,
+    record::MAX_COUNTER,
+    registry::capacity::Ledger,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Swap {
+    published: Base,
+    receipt: Value,
+}
+
+fn close(sequence: u64) -> Result<u64, Error> {
+    // Leave room for the matching open-gate receipt.
+    if sequence >= MAX_COUNTER - 1 {
+        return Err(Error::CounterExhausted);
+    }
+    Ok(sequence + 1)
+}
+
+impl Prepared {
+    fn verified_manifest(&self, w: &Work, stage: StageId) -> Result<String, Error> {
+        let proof = self.verified.as_ref().ok_or(Denied::Blocked)?;
+        if !self.walk.complete() || *proof != self.progress(w)? {
+            return Err(Error::DecisionMismatch);
+        }
+        let m = &self.manifest;
+        if digest(m, "predecessor_head")? != w.base.head
+            || counter(m, "ownership_epoch")? != w.base.ownership_epoch
+            || counter(m, "membership_generation")? != w.membership_generation
+            || m.get("stage").and_then(Value::as_str).and_then(|id| id.parse().ok()) != Some(stage)
+            || m.get("operation").and_then(Value::as_str).and_then(|id| id.parse().ok())
+                != Some(w.open.operation)
+            || digest(m, "candidate_head")? != hash(&self.head)?
+            || digest(m, "checkpoint")? != hash(&self.checkpoint)?
+            || counter(m, "revision")? != counter(&self.head, "revision")?
+        {
+            return Err(Error::DecisionMismatch);
+        }
+        Ok(digest(proof, "manifest")?.to_owned())
+    }
+    fn decision(&self, w: &Work, stage: StageId) -> Result<Decision, Error> {
+        let manifest = self.verified_manifest(w, stage)?;
+        if self.swap.is_some() || self.manifest.get("acks") != Some(&json!(["stage", "registry"])) {
+            return Err(Error::DecisionMismatch);
+        }
+        digest(&self.manifest, "delta_root")?;
+        Ok(Decision {
+            operation: w.open.operation,
+            stage,
+            manifest,
+            revision: counter(&self.manifest, "revision")?,
+            gate_sequence: close(w.base.gate_sequence)?,
+            phase: "decided".into(),
+        })
+    }
+    pub(super) fn local_swap(&self, w: &Work, stage: StageId) -> Result<Swap, Error> {
+        let manifest = self.verified_manifest(w, stage)?;
+        if self.manifest.get("acks") != Some(&json!(["stage"]))
+            || self.manifest.get("delta_root") != Some(&Value::Null)
+            || counter(&self.head, "ownership_epoch")? != w.base.ownership_epoch
+        {
+            return Err(Error::DecisionMismatch);
+        }
+        let dirty = w.journal.dirty.as_ref().ok_or(Denied::MissingDirty)?;
+        if self.checkpoint.get("dirty") != Some(&json!(dirty)) {
+            return Err(Denied::StaleDirty.into());
+        }
+        if dirty.generation >= MAX_COUNTER {
+            return Err(Error::CounterExhausted);
+        }
+        let published = Base {
+            head: digest(&self.manifest, "candidate_head")?.to_owned(),
+            ownership_epoch: w.base.ownership_epoch,
+            gate_sequence: w.base.gate_sequence,
+            dirty: Dirty { generation: dirty.generation + 1, root: None },
+        };
+        let receipt = json!({"stage":stage,"operation":w.open.operation,"manifest":manifest,"revision":counter(&self.manifest,"revision")?});
+        Ok(Swap { published, receipt })
+    }
+}
+
+fn receipt(d: &Decision) -> Result<Value, Error> {
+    serde_json::to_value(d).map_err(|_| Error::Recovery)
+}
+
+impl Ledger {
+    pub(in crate::registry::capacity) fn validate_decisions(&self) -> Result<(), Error> {
+        for (&stage, d) in &self.decisions {
+            let w = self.operations.get(&stage).ok_or(Error::Recovery)?;
+            let p = w.journal.prepared.as_ref().ok_or(Error::Recovery)?;
+            if p.decision(w, stage)? != *d {
+                return Err(Error::Recovery);
+            }
+        }
+        Ok(())
+    }
+    fn publication(&self, g: &Grant, operation: OperationId) -> Result<(&Work, &Prepared), Error> {
+        self.require_admission(g.stage, operation)?;
+        let w = self.operations.get(&g.stage).ok_or(Error::Recovery)?;
+        w.check(g, operation, w.open.requested_capacity)?;
+        Ok((w, w.journal.prepared.as_ref().ok_or(Denied::Blocked)?))
+    }
+}
+
+impl Registry {
+    /// Commit the ownership decision. The durable decision itself is the closed
+    /// gate, so no current read can slip between the two. Replay never increments it.
+    pub fn decide_publication(
+        &self,
+        g: &Grant,
+        operation: OperationId,
+        manifest: &str,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Value, Error> {
+        self.update(false, |s| {
+            s.check_writer(g, clock())?;
+            g.authorize(Action::Decide, operation, None, None)?;
+            let book = s.ledger.as_mut().ok_or(Refusal::BoundsPending)?;
+            let (w, p) = book.publication(g, operation)?;
+            if let Some(d) = book.decisions.get(&g.stage) {
+                return if d.manifest == manifest {
+                    receipt(d)
+                } else {
+                    Err(Error::DecisionMismatch)
+                };
+            }
+            let decision = p.decision(w, g.stage)?;
+            if decision.manifest != manifest {
+                return Err(Error::DecisionMismatch);
+            }
+            let result = receipt(&decision)?;
+            book.decisions.insert(g.stage, decision);
+            s.writer_changed = true;
+            Ok(result)
+        })
+    }
+
+    /// Publish a verified stage-only change. Head, dirty clear and terminal receipt
+    /// commit together. An ownership change must use [`Self::decide_publication`].
+    pub fn swap_stage(
+        &self,
+        g: &Grant,
+        operation: OperationId,
+        manifest: &str,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Value, Error> {
+        self.update(false, |s| {
+            s.check_writer(g, clock())?;
+            g.authorize(Action::Decide, operation, None, None)?;
+            let book = s.ledger.as_mut().ok_or(Refusal::BoundsPending)?;
+            let (w, p) = book.publication(g, operation)?;
+            if book.decisions.contains_key(&g.stage) {
+                return Err(Error::Fenced);
+            }
+            if hash(&p.manifest)? != manifest {
+                return Err(Error::DecisionMismatch);
+            }
+            if let Some(swap) = &p.swap {
+                return Ok(swap.receipt.clone());
+            }
+            let swap = p.local_swap(w, g.stage)?;
+            let result = swap.receipt.clone();
+            book.operations
+                .get_mut(&g.stage)
+                .and_then(|w| w.journal.prepared.as_mut())
+                .ok_or(Error::Recovery)?
+                .swap = Some(swap);
+            s.writer_changed = true;
+            Ok(result)
+        })
+    }
+
+    /// Recover the recorded decision or stage-only receipt under a current writer.
+    /// A verified candidate without a committed decision returns `None`.
+    pub fn publication_result(
+        &self,
+        g: &Grant,
+        operation: OperationId,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Option<Value>, Error> {
+        self.read(|s| {
+            s.check_writer(g, clock())?;
+            g.authorize(Action::Observe, operation, None, None)?;
+            let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+            let (_, p) = book.publication(g, operation)?;
+            if let Some(d) = book.decisions.get(&g.stage) {
+                return Ok(Some(receipt(d)?));
+            }
+            Ok(p.swap.as_ref().map(|swap| swap.receipt.clone()))
+        })
+    }
+
+    /// Sample the published head and live dirty set for a bound stage with an open
+    /// operation. Recheck the sample before returning a current read. A closed gate
+    /// refuses new samples without invalidating historical pins or recovery reads.
+    pub fn current_base(&self, binding: &StageBinding) -> Result<Base, Error> {
+        self.read(|s| {
+            if s.resolve(binding.store(), binding.address())?.as_ref() != Some(binding) {
+                return Err(Error::StaleBinding);
+            }
+            let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+            let stage = binding.stage();
+            if book.decisions.contains_key(&stage) {
+                return Err(Error::Fenced);
+            }
+            let w = book.operations.get(&stage).ok_or(Refusal::BoundsPending)?;
+            if let Some(swap) = w.journal.prepared.as_ref().and_then(|p| p.swap.as_ref()) {
+                return Ok(swap.published.clone());
+            }
+            Ok(Base {
+                head: w.base.head.clone(),
+                gate_sequence: w.base.gate_sequence,
+                ownership_epoch: w.base.ownership_epoch,
+                dirty: w.journal.dirty.as_ref().unwrap_or(&w.base.dirty).clone(),
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn gate_requires_space_for_both_transitions() {
+        assert_eq!(close(MAX_COUNTER - 2), Ok(MAX_COUNTER - 1));
+        assert_eq!(close(MAX_COUNTER - 1), Err(Error::CounterExhausted));
+        assert_eq!(close(MAX_COUNTER), Err(Error::CounterExhausted));
+    }
+}

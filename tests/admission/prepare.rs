@@ -180,7 +180,22 @@ pub(super) fn check(
     let mut wrong = request.clone();
     wrong.manifest = "0".repeat(64);
     assert_eq!(b.verify_inventory(g, &wrong, now), Err(D::StaleCursor.into()));
+    let op = plan.operation();
+    let local = name == "update";
+    let before = a.current_base(binding).unwrap();
+    assert_eq!(before.head, manifest["predecessor_head"]);
+    assert_eq!(to_value(&before.dirty).unwrap(), cp["dirty"]);
+    let publish = |r: &Registry, grant: &Grant, id: &str, t| {
+        if local {
+            r.swap_stage(grant, op, id, || t)
+        } else {
+            r.decide_publication(grant, op, id, || t)
+        }
+    };
     loop {
+        assert_eq!(publish(b, g, &request.manifest, now()), Err(D::Blocked.into()));
+        assert_eq!(a.publication_result(g, op, now), Ok(None));
+        assert_eq!(a.current_base(binding), Ok(before.clone()));
         let mut expected = ok(&format!("{name}-verify-{}", request.expected_version)).clone();
         if name != "first" {
             expected["manifest"] = json!(request.manifest);
@@ -198,4 +213,40 @@ pub(super) fn check(
         }
     }
     assert_eq!(a.verify_inventory(g, &request, now), Err(D::StaleCursor.into()));
+    let id = &request.manifest;
+    assert_eq!(a.publication_result(g, op, now), Ok(None));
+    assert!(publish(a, g, id, g.expires_ms).is_err());
+    assert_eq!(publish(a, g, &wrong.manifest, now()), Err(Error::DecisionMismatch));
+    let wrong_path =
+        if local { b.decide_publication(g, op, id, now) } else { b.swap_stage(g, op, id, now) };
+    assert_eq!(wrong_path, Err(Error::DecisionMismatch));
+    assert_eq!(a.current_base(binding), Ok(before.clone()));
+    let mut result = if local { ok("update-swap") } else { ok(&format!("{name}-decide")) }.clone();
+    if name != "first" {
+        result["manifest"] = json!(id);
+    }
+    assert_eq!(publish(a, g, id, now()), Ok(result.clone()));
+    let current = if local {
+        Ok(Base {
+            head: manifest["candidate_head"].as_str().unwrap().into(),
+            dirty: Dirty { generation: before.dirty.generation + 1, root: None },
+            ..before
+        })
+    } else {
+        assert_eq!(result["gate_sequence"], before.gate_sequence + 1);
+        Err(Error::Fenced)
+    };
+    assert_eq!(b.current_base(binding), current);
+    assert_eq!(publish(b, g, &wrong.manifest, now()), Err(Error::DecisionMismatch));
+    let mut lease = body("takeover");
+    lease["nonce"] = json!("0000000000000000000000000000fafa");
+    lease["holder"] = json!("recover-decision");
+    let later = || g.expires_ms;
+    let next = b.acquire(g.stage, from_value(lease).unwrap(), later).unwrap();
+    assert_eq!(next.mode, Mode::RecoveryOnly);
+    assert!(a.publication_result(g, op, later).is_err());
+    assert!(publish(a, g, id, later()).is_err());
+    assert_eq!(a.publication_result(&next, op, later), Ok(Some(result.clone())));
+    assert_eq!(publish(b, &next, id, later()), Ok(result));
+    assert_eq!(a.current_base(binding), current);
 }

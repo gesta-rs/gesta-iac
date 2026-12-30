@@ -36,6 +36,7 @@ pub(super) struct Ledger {
     quota: Quota,
     costs: Costs,
     operations: BTreeMap<StageId, Work>,
+    decisions: BTreeMap<StageId, crate::ownership::Decision>,
     claims: Claims,
 }
 
@@ -78,7 +79,10 @@ fn check_open(open: &Open, base: &Base) -> Result<(), Refusal> {
     {
         return Err(Refusal::StalePlan);
     }
-    if base.dirty.generation > MAX_COUNTER || base.ownership_epoch > MAX_COUNTER {
+    if base.dirty.generation > MAX_COUNTER
+        || base.ownership_epoch > MAX_COUNTER
+        || base.gate_sequence > MAX_COUNTER
+    {
         return Err(Refusal::InvalidCounter);
     }
     Ok(())
@@ -404,6 +408,7 @@ impl Ledger {
                 return Err(Error::Recovery);
             }
         }
+        self.validate_decisions().map_err(|_| Error::Recovery)?;
         for (&stage, pending) in &s.pending {
             self.require_admission(stage, pending.operation())?;
         }
@@ -455,6 +460,7 @@ impl Registry {
                 quota,
                 costs,
                 operations: BTreeMap::new(),
+                decisions: BTreeMap::new(),
                 claims: Claims::default(),
             });
             s.writer_changed = true;

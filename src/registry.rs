@@ -33,6 +33,10 @@ pub enum Error {
     UpgradeRequired,
     #[error("recovery_required")]
     Recovery,
+    #[error("fenced")]
+    Fenced,
+    #[error("decision_mismatch")]
+    DecisionMismatch,
     #[error("registry_io")]
     Io,
     #[error("copied_root")]

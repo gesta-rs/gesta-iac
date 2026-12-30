@@ -11,6 +11,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+mod decision;
 mod inventory;
 mod reach;
 pub(super) use inventory::Inventory;
@@ -22,6 +23,8 @@ pub(super) struct Prepared {
     checkpoint: Value,
     head: Value,
     walk: inventory::Walk,
+    verified: Option<Value>,
+    swap: Option<decision::Swap>,
     pins: BTreeMap<String, String>,
 }
 
@@ -81,6 +84,8 @@ impl Prepared {
             || digest(m, "checkpoint")? != hash(cp)?
             || digest(m, "candidate_head")? != hash(&self.head)?
             || !self.walk.valid(&w.journal.inventory, digest(m, "inventory")?)
+            || self.walk.complete() != self.verified.is_some()
+            || self.verified.as_ref().is_some_and(|proof| self.progress(w).as_ref() != Ok(proof))
         {
             return Err(Denied::StaleJournal.into());
         }
@@ -89,6 +94,11 @@ impl Prepared {
                 || !matches!(s.entry.outcome.as_str(), "observed" | "deleted_prior")
         }) {
             return Err(Denied::Blocked.into());
+        }
+        if let Some(swap) = &self.swap
+            && &self.local_swap(w, stage)? != swap
+        {
+            return Err(Error::Recovery);
         }
         for (id, bytes) in &self.pins {
             if version(&transport::decode(bytes).map_err(Denied::from)?) != *id {
@@ -202,7 +212,7 @@ impl Registry {
             let j=&w.journal;
             if j.slots.len()!=reader.plan.dispatch_count() || !candidates.iter().map(|c|c.after.resource()).eq(j.members.iter().copied()) || candidates.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!j.members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
             let first=candidates.first().ok_or(Denied::MissingDirty)?;
-            let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),manifest:m,checkpoint:object(first.proof.checkpoint)?,head:object(first.proof.head)?,pins:BTreeMap::new()};
+            let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),verified:None,swap:None,manifest:m,checkpoint:object(first.proof.checkpoint)?,head:object(first.proof.head)?,pins:BTreeMap::new()};
             p.validate(w,g.stage)?;
             let mut remaining=w.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds.engine_bytes;
             let mut slots=BTreeMap::new();

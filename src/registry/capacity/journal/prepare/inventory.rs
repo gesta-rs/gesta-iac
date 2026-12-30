@@ -98,6 +98,9 @@ impl Walk {
         self.reachable = reachable;
         Ok(())
     }
+    pub(super) fn complete(&self) -> bool {
+        self.position.next.is_none() && self.position.version != 0
+    }
     pub(super) fn valid(&self, inventory: &Inventory, root: &str) -> bool {
         let pos = &self.position;
         if !ordered(&self.reachable.pages)
@@ -112,7 +115,7 @@ impl Walk {
         let (mut pages, mut versions) = (0, 0);
         for _ in 0..=inventory.pages.len() {
             let Some(id) = next else {
-                return pos.next.is_none()
+                return self.complete()
                     && pos.page_offset == 0
                     && pages == pos.visited
                     && versions == pos.versions
@@ -283,7 +286,11 @@ impl Registry {
             }
             let pos = p.walk.advance(&w.journal.inventory, request.limit.min(4) as usize)?;
             let receipt = p.receipt(w, &pos)?;
-            w.journal.prepared.as_mut().ok_or(Error::Recovery)?.walk.position = pos;
+            let prepared = w.journal.prepared.as_mut().ok_or(Error::Recovery)?;
+            if pos.next.is_none() {
+                prepared.verified = Some(receipt.clone());
+            }
+            prepared.walk.position = pos;
             s.writer_changed = true;
             Ok(receipt)
         })

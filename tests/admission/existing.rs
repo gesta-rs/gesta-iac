@@ -145,6 +145,7 @@ fn prepared(action: &str, test: impl Fn(&Registry, &Registry, Grant, Existing<'_
         let head = &OBJECTS[&opening.predecessor];
         let base = Base {
             head: opening.predecessor.clone(),
+            gate_sequence: 14,
             ownership_epoch: head["ownership_epoch"].as_u64().unwrap(),
             ..base()
         };
