@@ -174,6 +174,112 @@ fn recovery_preserves_exact_copies_and_cleanup_obligations() {
 }
 
 #[test]
+fn observed_copies_require_both_checkpoint_and_head_evidence() {
+    use gesta_iac::{
+        dispatch::{CheckpointProof, CopyObservation},
+        ownership::Owner,
+    };
+    for (name, end) in [
+        ("first", "create-observed"),
+        ("create-first", "cf-observed"),
+        ("replacement", "replacement-observed"),
+        ("update", "update-done"),
+    ] {
+        with_reader(name, |r| {
+            let body = &WIRE[&format!("{name}-prepare")]["input"]["request"]["body"];
+            let m = &body["manifest"];
+            let cp = &body["checkpoint"];
+            let head = &OBJECTS[text(&m["candidate_head"])];
+            let roots = &head["roots"];
+            let manifest = if name == "update" {
+                &WIRE["first-prepare"]["input"]["request"]["body"]["manifest"]
+            } else {
+                m
+            };
+            let owner: Owner = from_value(
+                OBJECTS[text(&manifest["delta_root"])]["entries"][0]["value"]["after"].clone(),
+            )
+            .unwrap();
+            let journal = &OBJECTS[text(&cp["journal_root"])];
+            let page_ids = [
+                &cp["journal_root"],
+                &journal["entries"][0]["value"],
+                &roots["resources"],
+                &roots["ownership"],
+                &roots["evidence"],
+                &cp["evidence_root"],
+            ];
+            let pages = page_ids.map(|id| canonical(&OBJECTS[text(id)]).unwrap());
+            let frame =
+                |row: &Value| decode(text(&VERSIONS[text(&row["value"]["version"])])).unwrap();
+            let resource = frame(&OBJECTS[text(&roots["resources"])]["entries"][0]);
+            let frames: Vec<_> = OBJECTS[text(&roots["evidence"])]["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(frame)
+                .collect();
+            let slot = Slot::new("evidence", owner.resource(), None).unwrap();
+            let ids: Vec<_> = frames
+                .iter()
+                .map(|f| {
+                    r.key.open(f, &slot).unwrap().payload().unwrap()["physical_id"]
+                        .text()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect();
+            let mut observations: Vec<_> = frames
+                .iter()
+                .zip(&ids)
+                .map(|(f, id)| CopyObservation { evidence: f, physical_id: id })
+                .collect();
+            let gap = (name == "replacement").then(|| Frame::new(r, "delete-first-gap"));
+            let deleted = gap.as_ref().map(|f| f.open(r, &[]).unwrap());
+            let observed = Frame::new(r, end);
+            let opened = observed.open(r, &deleted.iter().collect::<Vec<_>>()).unwrap();
+            let checkpoint = canonical(cp).unwrap();
+            let candidate = canonical(head).unwrap();
+            let pages = pages.each_ref().map(Vec::as_slice);
+            let verify = |observations: &[CopyObservation<'_>], pages: &[&[u8]], head: &[u8]| {
+                opened.verify_checkpoint(
+                    text(&m["checkpoint"]),
+                    text(&m["candidate_head"]),
+                    &owner,
+                    &CheckpointProof {
+                        checkpoint: &checkpoint,
+                        head,
+                        pages,
+                        resource: &resource,
+                        observations,
+                    },
+                )
+            };
+            assert_eq!(verify(&observations, &pages, &candidate), Ok(()), "{name}");
+            assert_eq!(verify(&observations, &pages, &checkpoint), Err(Error::InvalidIndex));
+            assert_eq!(verify(&observations, &pages[1..], &candidate), Err(Error::MissingObject));
+            if name == "replacement" {
+                assert_eq!(
+                    verify(&observations, &pages[..5], &candidate),
+                    Err(Error::MissingObject)
+                );
+            }
+            if name == "create-first" {
+                assert_eq!(
+                    verify(&observations[..1], &pages, &candidate),
+                    Err(Error::EvidenceMismatch)
+                );
+                observations.swap(0, 1);
+                assert_eq!(verify(&observations, &pages, &candidate), Err(Error::InvalidIndex));
+                observations.swap(0, 1);
+            }
+            observations[0].physical_id = "another copy";
+            assert_eq!(verify(&observations, &pages, &candidate), Err(Error::EvidenceMismatch));
+        });
+    }
+}
+
+#[test]
 fn deletion_proof_must_precede_replacement_even_on_recovery() {
     with_reader("replacement", |reader| {
         let deletion = Frame::new(reader, "delete-first");

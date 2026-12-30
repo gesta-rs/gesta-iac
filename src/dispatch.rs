@@ -8,8 +8,8 @@ mod journal;
 pub use journal::{JournalReader, VerifiedJournal, check_transition};
 pub(crate) use journal::{check_payload, seal_outcome};
 mod prior;
-pub use prior::PriorProof;
 pub(crate) use prior::replacement_pair;
+pub use prior::{CheckpointProof, CopyObservation, PriorProof};
 mod provider;
 use crate::{
     capacity::FrozenPlan,

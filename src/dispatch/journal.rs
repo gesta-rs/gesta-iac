@@ -98,6 +98,7 @@ pub struct JournalReader<'a> {
 pub struct VerifiedJournal<'a> {
     reader: &'a JournalReader<'a>,
     entry: &'a JournalEntry,
+    deletion: Option<JournalEntry>,
     approval: Record,
     journal: Record,
     index: JournalIndex,
@@ -150,6 +151,7 @@ impl<'a> JournalReader<'a> {
         if required.len() != dependencies.len() {
             return Err(Error::Blocked);
         }
+        let mut deletion = None;
         for dep in required {
             let id = dep.text()?.parse().map_err(|_| Error::Blocked)?;
             let other = dependencies
@@ -160,6 +162,7 @@ impl<'a> JournalReader<'a> {
                 if other.entry.outcome != "deleted_prior" {
                     return Err(Error::Blocked);
                 }
+                deletion = Some(other.entry.clone());
                 let old = other.approval.payload()?;
                 for name in ["type", "scope", "prior", "proposal", "owner_generation"] {
                     if field(old, name)? != field(p, name)? {
@@ -173,7 +176,8 @@ impl<'a> JournalReader<'a> {
                 return Err(Error::Blocked);
             }
         }
-        let verified = VerifiedJournal { reader: self, entry, approval, journal, index, limit };
+        let verified =
+            VerifiedJournal { reader: self, entry, deletion, approval, journal, index, limit };
         if verified.correlation()?.lookup.len() as u64 > locator {
             return Err(Error::Capacity);
         }
@@ -184,6 +188,29 @@ impl<'a> JournalReader<'a> {
 impl VerifiedJournal<'_> {
     pub(crate) fn approval(&self) -> &Record {
         &self.approval
+    }
+
+    /// Check one observed resource before publication. Supply both digests from the
+    /// pinned manifest and the corresponding candidate owner (unchanged for an update).
+    /// This does not validate unrelated claims or authorize a head swap.
+    pub fn verify_checkpoint(
+        &self,
+        checkpoint: &str,
+        head: &str,
+        owner: &crate::ownership::Owner,
+        proof: &super::CheckpointProof<'_>,
+    ) -> Result<(), Error> {
+        if self.entry.outcome != "observed" {
+            return Err(Error::InvalidTransition);
+        }
+        proof.verify(
+            self.reader,
+            (self.entry, self.deletion.as_ref()),
+            self.approval.payload()?,
+            self.journal.payload()?,
+            (checkpoint, head),
+            owner,
+        )
     }
 
     /// Deletion targets the prior copy even when the approval also names its successor.

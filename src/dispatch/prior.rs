@@ -1,9 +1,11 @@
+mod checkpoint;
 use super::{Error, field};
 use crate::{
     capacity::Base,
     identity::{EvidenceId, ResourceId},
     record::{MAX_FRAME, Map, Record, RecordKey, Slot, preflight_count, transport},
 };
+pub use checkpoint::{CheckpointProof, CopyObservation};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
@@ -57,13 +59,7 @@ impl PriorProof<'_> {
         let resource: ResourceId =
             field(approved, "resource")?.text()?.parse().map_err(|_| Error::IntentMismatch)?;
         let generation = field(approved, "owner_generation")?.uint()?;
-        let mut pages = Vec::with_capacity(self.pages.len());
-        for &bytes in self.pages {
-            if bytes.len() > MAX_PAGE {
-                return Err(Error::TooLarge);
-            }
-            pages.push((Sha256::digest(bytes).into(), bytes));
-        }
+        let pages = index_pages(self.pages)?;
         prove(&pages, resources, resource, Expected::Frame(self.resource), None, None, 1)?;
         prove(&pages, ownership, resource, Expected::Owner(generation), None, None, 1)?;
         prove(&pages, evidence, self.evidence_id, Expected::Frame(self.evidence), None, None, 1)?;
@@ -178,8 +174,22 @@ fn digest(value: &Value) -> Result<&str, Error> {
     value.as_str().filter(|s| transport::valid_hash(s)).ok_or(Error::InvalidIndex)
 }
 
+type Page<'a> = ([u8; 32], &'a [u8]);
+fn index_pages<'a>(input: &[&'a [u8]]) -> Result<Vec<Page<'a>>, Error> {
+    input
+        .iter()
+        .map(|&bytes| {
+            if bytes.len() > MAX_PAGE {
+                return Err(Error::TooLarge);
+            }
+            Ok((Sha256::digest(bytes).into(), bytes))
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy)]
 enum Expected<'a> {
+    Selected(&'a dyn Fn(&Value) -> Result<(), Error>),
     Frame(&'a [u8]),
     Owner(u64),
 }
@@ -187,6 +197,11 @@ enum Expected<'a> {
 impl Expected<'_> {
     fn check(self, value: &Value, selected: bool) -> Result<(), Error> {
         match self {
+            Self::Selected(check) => {
+                if selected {
+                    check(value)?;
+                }
+            }
             Self::Owner(expected) => {
                 let generation = transport::counter(value)?;
                 if generation == 0 || (selected && generation != expected) {
