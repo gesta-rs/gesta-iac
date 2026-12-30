@@ -197,9 +197,11 @@ pub(super) fn check(
         assert_eq!(a.publication_result(g, op, now), Ok(None));
         assert_eq!(a.current_base(binding), Ok(before.clone()));
         let mut expected = ok(&format!("{name}-verify-{}", request.expected_version)).clone();
-        if name != "first" {
+        if !matches!(name, "first" | "prior") {
             expected["manifest"] = json!(request.manifest);
-            expected["checkpoint"] = manifest["checkpoint"].clone();
+            if expected["phase"] == "verified" {
+                expected["checkpoint"] = manifest["checkpoint"].clone();
+            }
         }
         assert_eq!(a.verify_inventory(g, &request, now), Ok(expected.clone()));
         assert_eq!(b.verify_inventory(g, &request, now), Err(D::StaleCursor.into()));
@@ -214,6 +216,29 @@ pub(super) fn check(
     }
     assert_eq!(a.verify_inventory(g, &request, now), Err(D::StaleCursor.into()));
     let id = &request.manifest;
+    if name == "prior" {
+        assert_eq!(a.decide_publication(g, op, id, now).unwrap(), *ok("prior-decide"));
+        let ack = b.install_publication(g, op, id, now).unwrap();
+        a.begin_ownership(g, op, id, now).unwrap();
+        let mut batch = P["prior-batch-0"]["input"]["message"].clone();
+        batch["grant"] = json!(g);
+        assert!(b.stage_owners(g, op, id, &canonical(&batch).unwrap(), now).unwrap().complete);
+        let flipped = a.publish_owners(g, op, id, 1, now).unwrap();
+        let stage = b
+            .publish_stage(g, op, id, &flipped, ack["gate_sequence"].as_u64().unwrap(), now)
+            .unwrap();
+        let gate = a.open_gate(g, op, id, &stage, now).unwrap();
+        let terminal = b.finish_publication(g, op, id, &gate, now).unwrap();
+        assert_eq!(terminal, P["prior-terminal"]["expect"]["ok"]);
+        let release = |step| a.capacity_step(g, op, reader.reservation.id, step, now).unwrap();
+        release(Step::BeginRelease);
+        let Receipt::Release(index) = release(Step::ReleaseIndex) else { panic!() };
+        release(Step::FinishRelease(index));
+        assert_eq!(free(b, g), QUOTA);
+        assert_eq!(b.completed_operation(g, op, now), Ok(Some(terminal)));
+        assert!(b.read_dispatch(g, plan, plan.dispatch_ids().next().unwrap(), now).is_err());
+        return;
+    }
     assert_eq!(a.publication_result(g, op, now), Ok(None));
     assert_eq!(a.install_publication(g, op, id, now), Err(D::Blocked.into()));
     assert_eq!(b.begin_ownership(g, op, id, now), Err(D::Blocked.into()));

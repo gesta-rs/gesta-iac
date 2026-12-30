@@ -13,6 +13,18 @@ use std::str::FromStr;
 const MAX_DEPTH: usize = 16;
 const MAX_PAGE: usize = 65_536;
 
+/// Sealed inputs for a bound dispatch, read from the pending operation and its
+/// published predecessor. Supply the pages to [`PriorProof`] and authenticate
+/// the intent with the frozen plan before using it. This is not a dispatch permit.
+pub struct RecoveredExisting {
+    pub intent: Vec<u8>,
+    pub head: Vec<u8>,
+    pub pages: Vec<Vec<u8>>,
+    pub resource: Vec<u8>,
+    pub evidence: Vec<u8>,
+    pub evidence_id: EvidenceId,
+}
+
 /// Canonical predecessor head, the three index paths in any order, and the sealed
 /// frames they identify. The trusted head digest comes from the stage, not this proof.
 pub struct PriorProof<'a> {
@@ -236,15 +248,71 @@ fn prove<K: Copy + Ord + FromStr>(
     end: Option<K>,
     depth: usize,
 ) -> Result<(), Error> {
+    walk(
+        &mut |hash| {
+            let (_, bytes) = pages
+                .iter()
+                .find(|(id, _)| transport::matches_digest(hash, id))
+                .ok_or(Error::MissingObject)?;
+            Ok(transport::parse(bytes)?)
+        },
+        root,
+        target,
+        &mut |value, selected| expected.check(value, selected),
+        first,
+        end,
+        depth,
+    )
+}
+
+pub(crate) fn read_path<K: Copy + Ord + FromStr>(
+    root: &Value,
+    target: K,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, Error>,
+    pages: &mut Vec<Vec<u8>>,
+) -> Result<Value, Error> {
+    let mut selected = None;
+    walk(
+        &mut |hash| {
+            let bytes = read(hash)?;
+            if bytes.len() > MAX_PAGE {
+                return Err(Error::TooLarge);
+            }
+            if !transport::matches_digest(hash, &Sha256::digest(&bytes)) {
+                return Err(Error::InvalidIndex);
+            }
+            let page = transport::parse(&bytes)?;
+            pages.push(bytes);
+            Ok(page)
+        },
+        root,
+        target,
+        &mut |value, matched| {
+            if matched {
+                selected = Some(value.clone());
+            }
+            Ok(())
+        },
+        None,
+        None,
+        1,
+    )?;
+    selected.ok_or(Error::MissingObject)
+}
+
+fn walk<K: Copy + Ord + FromStr>(
+    read: &mut impl FnMut(&str) -> Result<Value, Error>,
+    root: &Value,
+    target: K,
+    check: &mut impl FnMut(&Value, bool) -> Result<(), Error>,
+    first: Option<K>,
+    end: Option<K>,
+    depth: usize,
+) -> Result<(), Error> {
     if depth > MAX_DEPTH {
         return Err(Error::TooLarge);
     }
-    let hash = digest(root)?;
-    let (_, bytes) = pages
-        .iter()
-        .find(|(id, _)| transport::matches_digest(hash, id))
-        .ok_or(Error::MissingObject)?;
-    let page = transport::parse(bytes)?;
+    let page = read(digest(root)?)?;
     let (list, names, branch) = match page.get("kind").and_then(Value::as_str) {
         Some("branch") => ("children", ["first", "page"], true),
         Some("leaf") => ("entries", ["key", "value"], false),
@@ -271,7 +339,7 @@ fn prove<K: Copy + Ord + FromStr>(
         if branch {
             digest(value)?;
         } else {
-            expected.check(value, key == target)?;
+            check(value, key == target)?;
         }
         if key <= target {
             selected = Some((key, value));
@@ -281,7 +349,7 @@ fn prove<K: Copy + Ord + FromStr>(
     }
     let (key, value) = selected.ok_or(Error::MissingObject)?;
     if branch {
-        prove(pages, value, target, expected, Some(key), upper, depth + 1)
+        walk(read, value, target, check, Some(key), upper, depth + 1)
     } else if key == target {
         Ok(())
     } else {

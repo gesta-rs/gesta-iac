@@ -142,9 +142,79 @@ impl ExistingProvider<Queue> for Account {
     }
 }
 
+fn publish_prior(a: &Registry, b: &Registry, g: &Grant, binding: &gesta_iac::StageBinding) {
+    let now = || 2000;
+    let mut request = body("prior-open");
+    request.as_object_mut().unwrap().remove("grant");
+    let opening: Open = from_value(request).unwrap();
+    let op = opening.operation;
+    let capacity = opening.requested_capacity;
+    let predecessor = canonical(&OBJECTS[&opening.predecessor]).unwrap();
+    let base = Base {
+        head: opening.predecessor.clone(),
+        gate_sequence: 12,
+        ownership_epoch: 0,
+        dirty: Dirty { generation: 0, root: None },
+    };
+    a.open_operation(g, opening, base, now).unwrap();
+    let root = body("prior-freeze")["plan_root"].as_str().unwrap().to_owned();
+    let bytes = canonical(&OBJECTS[&root]).unwrap();
+    let plan =
+        FrozenPlan::verify(g.stage, op, &root, |id| (id == root).then_some(bytes.as_slice()))
+            .unwrap();
+    let charge = |step| b.capacity_step(g, op, capacity, step, now).unwrap();
+    charge(reserve("prior-capacity"));
+    let Receipt::Charge(ack) = charge(Step::ChargeIndex) else { panic!() };
+    charge(Step::Confirm(Some(ack)));
+    charge(Step::Freeze(&plan));
+    let Receipt::Admitted(ack) = charge(Step::Admit) else { panic!() };
+    charge(Step::ConfirmBounds(&ack));
+    let row: Row = from_value(ok("prior-reserve")["declaration"].clone()).unwrap();
+    a.reserve_declaration(g, row.clone(), now).unwrap();
+    b.reserve_owner(g, &row, &plan, now).unwrap();
+    a.mark_dirty(g, &plan, 0, &[row.resource()], body("prior-mark")["root"].as_str().unwrap(), now)
+        .unwrap();
+    let secret = Key::parse("ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8").unwrap();
+    let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+    let dispatch = plan.dispatch_ids().next().unwrap();
+    let intent = frame(&OBJECTS[&root]["entries"][0]["value"]["intent"]);
+    let c = Create {
+        binding,
+        plan: &plan,
+        key: &key,
+        dispatch,
+        predecessor: &predecessor,
+        intent: &intent,
+    };
+    let pending = decode(body("prior-record-pending")["record"].as_str().unwrap()).unwrap();
+    let entry = a
+        .record_create(
+            g,
+            &c,
+            JournalWrite { frame: &pending, expected: None, dirty_generation: Some(1) },
+            now,
+        )
+        .unwrap();
+    let approval = plan.open_intent(binding, &key, dispatch, &intent).unwrap();
+    b.admit_create(g, &c, approval.payload().unwrap(), &entry.version, 1, now).unwrap();
+    let observed = decode(body("prior-record-observed")["record"].as_str().unwrap()).unwrap();
+    a.record_create(
+        g,
+        &c,
+        JournalWrite { frame: &observed, expected: Some(&entry.version), dirty_generation: None },
+        now,
+    )
+    .unwrap();
+    prepare::check(a, b, g, "prior", binding, &key, &plan);
+}
+
 fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
     both(QUOTA, |a, b, mut g| {
         let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        let fresh = name == "replacement" && lose_reply;
+        if fresh {
+            publish_prior(a, b, &g, &binding);
+        }
         let mut opening = body(&format!("{name}-open"));
         opening.as_object_mut().unwrap().remove("grant");
         let opening: Open = from_value(opening).unwrap();
@@ -158,6 +228,9 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
             dirty: Dirty { generation, root: None },
         };
         let mut now = 3000;
+        if fresh {
+            assert_eq!(b.current_base(&binding), Ok(base.clone()));
+        }
         a.open_operation(&g, opening, base, || now).unwrap();
         let mut debit = reserve("reserve-capacity");
         if short_budget && let Step::Begin { bounds, .. } = &mut debit {
@@ -237,6 +310,33 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
         assert_eq!(dirty.generation, if delete_first { 3 } else { 1 });
 
         for (i, c) in std::iter::once(&first).chain(successor).enumerate() {
+            let recovered;
+            let recovered_pages;
+            let restored;
+            let new_plan;
+            let c = if fresh && i == 1 {
+                new_plan = b.recover_plan(&g, || now).unwrap();
+                let dispatch = new_plan.dispatch_ids().nth(1).unwrap();
+                recovered = b.recover_existing_input(&g, &new_plan, dispatch, || now).unwrap();
+                recovered_pages = recovered.pages.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                restored = Existing {
+                    binding: &binding,
+                    plan: &new_plan,
+                    key: &key,
+                    dispatch,
+                    intent: &recovered.intent,
+                    prior: PriorProof {
+                        head: &recovered.head,
+                        pages: &recovered_pages,
+                        resource: &recovered.resource,
+                        evidence: &recovered.evidence,
+                        evidence_id: recovered.evidence_id,
+                    },
+                };
+                &restored
+            } else {
+                c
+            };
             let action = steps[i]["value"]["action"].as_str().unwrap();
             let (record, outcome, label) = match action {
                 "replace_delete_first" => {
@@ -300,7 +400,38 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
                 g = next;
                 blocked(&g, now);
                 assert!(execute(a, &g, &account, now).is_err());
-                assert_eq!(b.recover_existing(&g, c, &account, || now).block_on(), Ok(outcome));
+                if fresh {
+                    let resumed = b.recover_plan(&g, || now).unwrap();
+                    assert_eq!(resumed.root().unwrap(), body("recover-replacement-plan")["root"]);
+                    let dispatch = resumed.dispatch_ids().nth(i).unwrap();
+                    let input = b.recover_existing_input(&g, &resumed, dispatch, || now).unwrap();
+                    assert_eq!(
+                        input.evidence,
+                        decode(ok("recover-prior-evidence")["record"].as_str().unwrap()).unwrap()
+                    );
+                    let paths = input.pages.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                    let prior = PriorProof {
+                        head: &input.head,
+                        pages: &paths,
+                        resource: &input.resource,
+                        evidence: &input.evidence,
+                        evidence_id: input.evidence_id,
+                    };
+                    let resumed_call = Existing {
+                        binding: &binding,
+                        plan: &resumed,
+                        key: &key,
+                        dispatch,
+                        intent: &input.intent,
+                        prior,
+                    };
+                    assert_eq!(
+                        b.recover_existing(&g, &resumed_call, &account, || now).block_on(),
+                        Ok(outcome)
+                    );
+                } else {
+                    assert_eq!(b.recover_existing(&g, c, &account, || now).block_on(), Ok(outcome));
+                }
                 assert!(account.recovered.get());
             } else {
                 assert_eq!(result, Ok(outcome));

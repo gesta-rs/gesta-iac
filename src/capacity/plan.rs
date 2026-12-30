@@ -5,7 +5,13 @@ use crate::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, str::FromStr};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    str::FromStr,
+    sync::Arc,
+};
+
+pub(crate) type PlanPages = Arc<BTreeMap<String, String>>;
 
 /// The public dispatch index pinned by a stage. It does not authenticate sealed intents.
 #[derive(Debug)]
@@ -13,6 +19,7 @@ pub struct FrozenPlan {
     stage: StageId,
     operation: OperationId,
     root: Option<String>,
+    pub(crate) pages: PlanPages,
     resources: BTreeSet<ResourceId>,
     creates: BTreeSet<(ResourceId, InstanceId, bool)>,
     dispatches: Vec<Dispatch>,
@@ -25,6 +32,7 @@ impl FrozenPlan {
             stage,
             operation,
             root: None,
+            pages: PlanPages::default(),
             resources: BTreeSet::new(),
             creates: BTreeSet::new(),
             dispatches: Vec::new(),
@@ -38,10 +46,44 @@ impl FrozenPlan {
         root: &str,
         mut read: impl FnMut(&str) -> Option<&'a [u8]>,
     ) -> Result<Self, Error> {
+        let mut pages = BTreeMap::new();
         let mut index = Index::default();
-        index.visit(root, None, 1, &mut read)?;
+        index.visit(root, None, 1, &mut |id| {
+            let bytes = read(id)?;
+            if bytes.len() <= 65536
+                && let Ok(text) = std::str::from_utf8(bytes)
+            {
+                pages.insert(id.to_owned(), text.to_owned());
+            }
+            Some(bytes)
+        })?;
+        Self::from_index(stage, operation, root, index, Arc::new(pages))
+    }
+
+    pub(crate) fn restore(
+        stage: StageId,
+        operation: OperationId,
+        root: &str,
+        pages: &PlanPages,
+    ) -> Result<Self, Error> {
+        let mut index = Index::default();
+        index.visit(root, None, 1, &mut |id| pages.get(id).map(String::as_bytes))?;
+        if index.pages != pages.len() {
+            return Err(Error::InvalidPlan);
+        }
+        Self::from_index(stage, operation, root, index, Arc::clone(pages))
+    }
+
+    fn from_index(
+        stage: StageId,
+        operation: OperationId,
+        root: &str,
+        index: Index,
+        pages: PlanPages,
+    ) -> Result<Self, Error> {
         index.check_prerequisites()?;
         let mut plan = Self::empty(stage, operation);
+        plan.pages = pages;
         plan.root = Some(root.to_owned());
         plan.dispatches = index.dispatches;
         for dispatch in &plan.dispatches {
@@ -58,6 +100,11 @@ impl FrozenPlan {
             }
         }
         Ok(plan)
+    }
+
+    /// Dispatch ids in index order. Dependencies, not this order, govern execution.
+    pub fn dispatch_ids(&self) -> impl ExactSizeIterator<Item = DispatchId> + '_ {
+        self.dispatches.iter().map(|d| d.key)
     }
 
     pub(crate) fn dispatch_count(&self) -> usize {

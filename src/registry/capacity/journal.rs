@@ -164,7 +164,7 @@ impl Work {
     ) -> Result<(), Error> {
         let bounds = &self.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds;
         let mut remaining =
-            (bounds.provider_outcomes, bounds.recovery_locators, bounds.engine_bytes);
+            (bounds.provider_outcomes, bounds.recovery_locators, self.engine_remaining()?);
         for (key, binding) in &self.journal.existing {
             if let Some(hold) = &binding.replacement {
                 if *key == resource {

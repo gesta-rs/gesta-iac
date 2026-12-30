@@ -18,6 +18,7 @@ mod decision;
 mod install;
 mod inventory;
 mod reach;
+mod recovery;
 pub(super) use inventory::Inventory;
 
 #[derive(Serialize, Deserialize)]
@@ -228,7 +229,7 @@ impl Registry {
             let first=candidates.first().ok_or(Denied::MissingDirty)?;
             let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),verified:None,swap:None,installed:None,published_dirty:None,prior_owners:BTreeMap::new(),manifest:m,checkpoint:object(first.proof.checkpoint)?,head:object(first.proof.head)?,pins:BTreeMap::new()};
             p.validate(w,g.stage)?;
-            let mut remaining=w.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds.engine_bytes;
+            let mut remaining=w.engine_remaining()?;
             let mut slots=BTreeMap::new();
             for slot in j.slots.values(){
                 remaining=remaining.checked_sub((slot.intent.len()+slot.frame.len()) as u64).ok_or(Denied::Capacity)?;

@@ -54,7 +54,11 @@ fn checked<'a>(s: &'a State, g: &Grant, c: &Existing<'_>) -> Result<&'a Work, Er
 fn bound<'a>(s: &'a State, g: &Grant, c: &Existing<'_>) -> Result<&'a Work, Error> {
     let w = checked(s, g, c)?;
     let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
-    if w.journal.existing.get(&step.resource).is_none_or(|b| !b.includes(c.dispatch)) {
+    if w.journal
+        .existing
+        .get(&step.resource)
+        .is_none_or(|b| !b.includes(c.dispatch) || b.evidence != c.prior.evidence_id)
+    {
         return Err(Denied::StaleOwner.into());
     }
     Ok(w)
@@ -134,7 +138,12 @@ impl Registry {
             }
             let (_, resource) =
                 c.prior.verify(c.key, &w.base, intent.payload().map_err(Denied::from)?)?;
-            Self::install_binding(s, g, step.resource, Binding::new(c.dispatch, &resource)?)
+            Self::install_binding(
+                s,
+                g,
+                step.resource,
+                Binding::new(c.dispatch, &resource, c.prior.evidence_id)?,
+            )
         })
     }
 
@@ -158,7 +167,7 @@ impl Registry {
                 first.plan.open_intent(first.binding, first.key, first.dispatch, first.intent)?;
             let p = intent.payload().map_err(Denied::from)?;
             let (_, resource) = first.prior.verify(first.key, &w.base, p)?;
-            let mut binding = Binding::new(first.dispatch, &resource)?;
+            let mut binding = Binding::new(first.dispatch, &resource, first.prior.evidence_id)?;
             binding.reserve(w, first, p, successor)?;
             Self::install_binding(s, g, step.resource, binding)
         })
@@ -268,7 +277,19 @@ impl Registry {
                 attempt: 0,
                 not_applied_final: false,
             };
-            edit(s, g)?.journal.slots.insert(c.dispatch, stored);
+            let journal = &mut edit(s, g)?.journal;
+            if step.action() == "create_replacement" {
+                let hold = journal
+                    .existing
+                    .get_mut(&step.resource)
+                    .and_then(|b| b.replacement.as_mut())
+                    .ok_or(Error::Recovery)?;
+                if hold.successor_intent.as_ref() != Some(&stored.intent) {
+                    return Err(Denied::IntentMismatch.into());
+                }
+                hold.successor_intent = None;
+            }
+            journal.slots.insert(c.dispatch, stored);
             s.writer_changed = true;
             Ok(entry)
         })

@@ -63,6 +63,7 @@ struct Work {
     phase: Phase,
     debit: Option<Debit>,
     frozen: Option<Summary>,
+    plan_pages: crate::capacity::PlanPages,
     admitted: bool,
     journal: journal::Journal,
 }
@@ -119,6 +120,13 @@ impl Work {
         }
         Ok(())
     }
+    fn engine_remaining(&self) -> Result<u64, Refusal> {
+        let bytes = self.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds.engine_bytes;
+        self.plan_pages.values().try_fold(bytes, |left, page| {
+            left.checked_sub(page.len() as u64 + 64).ok_or(Refusal::Capacity)
+        })
+    }
+
     fn reservation(&self) -> Result<Reservation, Refusal> {
         Ok(self.debit.as_ref().ok_or(Refusal::MissingCharge)?.reservation)
     }
@@ -238,6 +246,12 @@ impl Work {
                     if g.mode == Mode::RecoveryOnly {
                         return Err(Refusal::RecoveryOnly);
                     }
+                    let bytes =
+                        self.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds.engine_bytes;
+                    if plan.pages.values().map(|page| page.len() as u64 + 64).sum::<u64>() > bytes {
+                        return Err(Refusal::Capacity);
+                    }
+                    self.plan_pages = plan.pages.clone();
                     self.frozen = Some(summary.clone());
                     self.phase = Phase::Frozen;
                 }
@@ -538,6 +552,7 @@ impl Registry {
                 phase: Phase::Opening,
                 debit: None,
                 frozen: None,
+                plan_pages: Default::default(),
                 admitted: false,
                 journal: journal::Journal::default(),
             };

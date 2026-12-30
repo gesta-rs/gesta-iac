@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 pub(super) struct Binding {
     pub first: DispatchId,
+    pub evidence: crate::identity::EvidenceId,
     pub(super) copies: Vec<InstanceId>,
     pub replacement: Option<Hold>,
 }
@@ -18,6 +19,7 @@ pub(super) struct Binding {
 #[serde(deny_unknown_fields)]
 pub(super) struct Hold {
     successor: Option<DispatchId>,
+    pub successor_intent: Option<String>,
     instance: InstanceId,
     pub outcome: u64,
     pub locator: u64,
@@ -63,13 +65,17 @@ fn instance(copy: &Value) -> Result<InstanceId, Denied> {
 }
 
 impl Binding {
-    pub(super) fn new(first: DispatchId, resource: &Record) -> Result<Self, Denied> {
+    pub(super) fn new(
+        first: DispatchId,
+        resource: &Record,
+        evidence: crate::identity::EvidenceId,
+    ) -> Result<Self, Denied> {
         let p = resource.payload()?;
         let mut copies = vec![instance(field(p, "current")?)?];
         for old in field(p, "old")?.array()? {
             copies.push(instance(old)?);
         }
-        Ok(Self { first, copies, replacement: None })
+        Ok(Self { first, copies, evidence, replacement: None })
     }
     pub(super) fn reserve(
         &mut self,
@@ -110,6 +116,11 @@ impl Binding {
         let mut hold = Hold {
             instance: id,
             successor: successor.map(|s| s.dispatch),
+            successor_intent: successor
+                .filter(|s| !w.journal.slots.contains_key(&s.dispatch))
+                .map(|s| transport::encode(s.intent))
+                .transpose()
+                .map_err(Denied::from)?,
             outcome: 0,
             locator: 0,
             encoded: 0,

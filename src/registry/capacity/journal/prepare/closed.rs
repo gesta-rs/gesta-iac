@@ -21,8 +21,8 @@ struct Completed {
 #[serde(deny_unknown_fields)]
 pub(in crate::registry::capacity) struct Published {
     pub(super) base: Base,
-    head: Value,
-    objects: BTreeMap<String, String>,
+    pub(super) head: Value,
+    pub(super) objects: BTreeMap<String, String>,
     declarations: BTreeMap<ResourceId, Row>,
     owners: BTreeMap<ResourceId, Owner>,
     completed: BTreeMap<OperationId, Completed>,

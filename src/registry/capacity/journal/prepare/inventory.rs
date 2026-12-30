@@ -243,8 +243,7 @@ impl Registry {
                 return Err(Denied::MissingObject.into());
             }
             if inventory.pages.len() >= 4096
-                || inventory.bytes + bytes.len() as u64
-                    > w.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds.engine_bytes
+                || inventory.bytes + bytes.len() as u64 > w.engine_remaining()?
             {
                 return Err(Denied::Capacity.into());
             }
