@@ -1,0 +1,487 @@
+use super::{
+    Denied, Error, Grant, Ledger, Mode, Refusal, Registry, State, Stored, Work,
+    execution::encode_attrs, version,
+};
+use crate::{
+    Action, Cx, Diff, Generation, Owner, Preflight, Removal, Resource, ResourceState, STATE_FORMAT,
+    Status,
+    dispatch::{
+        self, Existing, ExistingProvider, ExistingResult as Outcome, JournalEntry, JournalReader,
+        Recovery, RecoveryRequest, Resolution, field,
+    },
+    identity::ResourceId,
+    record::{JournalIndex, MAX_FRAME, Map, Slot, Value, transport},
+    resource::Adopt,
+};
+
+impl Ledger {
+    pub(in crate::registry) fn bound_existing(&self, id: ResourceId) -> bool {
+        self.operations.values().any(|w| !w.closing() && w.journal.existing.contains_key(&id))
+    }
+}
+
+fn checked<'a>(s: &'a State, g: &Grant, c: &Existing<'_>) -> Result<&'a Work, Error> {
+    if c.binding.stage() != g.stage
+        || s.resolve(g.store, c.binding.address())?.as_ref() != Some(c.binding)
+    {
+        return Err(Error::StaleBinding);
+    }
+    let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+    let w = book.checked(g, c.plan)?;
+    let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
+    if !matches!(step.action(), "update" | "delete" | "cleanup") {
+        return Err(Denied::DispatchConflict.into());
+    }
+    if book.claims.0.get(step.resource).is_some()
+        || s.pending.values().any(|p| p.by_resource(step.resource).is_some())
+    {
+        return Err(Error::Reserved);
+    }
+    Ok(w)
+}
+fn bound<'a>(s: &'a State, g: &Grant, c: &Existing<'_>) -> Result<&'a Work, Error> {
+    let w = checked(s, g, c)?;
+    let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
+    if w.journal.existing.get(&step.resource) != Some(&c.dispatch) {
+        return Err(Denied::StaleOwner.into());
+    }
+    Ok(w)
+}
+fn edit<'a>(s: &'a mut State, g: &Grant) -> Result<&'a mut Work, Error> {
+    s.ledger.as_mut().and_then(|b| b.operations.get_mut(&g.stage)).ok_or(Error::Recovery)
+}
+
+fn decode<T: serde::de::DeserializeOwned>(copy: &Map, key: &str) -> Result<T, Denied> {
+    serde_json::from_slice(field(copy, key)?.bytes()?).map_err(|_| Denied::InvalidProps)
+}
+fn policy(value: &Value) -> Result<Removal, Denied> {
+    let p = value.map()?;
+    if field(p, "protect")? == &Value::Bool(true) {
+        return Ok(Removal::Protect);
+    }
+    match field(p, "removal")?.text()? {
+        "destroy" => Ok(Removal::Destroy),
+        "retain" => Ok(Removal::Retain),
+        _ => Err(Denied::InvalidProps),
+    }
+}
+// Expose every predecessor generation to the provider's existing refusal hook.
+fn preflight_row(resource: &Map) -> Result<ResourceState, Denied> {
+    let current = field(resource, "current")?.map()?;
+    let old = field(resource, "old")?
+        .array()?
+        .iter()
+        .map(|v| {
+            let copy = v.map()?;
+            Ok(Generation {
+                instance_id: field(copy, "instance")?.text()?.into(),
+                props: decode(copy, "props")?,
+                attrs: Some(decode(copy, "attrs")?),
+                upstream: Vec::new(),
+                retained: policy(field(copy, "safeguard")?)? == Removal::Retain,
+            })
+        })
+        .collect::<Result<Vec<_>, Denied>>()?;
+    let upstream = field(resource, "upstream")?
+        .array()?
+        .iter()
+        .map(|v| v.text().map(str::to_owned))
+        .collect::<crate::record::Result<Vec<_>>>()?;
+    Ok(ResourceState {
+        format: STATE_FORMAT,
+        fqn: field(resource, "name")?.text()?.into(),
+        resource_type: field(resource, "type")?.text()?.into(),
+        instance_id: field(current, "instance")?.text()?.into(),
+        status: if old.is_empty() { Status::Created } else { Status::Replaced },
+        props: decode(current, "props")?,
+        attrs: Some(decode(current, "attrs")?),
+        prior: None,
+        old,
+        upstream,
+        delete_first: false,
+        removal: policy(field(resource, "policy")?)?,
+    })
+}
+
+impl Registry {
+    /// Pin a published copy to one approved dispatch. This reserves no new identity.
+    /// The proof must connect the predecessor's resource, owner and evidence indexes.
+    pub fn bind_existing(
+        &self,
+        g: &Grant,
+        c: &Existing<'_>,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<(), Error> {
+        self.update(false, |s| {
+            s.check_writer(g, clock())?;
+            let w = checked(s, g, c)?;
+            let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
+            let intent = c.plan.open_intent(c.binding, c.key, c.dispatch, c.intent)?;
+            c.prior.verify(c.key, &w.base, intent.payload().map_err(Denied::from)?)?;
+            if let Some(id) = w.journal.existing.get(&step.resource) {
+                return if *id == c.dispatch {
+                    Ok(())
+                } else {
+                    Err(Denied::DispatchConflict.into())
+                };
+            }
+            if g.mode != Mode::Active {
+                return Err(Error::RecoveryOnly);
+            }
+            if s.ledger.as_ref().is_some_and(|b| b.bound_existing(step.resource)) {
+                return Err(Error::Reserved);
+            }
+            edit(s, g)?.journal.existing.insert(step.resource, c.dispatch);
+            s.writer_changed = true;
+            Ok(())
+        })
+    }
+
+    /// Install one authenticated pending update, delete or cleanup. Exact replay
+    /// returns its original version and never grants permission to call the provider.
+    pub fn record_existing(
+        &self,
+        g: &Grant,
+        c: &Existing<'_>,
+        pending: &[u8],
+        dirty_generation: u64,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<JournalEntry, Error> {
+        self.update(false, |s| {
+            s.check_writer(g, clock())?;
+            let w = bound(s, g, c)?;
+            let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
+            w.journal.covers(step.resource, dirty_generation)?;
+            let intent = c.plan.open_intent(c.binding, c.key, c.dispatch, c.intent)?;
+            let p = intent.payload().map_err(Denied::from)?;
+            let (predecessor, _) = c.prior.verify(c.key, &w.base, p)?;
+            if pending.len() > MAX_FRAME {
+                return Err(Denied::TooLarge.into());
+            }
+            let entry = JournalEntry {
+                stage: g.stage,
+                operation: c.plan.operation(),
+                resource: step.resource,
+                dispatch: c.dispatch,
+                predecessor,
+                outcome: "pending".into(),
+                length: pending.len() as u64,
+                version: version(pending),
+            };
+            let reader = JournalReader {
+                plan: c.plan,
+                binding: c.binding,
+                key: c.key,
+                predecessor,
+                reservation: w.reservation()?,
+            };
+            reader.open(&entry, c.intent, pending, &[])?;
+            if let Some(current) = w.journal.slots.get(&c.dispatch) {
+                return if current.entry == entry {
+                    Ok(entry)
+                } else {
+                    Err(Denied::StaleJournal.into())
+                };
+            }
+            if g.mode != Mode::Active {
+                return Err(Error::RecoveryOnly);
+            }
+            let limits = field(p, "provider_bounds")?.map().map_err(Denied::from)?;
+            let outcome_limit = field(limits, "outcome_bytes")?.uint().map_err(Denied::from)?;
+            let locator_limit = field(limits, "locator_bytes")?.uint().map_err(Denied::from)?;
+            let frame = transport::encode(pending).map_err(Denied::from)?;
+            let intent = transport::encode(c.intent).map_err(Denied::from)?;
+            w.check_limits(
+                c.dispatch,
+                step.resource,
+                outcome_limit,
+                locator_limit,
+                pending.len(),
+                intent.len() + frame.len(),
+            )?;
+            let resolution = Resolution {
+                mode: "approved".into(),
+                action: step.action().into(),
+                instance: step.instance,
+                intent: step.version.clone(),
+            };
+            let stored = Stored {
+                entry: entry.clone(),
+                resolution,
+                intent,
+                frame,
+                outcome_limit,
+                locator_limit,
+                admitted_by: None,
+                attempt: 0,
+                not_applied_final: false,
+            };
+            edit(s, g)?.journal.slots.insert(c.dispatch, stored);
+            s.writer_changed = true;
+            Ok(entry)
+        })
+    }
+
+    /// Check a fresh observation and re-diff before admitting one mutation of a
+    /// published copy. A lost response must go through [`Self::recover_existing`].
+    pub async fn execute_existing<R: Resource>(
+        &self,
+        g: &Grant,
+        c: &Existing<'_>,
+        provider: &impl ExistingProvider<R>,
+        proposed: &Map,
+        dirty_generation: u64,
+        clock: impl Fn() -> u64,
+    ) -> Result<Outcome, Error> {
+        self.drive_existing(g, c, provider, Some((proposed, dirty_generation)), clock).await
+    }
+
+    /// Resolve an admitted operation by its original lookup, including under a
+    /// successor grant. This path never sends an update or deletion.
+    pub async fn recover_existing<R: Resource>(
+        &self,
+        g: &Grant,
+        c: &Existing<'_>,
+        provider: &impl ExistingProvider<R>,
+        clock: impl Fn() -> u64,
+    ) -> Result<Outcome, Error> {
+        self.drive_existing(g, c, provider, None, clock).await
+    }
+
+    async fn drive_existing<R: Resource>(
+        &self,
+        g: &Grant,
+        c: &Existing<'_>,
+        provider: &impl ExistingProvider<R>,
+        start: Option<(&Map, u64)>,
+        clock: impl Fn() -> u64,
+    ) -> Result<Outcome, Error> {
+        let snapshot = self.read_dispatch(g, c.plan, c.dispatch, &clock)?;
+        let entry = &snapshot.entry;
+        let (base, reservation, limit) = self.read(|s| {
+            s.check_writer(g, clock())?;
+            let w = bound(s, g, c)?;
+            let slot = w.journal.slots.get(&c.dispatch).ok_or(Denied::MissingObject)?;
+            if slot.entry != *entry || slot.attempt != snapshot.attempt {
+                return Err(Denied::StaleJournal.into());
+            }
+            if let Some((_, generation)) = start {
+                w.journal.covers(entry.resource, generation)?;
+            }
+            Ok((
+                w.base.clone(),
+                w.reservation()?,
+                slot.outcome_limit.min(MAX_FRAME as u64) as usize,
+            ))
+        })?;
+        let reader = JournalReader {
+            plan: c.plan,
+            binding: c.binding,
+            key: c.key,
+            predecessor: entry.predecessor,
+            reservation,
+        };
+        let journal = reader.open(entry, c.intent, &snapshot.frame, &[])?;
+        let p = journal.approval().payload().map_err(Denied::from)?;
+        let (revision, resource) = c.prior.verify(c.key, &base, p)?;
+        if revision != entry.predecessor
+            || field(p, "type")?.text().map_err(Denied::from)? != R::TYPE
+        {
+            return Err(Denied::IntentMismatch.into());
+        }
+        let target = journal.correlation()?;
+        if target.scope != provider.scope() {
+            return Err(Denied::ScopeChanged.into());
+        }
+        if snapshot.admitted == start.is_some() {
+            return Err(Denied::DispatchConflict.into());
+        }
+        match entry.outcome.as_str() {
+            "observed" => return Ok(Outcome::Observed),
+            "deleted" => return Ok(Outcome::Deleted),
+            "failed" => return Ok(Outcome::Failed),
+            _ => {}
+        }
+        if snapshot.not_applied_final {
+            return Ok(Outcome::NotAppliedFinal);
+        }
+        let prior = field(p, "prior")?.map().map_err(Denied::from)?;
+        let old: R = decode(prior, "props")?;
+        let attrs: R::Attrs = decode(prior, "attrs")?;
+        let desired: Option<R> = if target.action == "update" {
+            Some(decode(field(p, "proposal")?.map().map_err(Denied::from)?, "props")?)
+        } else {
+            None
+        };
+        let request = RecoveryRequest {
+            stage: g.stage,
+            operation: entry.operation,
+            resource: entry.resource,
+            dispatch: c.dispatch,
+            attempt: 1,
+            intent: target.intent,
+            action: target.action,
+            instance: target.instance,
+            scope: target.scope,
+            lookup: target.lookup,
+            props: desired.as_ref().unwrap_or(&old),
+            prior: Some(&attrs),
+        };
+        let address = c.binding.address();
+        let resource = resource.payload().map_err(Denied::from)?;
+        let cx = Cx {
+            stack: address.stack_name().into(),
+            stage: address.stage().into(),
+            fqn: field(resource, "name")?.text().map_err(Denied::from)?.into(),
+            instance_id: target.instance.to_string(),
+            fresh: false,
+            adopt: Adopt::No,
+        };
+        let evidence = request.correlation();
+        let result = if let Some((proposed, generation)) = start {
+            if g.mode != Mode::Active {
+                return Err(Error::RecoveryOnly);
+            }
+            if dispatch::check_intent(journal.approval(), proposed)?
+                != dispatch::ResolutionMode::Approved
+            {
+                return Err(Denied::PlanCeiling.into());
+            }
+            let row = preflight_row(resource)?;
+            let operation = match target.action {
+                "update" => Action::Update,
+                "delete" => Action::Delete,
+                "cleanup" => Action::Cleanup { delete: 1, forget: 0 },
+                _ => return Err(Denied::DispatchConflict.into()),
+            };
+            if provider
+                .preflight(&Preflight {
+                    operation,
+                    desired: desired.as_ref(),
+                    row: Some(&row),
+                    resolved: true,
+                    listed: None,
+                })
+                .is_some()
+            {
+                return Err(Denied::Preflight.into());
+            }
+            if let Some(news) = &desired {
+                if provider.diff(news, &old, Some(&attrs)) != Diff::Update
+                    || provider.refuse(news, &old, Some(&attrs)).is_some()
+                {
+                    return Err(Denied::PlanCeiling.into());
+                }
+                if provider.details(news, Some(&old), Some(&attrs)).iter().any(|d| d.destroys) {
+                    return Err(Denied::DestructiveDetail.into());
+                }
+            }
+            let (owner, physical) =
+                provider.observe_copy(&cx, &request).await.map_err(|_| Denied::Preflight)?;
+            let preflight = field(p, "preflight")?.map().map_err(Denied::from)?;
+            if owner != Owner::Ours {
+                return Err(Denied::ForeignOwner.into());
+            }
+            if physical != field(preflight, "physical_id")?.text().map_err(Denied::from)? {
+                return Err(Denied::StaleOwner.into());
+            }
+            if provider.scope() != target.scope {
+                return Err(Denied::ScopeChanged.into());
+            }
+            self.update(false, |s| {
+                s.check_writer(g, clock())?;
+                bound(s, g, c)?.journal.covers(entry.resource, generation)?;
+                let slot =
+                    edit(s, g)?.journal.slots.get_mut(&c.dispatch).ok_or(Denied::MissingObject)?;
+                if slot.entry != *entry || slot.attempt != 0 || entry.outcome != "pending" {
+                    return Err(Denied::DispatchConflict.into());
+                }
+                slot.admitted_by = Some(g.writer_generation);
+                slot.attempt = 1;
+                s.writer_changed = true;
+                Ok(())
+            })?;
+            if desired.is_some() {
+                provider.update_copy(&cx, &request).await.map(Recovery::Applied)
+            } else {
+                provider.delete_copy(&cx, &request).await.map(|()| Recovery::Deleted)
+            }
+        } else {
+            self.check_writer(g, &clock)?;
+            provider.recover(&cx, request).await
+        };
+        if provider.scope() != target.scope {
+            return Err(Denied::ScopeChanged.into());
+        }
+        let proof = match result {
+            Ok(Recovery::Applied(v)) => {
+                encode_attrs(&v, limit).map_or(Recovery::Inconclusive, Recovery::Applied)
+            }
+            Ok(Recovery::Deleted) => Recovery::Deleted,
+            Ok(Recovery::NotAppliedFinal) => Recovery::NotAppliedFinal,
+            Ok(Recovery::RefusedFinal) => Recovery::RefusedFinal,
+            Ok(Recovery::Inconclusive) | Err(_) => Recovery::Inconclusive,
+        };
+        let negative = matches!(proof, Recovery::NotAppliedFinal);
+        let frame = journal.settle(&evidence, proof)?;
+        let next = frame
+            .map(|frame| -> Result<_, Denied> {
+                let index = JournalIndex::new(
+                    g.stage,
+                    entry.operation,
+                    entry.resource,
+                    c.dispatch,
+                    entry.predecessor,
+                );
+                let record =
+                    c.key.open(&frame, &Slot::new("journal", entry.resource, Some(&index))?)?;
+                let outcome = dispatch::check_payload(record.payload()?, reservation, p)?;
+                Ok((
+                    JournalEntry {
+                        outcome,
+                        length: frame.len() as u64,
+                        version: version(&frame),
+                        ..entry.clone()
+                    },
+                    transport::encode(&frame)?,
+                ))
+            })
+            .transpose()?;
+        self.update(false, |s| {
+            s.check_writer(g, clock())?;
+            let w = bound(s, g, c)?;
+            let stored = w.journal.slots.get(&c.dispatch).ok_or(Denied::MissingObject)?;
+            if stored.entry != *entry || stored.attempt != 1 || stored.not_applied_final {
+                return Err(Denied::StaleJournal.into());
+            }
+            if let Some((new, encoded)) = &next {
+                w.check_limits(
+                    c.dispatch,
+                    entry.resource,
+                    stored.outcome_limit,
+                    stored.locator_limit,
+                    new.length as usize,
+                    encoded.len() + stored.intent.len(),
+                )?;
+            }
+            let slot =
+                edit(s, g)?.journal.slots.get_mut(&c.dispatch).ok_or(Denied::MissingObject)?;
+            let changed = next.is_some() || negative;
+            if let Some((new, encoded)) = next {
+                slot.entry = new;
+                slot.frame = encoded;
+            }
+            slot.not_applied_final = negative;
+            let outcome = match slot.entry.outcome.as_str() {
+                "observed" => Outcome::Observed,
+                "deleted" => Outcome::Deleted,
+                "failed" => Outcome::Failed,
+                "unknown" if negative => Outcome::NotAppliedFinal,
+                "unknown" => Outcome::Unknown,
+                _ => return Err(Denied::InvalidTransition.into()),
+            };
+            s.writer_changed = changed;
+            Ok(outcome)
+        })
+    }
+}

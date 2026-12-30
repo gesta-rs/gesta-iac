@@ -34,6 +34,43 @@ pub struct RecoveryRequest<'a, P, A> {
     pub prior: Option<&'a A>,
 }
 
+/// Opt in to operations on a previously observed copy. All calls must honor the
+/// pinned lookup. Never adopt a copy or derive a different name from the context.
+pub trait ExistingProvider<R: Resource>: Provider<R> {
+    /// Normalized destination, excluding credentials.
+    fn scope(&self) -> &[u8];
+    /// Return fresh ownership and physical id. Absence is not proof of deletion.
+    fn observe_copy(
+        &self,
+        cx: &Cx,
+        request: &RecoveryRequest<'_, R, R::Attrs>,
+    ) -> impl Future<Output = Result<(crate::Owner, String), ProviderError>>;
+    /// Update the named copy only. Never create or replace it if it disappeared.
+    fn update_copy(
+        &self,
+        cx: &Cx,
+        request: &RecoveryRequest<'_, R, R::Attrs>,
+    ) -> impl Future<Output = Result<R::Attrs, ProviderError>>;
+    /// Delete only the confirmed copy. Cleanup targets the old instance.
+    fn delete_copy(
+        &self,
+        cx: &Cx,
+        request: &RecoveryRequest<'_, R, R::Attrs>,
+    ) -> impl Future<Output = Result<(), ProviderError>>;
+}
+
+/// Durable result of an existing-copy operation. An unknown effect keeps the
+/// reservation. A final negative proof does not itself retry the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExistingResult {
+    Observed,
+    Deleted,
+    Unknown,
+    Failed,
+    NotAppliedFinal,
+}
+
 /// Opt in to journaled creates only when the provider can honor the pinned lookup.
 /// A legacy `reconcile` that derives a new name is not a safe substitute.
 pub trait CreateProvider<R: Resource>: Provider<R> {

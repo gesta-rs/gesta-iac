@@ -182,6 +182,10 @@ impl<'a> JournalReader<'a> {
 }
 
 impl VerifiedJournal<'_> {
+    pub(crate) fn approval(&self) -> &Record {
+        &self.approval
+    }
+
     /// Deletion targets the prior copy even when the approval also names its successor.
     pub fn correlation(&self) -> Result<Correlation<'_>, Error> {
         let step = self.reader.plan.dispatch(self.entry.dispatch).ok_or(Error::MissingObject)?;

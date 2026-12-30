@@ -7,6 +7,8 @@ mod index;
 mod journal;
 pub use journal::{JournalReader, VerifiedJournal, check_transition};
 pub(crate) use journal::{check_payload, seal_outcome};
+mod prior;
+pub use prior::PriorProof;
 mod provider;
 use crate::{
     capacity::FrozenPlan,
@@ -146,6 +148,17 @@ pub struct Roots {
     pub dirty: crate::capacity::Dirty,
     pub journal_root: Option<String>,
     pub resolution_root: Option<String>,
+}
+
+/// Pinned inputs for an update, delete or cleanup. The driver supplies authenticated
+/// stage selection and the pages and sealed copies referenced by the predecessor.
+pub struct Existing<'a> {
+    pub binding: &'a StageBinding,
+    pub plan: &'a FrozenPlan,
+    pub key: &'a RecordKey<'a>,
+    pub dispatch: DispatchId,
+    pub intent: &'a [u8],
+    pub prior: PriorProof<'a>,
 }
 
 /// Trusted inputs for one create. The predecessor is the canonical published head,

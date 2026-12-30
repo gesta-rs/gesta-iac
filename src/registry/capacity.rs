@@ -535,7 +535,9 @@ impl Registry {
             let free = book.free(g.stage)?;
             let w = book.operations.get_mut(&g.stage).ok_or(Refusal::MissingCharge)?;
             w.check(g, operation, id)?;
-            if matches!(step, Step::BeginRelease) && s.pending.contains_key(&g.stage) {
+            if matches!(step, Step::BeginRelease)
+                && (s.pending.contains_key(&g.stage) || w.journal.is_dirty())
+            {
                 return Err(Error::Reserved);
             }
             let (receipt, changed) = w.advance(g, step, book.costs, free)?;

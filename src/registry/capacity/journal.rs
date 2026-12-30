@@ -1,4 +1,5 @@
 mod execution;
+mod existing;
 use super::{Error, Grant, Ledger, Mode, Phase, Refusal, Registry, State, Work};
 use crate::{
     capacity::{Dirty, FrozenPlan, Reservation},
@@ -22,6 +23,7 @@ pub(super) struct Journal {
     dirty: Option<Dirty>,
     members: BTreeSet<ResourceId>,
     slots: BTreeMap<DispatchId, Stored>,
+    existing: BTreeMap<ResourceId, DispatchId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -47,6 +49,10 @@ fn version(bytes: &[u8]) -> String {
 }
 
 impl Journal {
+    pub(super) fn is_dirty(&self) -> bool {
+        self.dirty.is_some()
+    }
+
     pub(super) fn validate(
         &self,
         stage: StageId,
@@ -69,6 +75,9 @@ impl Journal {
             return Err(Error::Recovery);
         }
         for resource in &self.members {
+            if self.existing.contains_key(resource) && claims.get(*resource).is_none() {
+                continue;
+            }
             let c = claims.get(*resource).ok_or(Error::Recovery)?;
             if c.stage != stage || c.operation != w.open.operation {
                 return Err(Error::Recovery);
@@ -76,15 +85,22 @@ impl Journal {
         }
         for (id, slot) in &self.slots {
             let e = &slot.entry;
-            let claim = claims.get(e.resource).ok_or(Error::Recovery)?;
+            let owned = match slot.resolution.action.as_str() {
+                "create" => claims.get(e.resource).is_some_and(|claim| {
+                    claim.instance == Some(slot.resolution.instance)
+                        && slot.admitted_by.is_some() == (claim.status != ClaimStatus::Reserved)
+                }),
+                "update" | "delete" | "cleanup" => {
+                    self.existing.get(&e.resource) == Some(id) && slot.attempt <= 1
+                }
+                _ => false,
+            };
             if *id != e.dispatch
                 || e.stage != stage
                 || e.operation != w.open.operation
                 || !self.members.contains(&e.resource)
-                || claim.instance != Some(slot.resolution.instance)
-                || slot.resolution.action != "create"
+                || !owned
                 || slot.resolution.mode != "approved"
-                || slot.admitted_by.is_some() != (claim.status != ClaimStatus::Reserved)
                 || slot.admitted_by.is_some() != (slot.attempt != 0)
                 || slot.attempt > MAX_COUNTER
                 || (slot.not_applied_final && e.outcome != "unknown")
@@ -111,6 +127,46 @@ impl Journal {
         }
         if !self.members.contains(&id) {
             return Err(Denied::MissingDirty);
+        }
+        Ok(())
+    }
+}
+
+impl Work {
+    fn check_limits(
+        &self,
+        dispatch: DispatchId,
+        resource: ResourceId,
+        outcome: u64,
+        locator: u64,
+        bytes: usize,
+        encoded: usize,
+    ) -> Result<(), Error> {
+        let bounds = &self.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds;
+        let mut remaining =
+            (bounds.provider_outcomes, bounds.recovery_locators, bounds.engine_bytes);
+        for (id, r) in &self.journal.slots {
+            if *id == dispatch {
+                continue;
+            }
+            if r.entry.resource == resource {
+                return Err(Denied::DispatchConflict.into());
+            }
+            remaining.0 = remaining.0.checked_sub(r.outcome_limit).ok_or(Denied::Capacity)?;
+            remaining.1 = remaining.1.checked_sub(r.locator_limit).ok_or(Denied::Capacity)?;
+            remaining.2 = remaining
+                .2
+                .checked_sub((r.frame.len() + r.intent.len()) as u64)
+                .ok_or(Denied::Capacity)?;
+        }
+        if outcome == 0
+            || locator == 0
+            || outcome > remaining.0
+            || locator > remaining.1
+            || bytes as u64 > outcome
+            || encoded as u64 > remaining.2
+        {
+            return Err(Denied::Capacity.into());
         }
         Ok(())
     }
@@ -157,7 +213,7 @@ fn check_binding(s: &State, g: &Grant, c: &Create<'_>) -> Result<(), Error> {
 }
 
 impl Registry {
-    /// Mark the affected initial creates before writing a pending journal. Extensions
+    /// Mark bound copies or reserved creates before writing a pending journal. Extensions
     /// advance the generation and keep earlier members. A stale generation cannot shrink it.
     pub fn mark_dirty(
         &self,
@@ -183,6 +239,13 @@ impl Registry {
                 return Err(Denied::InvalidIndex.into());
             }
             for id in add {
+                if w.journal
+                    .existing
+                    .get(id)
+                    .is_some_and(|d| plan.dispatch(*d).is_some_and(|s| s.resource == *id))
+                {
+                    continue;
+                }
                 let claim = book.claims.0.get(*id).ok_or(Denied::StaleOwner)?;
                 if claim.stage != g.stage
                     || claim.operation != plan.operation()
@@ -323,36 +386,16 @@ impl Registry {
             {
                 return Err(Denied::Capacity.into());
             }
-            let bounds = &w.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds;
-            let mut remaining =
-                (bounds.provider_outcomes, bounds.recovery_locators, bounds.engine_bytes);
-            for (id, r) in &w.journal.slots {
-                if *id == c.dispatch {
-                    continue;
-                }
-                if r.entry.resource == step.resource {
-                    return Err(Denied::DispatchConflict.into());
-                }
-                remaining.0 = remaining.0.checked_sub(r.outcome_limit).ok_or(Denied::Capacity)?;
-                remaining.1 = remaining.1.checked_sub(r.locator_limit).ok_or(Denied::Capacity)?;
-                remaining.2 = remaining
-                    .2
-                    .checked_sub((r.frame.len() + r.intent.len()) as u64)
-                    .ok_or(Denied::Capacity)?;
-            }
-            if outcome_limit == 0
-                || locator_limit == 0
-                || outcome_limit > remaining.0
-                || locator_limit > remaining.1
-                || write.frame.len() as u64 > outcome_limit
-            {
-                return Err(Denied::Capacity.into());
-            }
             let intent = transport::encode(c.intent).map_err(Denied::from)?;
             let frame = transport::encode(write.frame).map_err(Denied::from)?;
-            if (intent.len() + frame.len()) as u64 > remaining.2 {
-                return Err(Denied::Capacity.into());
-            }
+            w.check_limits(
+                c.dispatch,
+                step.resource,
+                outcome_limit,
+                locator_limit,
+                write.frame.len(),
+                intent.len() + frame.len(),
+            )?;
             let entry = JournalEntry {
                 stage: g.stage,
                 operation: c.plan.operation(),

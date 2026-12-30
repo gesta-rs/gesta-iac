@@ -1,3 +1,5 @@
+#[path = "admission/existing.rs"]
+mod existing;
 #[path = "admission/provider.rs"]
 mod provider;
 mod support;

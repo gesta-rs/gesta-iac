@@ -29,6 +29,15 @@ impl Write for Bounded {
     }
 }
 
+pub(super) fn encode_attrs<A: serde::Serialize>(
+    attrs: &A,
+    limit: usize,
+) -> Result<Vec<u8>, Denied> {
+    let mut out = Bounded { bytes: Vec::new(), limit };
+    serde_json::to_writer(&mut out, attrs).map_err(|_| Denied::Capacity)?;
+    Ok(out.bytes)
+}
+
 struct Attempt {
     generation: u64,
     snapshot: Snapshot,
@@ -47,9 +56,7 @@ impl Attempt {
         crate::dispatch::seal_outcome(c.key, &self.journal, &self.index, self.limit, outcome, attrs)
     }
     fn observed<A: serde::Serialize>(&self, c: &Create<'_>, attrs: &A) -> Result<Vec<u8>, Denied> {
-        let mut out = Bounded { bytes: Vec::new(), limit: self.limit };
-        serde_json::to_writer(&mut out, attrs).map_err(|_| Denied::Capacity)?;
-        self.frame(c, "observed", Some(out.bytes))
+        self.frame(c, "observed", Some(encode_attrs(attrs, self.limit)?))
     }
 }
 

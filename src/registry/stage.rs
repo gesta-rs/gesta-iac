@@ -69,6 +69,9 @@ impl Registry {
             let operation = row.operation();
             if let Some(book) = &s.ledger {
                 book.require_admission(stage, operation)?;
+                if book.bound_existing(row.resource()) {
+                    return Err(Error::Reserved);
+                }
             }
             if let Some(pending) = s.pending.get_mut(&stage) {
                 if operation != pending.operation {

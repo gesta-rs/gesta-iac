@@ -1,0 +1,209 @@
+use super::{Error, field};
+use crate::{
+    capacity::Base,
+    identity::{EvidenceId, ResourceId},
+    record::{MAX_FRAME, Map, Record, RecordKey, Slot, transport},
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::str::FromStr;
+
+const MAX_DEPTH: usize = 16;
+const MAX_PAGE: usize = 65_536;
+
+/// Canonical predecessor head, the three index paths in any order, and the sealed
+/// frames they identify. The trusted head digest comes from the stage, not this proof.
+pub struct PriorProof<'a> {
+    pub head: &'a [u8],
+    pub pages: &'a [&'a [u8]],
+    pub resource: &'a [u8],
+    pub evidence: &'a [u8],
+    pub evidence_id: EvidenceId,
+}
+
+impl PriorProof<'_> {
+    pub(crate) fn verify(
+        &self,
+        key: &RecordKey<'_>,
+        base: &Base,
+        approved: &Map,
+    ) -> Result<(u64, Record), Error> {
+        if self.head.len() > 4096
+            || self.pages.len() > 3 * MAX_DEPTH
+            || self.resource.len() > MAX_FRAME
+            || self.evidence.len() > MAX_FRAME
+        {
+            return Err(Error::TooLarge);
+        }
+        if !transport::matches_digest(&base.head, &Sha256::digest(self.head)) {
+            return Err(Error::InvalidIndex);
+        }
+        let head = transport::parse(self.head)?;
+        let [stage, revision, deployment, epoch, roots] =
+            fields(&head, ["stage", "revision", "deployment", "ownership_epoch", "roots"])?;
+        if stage.as_str() != Some(field(approved, "stage")?.text()?) {
+            return Err(Error::WrongStage);
+        }
+        if transport::counter(epoch)? != base.ownership_epoch {
+            return Err(Error::StaleOwner);
+        }
+        let revision = transport::counter(revision)?;
+        transport::counter(deployment)?;
+        let [resources, evidence, ownership, availability] =
+            fields(roots, ["resources", "evidence", "ownership", "availability"])?;
+        if !availability.is_null() {
+            digest(availability)?;
+        }
+        let resource: ResourceId =
+            field(approved, "resource")?.text()?.parse().map_err(|_| Error::IntentMismatch)?;
+        let generation = field(approved, "owner_generation")?.uint()?;
+        let mut pages = Vec::with_capacity(self.pages.len());
+        for &bytes in self.pages {
+            if bytes.len() > MAX_PAGE {
+                return Err(Error::TooLarge);
+            }
+            pages.push((Sha256::digest(bytes).into(), bytes));
+        }
+        prove(&pages, resources, resource, Expected::Frame(self.resource), None, None, 1)?;
+        prove(&pages, ownership, resource, Expected::Owner(generation), None, None, 1)?;
+        prove(&pages, evidence, self.evidence_id, Expected::Frame(self.evidence), None, None, 1)?;
+
+        let record = key.open(self.resource, &Slot::new("resource", resource, None)?)?;
+        let payload = record.payload()?;
+        let prior = field(approved, "prior")?;
+        let matches_copy = match field(approved, "action")?.text()? {
+            "update" | "delete" => field(payload, "current")? == prior,
+            "cleanup" => field(payload, "old")?.array()?.contains(prior),
+            _ => return Err(Error::PlanCeiling),
+        };
+        if !matches_copy || field(payload, "type")? != field(approved, "type")? {
+            return Err(Error::IntentMismatch);
+        }
+
+        let observation = key.open(self.evidence, &Slot::new("evidence", resource, None)?)?;
+        let observed = observation.payload()?;
+        for name in ["stage", "resource", "type", "scope", "instance", "owner_generation"] {
+            if field(observed, name)? != field(approved, name)? {
+                return Err(Error::EvidenceMismatch);
+            }
+        }
+        let preflight = field(approved, "preflight")?.map()?;
+        if field(observed, "evidence")?.text()?.parse() != Ok(self.evidence_id)
+            || field(observed, "lookup")? != field(prior.map()?, "lookup")?
+            || field(observed, "physical_id")? != field(preflight, "physical_id")?
+            || field(observed, "owner")? != field(preflight, "ownership")?
+        {
+            return Err(Error::EvidenceMismatch);
+        }
+        Ok((revision, record))
+    }
+}
+
+fn fields<'a, const N: usize>(value: &'a Value, names: [&str; N]) -> Result<[&'a Value; N], Error> {
+    let object = value.as_object().filter(|m| m.len() == N).ok_or(Error::InvalidIndex)?;
+    let mut result = [value; N];
+    for (slot, name) in result.iter_mut().zip(names) {
+        *slot = object.get(name).ok_or(Error::InvalidIndex)?;
+    }
+    Ok(result)
+}
+
+fn digest(value: &Value) -> Result<&str, Error> {
+    value.as_str().filter(|s| transport::valid_hash(s)).ok_or(Error::InvalidIndex)
+}
+
+#[derive(Clone, Copy)]
+enum Expected<'a> {
+    Frame(&'a [u8]),
+    Owner(u64),
+}
+
+impl Expected<'_> {
+    fn check(self, value: &Value, selected: bool) -> Result<(), Error> {
+        match self {
+            Self::Owner(expected) => {
+                let generation = transport::counter(value)?;
+                if generation == 0 || (selected && generation != expected) {
+                    return Err(Error::StaleOwner);
+                }
+            }
+            Self::Frame(bytes) => {
+                let [length, version] = fields(value, ["length", "version"])?;
+                let length = transport::counter(length)?;
+                let version = digest(version)?;
+                if !(1..=MAX_FRAME as u64).contains(&length)
+                    || (selected
+                        && (length != bytes.len() as u64
+                            || !transport::matches_digest(version, &Sha256::digest(bytes))))
+                {
+                    return Err(Error::InvalidIndex);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+// A separator commits to the child's actual minimum. Carry the next separator down
+// as an exclusive bound, including when the chosen child is last on its page.
+fn prove<K: Copy + Ord + FromStr>(
+    pages: &[([u8; 32], &[u8])],
+    root: &Value,
+    target: K,
+    expected: Expected<'_>,
+    first: Option<K>,
+    end: Option<K>,
+    depth: usize,
+) -> Result<(), Error> {
+    if depth > MAX_DEPTH {
+        return Err(Error::TooLarge);
+    }
+    let hash = digest(root)?;
+    let (_, bytes) = pages
+        .iter()
+        .find(|(id, _)| transport::matches_digest(hash, id))
+        .ok_or(Error::MissingObject)?;
+    let page = transport::parse(bytes)?;
+    let (list, names, branch) = match page.get("kind").and_then(Value::as_str) {
+        Some("branch") => ("children", ["first", "page"], true),
+        Some("leaf") => ("entries", ["key", "value"], false),
+        _ => return Err(Error::InvalidIndex),
+    };
+    let [_, rows] = fields(&page, ["kind", list])?;
+    let rows = rows.as_array().ok_or(Error::InvalidIndex)?;
+    if rows.len() > 256 {
+        return Err(Error::TooLarge);
+    }
+    let mut previous = None;
+    let mut selected = None;
+    let mut upper = end;
+    for row in rows {
+        let [key, value] = fields(row, names)?;
+        let key: K = key.as_str().and_then(|s| s.parse().ok()).ok_or(Error::InvalidIndex)?;
+        if previous.is_none() && first.is_some_and(|min| min != key)
+            || previous.is_some_and(|last| last >= key)
+            || end.is_some_and(|bound| key >= bound)
+        {
+            return Err(Error::InvalidIndex);
+        }
+        previous = Some(key);
+        if branch {
+            digest(value)?;
+        } else {
+            expected.check(value, key == target)?;
+        }
+        if key <= target {
+            selected = Some((key, value));
+        } else if upper.is_none_or(|bound| key < bound) {
+            upper = Some(key);
+        }
+    }
+    let (key, value) = selected.ok_or(Error::MissingObject)?;
+    if branch {
+        prove(pages, value, target, expected, Some(key), upper, depth + 1)
+    } else if key == target {
+        Ok(())
+    } else {
+        Err(Error::MissingObject)
+    }
+}
