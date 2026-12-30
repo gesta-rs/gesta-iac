@@ -27,6 +27,8 @@ pub(super) struct Journal {
     members: BTreeSet<ResourceId>,
     slots: BTreeMap<DispatchId, Stored>,
     existing: BTreeMap<ResourceId, Binding>,
+    #[serde(default)]
+    inventory: prepare::Inventory,
     prepared: Option<prepare::Prepared>,
 }
 
@@ -63,6 +65,7 @@ impl Journal {
         w: &Work,
         claims: &ClaimIndex,
     ) -> Result<(), Error> {
+        self.inventory.validate().map_err(|_| Error::Recovery)?;
         let Some(dirty) = &self.dirty else {
             return if self.members.is_empty() && self.slots.is_empty() && self.prepared.is_none() {
                 Ok(())

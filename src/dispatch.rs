@@ -24,6 +24,10 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("inventory_mismatch")]
+    InventoryMismatch,
+    #[error("stale_cursor")]
+    StaleCursor,
     #[error("invalid_transition")]
     InvalidTransition,
     #[error("terminal_outcome")]
@@ -149,6 +153,16 @@ pub struct ObservedCandidate<'a> {
     pub before: Option<&'a crate::ownership::Owner>,
     pub after: &'a crate::ownership::Owner,
     pub proof: CheckpointProof<'a>,
+}
+
+/// Conditional progress request. Only the stage stores the frontier and visited set.
+#[derive(serde::Deserialize, serde::Serialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyInventory {
+    pub operation: crate::identity::OperationId,
+    pub manifest: String,
+    pub expected_version: u64,
+    pub limit: u64,
 }
 
 /// Current commitments for a single operation. None denotes an empty index.

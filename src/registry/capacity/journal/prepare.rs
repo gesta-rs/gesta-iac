@@ -11,6 +11,9 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+mod inventory;
+mod reach;
+pub(super) use inventory::Inventory;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -18,7 +21,7 @@ pub(super) struct Prepared {
     manifest: Value,
     checkpoint: Value,
     head: Value,
-    cursor: Value,
+    walk: inventory::Walk,
     pins: BTreeMap<String, String>,
 }
 
@@ -77,7 +80,7 @@ impl Prepared {
         if *cp != expected
             || digest(m, "checkpoint")? != hash(cp)?
             || digest(m, "candidate_head")? != hash(&self.head)?
-            || self.cursor != w.initial_cursor(m)?
+            || !self.walk.valid(&w.journal.inventory, digest(m, "inventory")?)
         {
             return Err(Denied::StaleJournal.into());
         }
@@ -192,14 +195,14 @@ impl Registry {
             let w=book.checked(g,reader.plan)?;
             let m=object(manifest)?;
             if let Some(p)=&w.journal.prepared{
-                return if p.manifest==m{Ok(p.cursor.clone())}else{Err(Error::RequestConflict)};
+                return if p.manifest==m{p.progress(w)}else{Err(Error::RequestConflict)};
             }
             let base=object(predecessor)?;
             if version(predecessor)!=w.base.head || reader.predecessor!=counter(&base,"revision")? || reader.reservation!=w.reservation()?{return Err(Refusal::StalePlan.into());}
             let j=&w.journal;
             if j.slots.len()!=reader.plan.dispatch_count() || !candidates.iter().map(|c|c.after.resource()).eq(j.members.iter().copied()) || candidates.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!j.members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
             let first=candidates.first().ok_or(Denied::MissingDirty)?;
-            let mut p=Prepared{cursor:w.initial_cursor(&m)?,manifest:m,checkpoint:object(first.proof.checkpoint)?,head:object(first.proof.head)?,pins:BTreeMap::new()};
+            let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),manifest:m,checkpoint:object(first.proof.checkpoint)?,head:object(first.proof.head)?,pins:BTreeMap::new()};
             p.validate(w,g.stage)?;
             let mut remaining=w.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds.engine_bytes;
             let mut slots=BTreeMap::new();
@@ -225,7 +228,8 @@ impl Registry {
             let acks=if delta_root.is_none(){vec!["stage"]}else{vec!["stage","registry"]};
             let revision=reader.predecessor.checked_add(1).ok_or(Denied::InvalidIndex)?;
             if revision>MAX_COUNTER || affected.as_deref()!=Some(digest(&p.checkpoint,"affected")?) || counter(&p.head,"deployment")?!=counter(&base,"deployment")?+1 || counter(&p.head,"ownership_epoch")?!=w.base.ownership_epoch.max(1) || p.manifest!=json!({"acks":acks,"stage":g.stage,"operation":w.open.operation,"revision":revision,"predecessor":reader.predecessor,"predecessor_head":w.base.head,"candidate_head":hash(&p.head)?,"checkpoint":hash(&p.checkpoint)?,"membership_generation":w.membership_generation,"ownership_epoch":w.base.ownership_epoch,"delta_root":delta_root,"inventory":digest(&p.manifest,"inventory")?}){return Err(Denied::IntentMismatch.into());}
-            let cursor=p.cursor.clone();
+            p.walk.admit(reach::collect(&base,&p,candidates)?,&j.inventory,remaining)?;
+            let cursor=p.progress(w)?;
             s.ledger.as_mut().and_then(|b|b.operations.get_mut(&g.stage)).ok_or(Error::Recovery)?.journal.prepared=Some(p);
             s.writer_changed=true;
             Ok(cursor)

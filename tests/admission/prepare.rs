@@ -63,16 +63,21 @@ pub(super) fn check(
     outer["entries"][0]["value"] = json!(digest(&inner));
     cp["journal_root"] = json!(digest(&outer));
     manifest["checkpoint"] = json!(digest(&cp));
-    let pages = [
-        &outer,
-        &inner,
-        page(&roots["resources"]),
-        page(&roots["ownership"]),
-        page(&roots["evidence"]),
-        page(&cp["evidence_root"]),
-    ]
-    .map(|p| canonical(p).unwrap());
-    let pages = pages.each_ref().map(Vec::as_slice);
+    let old = &page(&manifest["predecessor_head"])["roots"];
+    let mut pages = vec![canonical(&outer).unwrap(), canonical(&inner).unwrap()];
+    for id in [
+        &roots["resources"],
+        &roots["ownership"],
+        &roots["evidence"],
+        &cp["evidence_root"],
+        &old["resources"],
+        &manifest["delta_root"],
+    ] {
+        if !id.is_null() {
+            pages.push(canonical(page(id)).unwrap());
+        }
+    }
+    let pages: Vec<_> = pages.iter().map(Vec::as_slice).collect();
     let versions: Value =
         serde_json::from_str(include_str!("../fixtures/m32-1/v9/versions.json")).unwrap();
     let bytes = |row: &Value| {
@@ -117,6 +122,14 @@ pub(super) fn check(
         a.prepare_observed(g, &reader, &prior, &canonical(&manifest).unwrap(), &[], now),
         Err(D::Blocked.into())
     );
+    let inventory = canonical(page(&manifest["inventory"])).unwrap();
+    let missing = json!({"kind":"inventory","pages":[],"versions":[],"next":"0".repeat(64)});
+    assert_eq!(
+        a.stage_inventory(g, plan, &canonical(&missing).unwrap(), now),
+        Err(D::MissingObject.into())
+    );
+    assert_eq!(a.stage_inventory(g, plan, &inventory, now).unwrap(), manifest["inventory"]);
+    assert_eq!(b.stage_inventory(g, plan, &inventory, now).unwrap(), manifest["inventory"]);
     for field in [
         "graph_generation",
         "membership_generation",
@@ -155,4 +168,34 @@ pub(super) fn check(
         Err(Error::Reserved)
     );
     assert_eq!(a.dispatch_roots(g, plan, now).unwrap().journal_root.unwrap(), cp["journal_root"]);
+    let mut request = gesta_iac::dispatch::VerifyInventory {
+        operation: plan.operation(),
+        manifest: digest(&manifest),
+        expected_version: 0,
+        limit: 0,
+    };
+    assert_eq!(a.verify_inventory(g, &request, now), Err(Error::InvalidLimit));
+    request.limit = 2;
+    assert!(a.verify_inventory(g, &request, || g.expires_ms).is_err());
+    let mut wrong = request.clone();
+    wrong.manifest = "0".repeat(64);
+    assert_eq!(b.verify_inventory(g, &wrong, now), Err(D::StaleCursor.into()));
+    loop {
+        let mut expected = ok(&format!("{name}-verify-{}", request.expected_version)).clone();
+        if name != "first" {
+            expected["manifest"] = json!(request.manifest);
+            expected["checkpoint"] = manifest["checkpoint"].clone();
+        }
+        assert_eq!(a.verify_inventory(g, &request, now), Ok(expected.clone()));
+        assert_eq!(b.verify_inventory(g, &request, now), Err(D::StaleCursor.into()));
+        assert_eq!(
+            b.prepare_observed(g, &reader, &prior, &canonical(&manifest).unwrap(), &[], now),
+            Ok(expected.clone())
+        );
+        request.expected_version += 1;
+        if expected["phase"] == "verified" {
+            break;
+        }
+    }
+    assert_eq!(a.verify_inventory(g, &request, now), Err(D::StaleCursor.into()));
 }
