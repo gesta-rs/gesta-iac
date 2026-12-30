@@ -15,17 +15,7 @@ pub use shadow::{CopyDisposition, OwnerChanges, Progress, Shadow};
 fn canonical(v: &Value) -> Result<Vec<u8>, Error> {
     transport::canonical(v).map_err(|_| Error::TooLarge)
 }
-fn matches_digest(expected: &str, actual: &[u8]) -> bool {
-    valid_hash(expected)
-        && expected.as_bytes().chunks_exact(2).zip(actual).all(|(pair, byte)| {
-            let [high, low] = pair else { return false };
-            let digit = |b: u8| if b.is_ascii_digit() { b - b'0' } else { b - b'a' + 10 };
-            digit(*high) * 16 + digit(*low) == *byte
-        })
-}
-fn valid_hash(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
-}
+use crate::record::transport::{matches_digest, valid_hash};
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

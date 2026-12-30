@@ -12,6 +12,20 @@ const MAX_TRANSPORT: usize = (MAX_FRAME * 8).div_ceil(6);
 // The JSON transport has its own recursion guard, independent of the CBOR schema.
 const MAX_DEPTH: usize = 128;
 
+pub(crate) fn valid_hash(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f'))
+}
+
+pub(crate) fn matches_digest(expected: &str, actual: &[u8]) -> bool {
+    actual.len() == 32
+        && valid_hash(expected)
+        && expected.as_bytes().chunks_exact(2).zip(actual).all(|(pair, byte)| {
+            let [high, low] = pair else { return false };
+            let digit = |b: u8| if b.is_ascii_digit() { b - b'0' } else { b - b'a' + 10 };
+            digit(*high) * 16 + digit(*low) == *byte
+        })
+}
+
 /// Decode a single frame's text representation, checking its size before allocation.
 pub fn decode(text: &str) -> Result<Vec<u8>> {
     if text.len() > MAX_TRANSPORT {

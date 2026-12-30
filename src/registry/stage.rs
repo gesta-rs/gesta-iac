@@ -13,6 +13,12 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    pub(super) fn contains(&self, row: &Row) -> bool {
+        self.declarations.lookup(row.key()) == Some(row)
+    }
+    pub(super) fn by_resource(&self, id: crate::identity::ResourceId) -> Option<&Row> {
+        self.declarations.by_resource(id)
+    }
     pub(super) fn stage(&self) -> StageId {
         self.stage
     }
@@ -61,6 +67,9 @@ impl Registry {
             }
             let stage = grant.stage;
             let operation = row.operation();
+            if let Some(book) = &s.ledger {
+                book.require_admission(stage, operation)?;
+            }
             if let Some(pending) = s.pending.get_mut(&stage) {
                 if operation != pending.operation {
                     return Err(Error::WrongOperation);

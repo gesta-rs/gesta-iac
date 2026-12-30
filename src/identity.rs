@@ -93,6 +93,7 @@ logical_id!(ResourceId, "Logical resource identity shared by its physical replac
 logical_id!(OperationId, "Identity shared by all attempts to complete one operation.");
 logical_id!(DispatchId, "Identity of one provider call within a recoverable operation.");
 logical_id!(EvidenceId, "Opaque pointer to one stage-owned observation of a physical copy.");
+logical_id!(CapacityId, "One operation's reservation across the stage and registry pools.");
 
 /// One physical copy. Existing instance ids use sixteen lowercase base32 digits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -1,0 +1,248 @@
+use super::Error;
+use crate::{
+    identity::{DispatchId, InstanceId, OperationId, ResourceId, StageId},
+    record::{MAX_FRAME, transport},
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, str::FromStr};
+
+/// The public dispatch index pinned by a stage. It does not authenticate sealed intents.
+#[derive(Debug)]
+pub struct FrozenPlan {
+    stage: StageId,
+    operation: OperationId,
+    root: Option<String>,
+    resources: BTreeSet<ResourceId>,
+    creates: BTreeSet<(ResourceId, InstanceId)>,
+}
+
+impl FrozenPlan {
+    /// A null root denotes no dispatches, never a missing page.
+    pub fn empty(stage: StageId, operation: OperationId) -> Self {
+        Self { stage, operation, root: None, resources: BTreeSet::new(), creates: BTreeSet::new() }
+    }
+
+    /// `read` must resolve only plan pages admitted for this stage and operation.
+    pub fn verify<'a>(
+        stage: StageId,
+        operation: OperationId,
+        root: &str,
+        mut read: impl FnMut(&str) -> Option<&'a [u8]>,
+    ) -> Result<Self, Error> {
+        let mut index = Index::default();
+        index.visit(root, None, 1, &mut read)?;
+        index.check_prerequisites()?;
+        let mut plan = Self::empty(stage, operation);
+        plan.root = Some(root.to_owned());
+        for dispatch in index.dispatches {
+            plan.resources.insert(dispatch.resource);
+            if matches!(
+                dispatch.action,
+                Action::Create | Action::CreateReplacement | Action::ReplaceCreateFirst
+            ) {
+                plan.creates.insert((dispatch.resource, dispatch.instance));
+            }
+        }
+        Ok(plan)
+    }
+
+    pub fn stage(&self) -> StageId {
+        self.stage
+    }
+
+    pub fn operation(&self) -> OperationId {
+        self.operation
+    }
+
+    pub fn root(&self) -> Option<&str> {
+        self.root.as_deref()
+    }
+
+    pub fn resources(&self) -> u64 {
+        self.resources.len() as u64
+    }
+
+    pub fn contains(&self, resource: ResourceId) -> bool {
+        self.resources.contains(&resource)
+    }
+
+    /// Membership includes blocked creations. Dispatch still needs prerequisite evidence.
+    pub fn approves_create(&self, resource: ResourceId, instance: InstanceId) -> bool {
+        self.creates.contains(&(resource, instance))
+    }
+}
+
+#[derive(Default)]
+struct Index {
+    pages: usize,
+    dispatches: Vec<Dispatch>,
+}
+
+#[derive(PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Create,
+    Update,
+    Delete,
+    Cleanup,
+    Retain,
+    ReplaceCreateFirst,
+    ReplaceDeleteFirst,
+    CreateReplacement,
+}
+
+struct Dispatch {
+    key: DispatchId,
+    action: Action,
+    instance: InstanceId,
+    resource: ResourceId,
+    requires: Option<DispatchId>,
+}
+
+use crate::record::transport::valid_hash as digest;
+
+fn id<T: FromStr>(value: &Value) -> Result<T, Error> {
+    value.as_str().and_then(|s| s.parse().ok()).ok_or(Error::InvalidPlan)
+}
+
+fn fields<'a, const N: usize>(value: &'a Value, keys: [&str; N]) -> Result<[&'a Value; N], Error> {
+    let object = value.as_object().ok_or(Error::InvalidPlan)?;
+    if object.len() != N {
+        return Err(Error::InvalidPlan);
+    }
+    let mut out = [value; N];
+    for (slot, key) in out.iter_mut().zip(keys) {
+        *slot = object.get(key).ok_or(Error::InvalidPlan)?;
+    }
+    Ok(out)
+}
+
+impl Dispatch {
+    fn parse(entry: &Value) -> Result<Self, Error> {
+        let [key, value] = fields(entry, ["key", "value"])?;
+        let [action, instance, intent, requires, resource] =
+            fields(value, ["action", "instance", "intent", "requires", "resource"])?;
+        let [length, version] = fields(intent, ["length", "version"])?;
+        if !version.as_str().is_some_and(digest)
+            || !length.as_u64().is_some_and(|n| (1..=MAX_FRAME as u64).contains(&n))
+            || !action.is_string()
+        {
+            return Err(Error::InvalidPlan);
+        }
+        Ok(Self {
+            key: id(key)?,
+            action: serde::Deserialize::deserialize(action).map_err(|_| Error::InvalidPlan)?,
+            instance: id(instance)?,
+            resource: id(resource)?,
+            requires: if requires.is_null() { None } else { Some(id(requires)?) },
+        })
+    }
+}
+
+impl Index {
+    fn visit<'a>(
+        &mut self,
+        hash: &str,
+        first: Option<DispatchId>,
+        depth: usize,
+        read: &mut impl FnMut(&str) -> Option<&'a [u8]>,
+    ) -> Result<(), Error> {
+        if depth > 16 || self.pages >= 4096 {
+            return Err(Error::TooLarge);
+        }
+        if !digest(hash) {
+            return Err(Error::InvalidPlan);
+        }
+        self.pages += 1;
+        let bytes = read(hash).ok_or(Error::MissingObject)?;
+        if bytes.len() > 65_536 {
+            return Err(Error::TooLarge);
+        }
+        if !transport::matches_digest(hash, &Sha256::digest(bytes)) {
+            return Err(Error::InvalidPlan);
+        }
+        let page = transport::parse(bytes).map_err(|_| Error::InvalidPlan)?;
+        let name = match page.get("kind").and_then(Value::as_str) {
+            Some("branch") => "children",
+            Some("leaf") => "entries",
+            _ => return Err(Error::InvalidPlan),
+        };
+        let [_, rows] = fields(&page, ["kind", name])?;
+        let rows = rows.as_array().ok_or(Error::InvalidPlan)?;
+        if rows.len() > 256 {
+            return Err(Error::TooLarge);
+        }
+        if rows.is_empty() {
+            return Err(Error::InvalidPlan);
+        }
+        // A single ascending scan enforces exclusive upper bounds across sibling subtrees.
+        let offset = self.dispatches.len();
+        for row in rows {
+            if name == "children" {
+                let [min, child] = fields(row, ["first", "page"])?;
+                let child = child.as_str().ok_or(Error::InvalidPlan)?;
+                self.visit(child, Some(id(min)?), depth + 1, read)?;
+            } else {
+                let dispatch = Dispatch::parse(row)?;
+                if self.dispatches.last().is_some_and(|prev| prev.key >= dispatch.key) {
+                    return Err(Error::InvalidPlan);
+                }
+                self.dispatches.push(dispatch);
+            }
+        }
+        if first.is_some_and(|min| Some(min) != self.dispatches.get(offset).map(|d| d.key)) {
+            return Err(Error::InvalidPlan);
+        }
+        Ok(())
+    }
+
+    fn check_prerequisites(&self) -> Result<(), Error> {
+        // Dispatch ids sort by identity, not execution order. Follow each edge once,
+        // including forward references, without recursing down a long dependency chain.
+        let mut visited = vec![None; self.dispatches.len()];
+        let mut replacements = BTreeSet::new();
+        for start in 0..self.dispatches.len() {
+            let mut current = start;
+            loop {
+                let slot = visited.get_mut(current).ok_or(Error::InvalidPlan)?;
+                if let Some(previous) = *slot {
+                    if previous == start {
+                        return Err(Error::InvalidPlan);
+                    }
+                    break;
+                }
+                *slot = Some(start);
+                let dispatch = self.dispatches.get(current).ok_or(Error::InvalidPlan)?;
+                let Some(key) = dispatch.requires else {
+                    if dispatch.action == Action::CreateReplacement {
+                        return Err(Error::InvalidPlan);
+                    }
+                    break;
+                };
+                current = self
+                    .dispatches
+                    .binary_search_by_key(&key, |d| d.key)
+                    .map_err(|_| Error::InvalidPlan)?;
+                if dispatch.action == Action::CreateReplacement {
+                    let prior = self.dispatches.get(current).ok_or(Error::InvalidPlan)?;
+                    if prior.action != Action::ReplaceDeleteFirst
+                        || prior.resource != dispatch.resource
+                        || prior.instance == dispatch.instance
+                        || !replacements.insert(key)
+                    {
+                        return Err(Error::InvalidPlan);
+                    }
+                }
+            }
+        }
+        if self
+            .dispatches
+            .iter()
+            .any(|d| d.action == Action::ReplaceDeleteFirst && !replacements.contains(&d.key))
+        {
+            return Err(Error::InvalidPlan);
+        }
+        Ok(())
+    }
+}

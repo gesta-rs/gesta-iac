@@ -239,7 +239,11 @@ impl Registry {
                 lease.graph_generation,
             )?;
             let old = s.writers.get(&stage);
-            let pending = s.pending.get(&stage).map(super::stage::Pending::operation);
+            let pending = s
+                .pending
+                .get(&stage)
+                .map(super::stage::Pending::operation)
+                .or_else(|| s.ledger.as_ref()?.operation(stage));
             let Some(writer) = Writer::acquire(old, stage, lease, clock(), pending)? else {
                 return Ok(old.ok_or(Error::Recovery)?.grant.clone());
             };

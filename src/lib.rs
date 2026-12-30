@@ -66,6 +66,7 @@
 )]
 
 mod apply;
+pub mod capacity;
 mod cli;
 mod drift;
 mod engine;

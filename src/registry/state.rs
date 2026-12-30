@@ -1,3 +1,4 @@
+use super::capacity::Ledger;
 use super::stage::Pending;
 use super::writer::Writer;
 use super::{CreateProject, Error, Initialize, Metadata, Page, Project, Register};
@@ -33,6 +34,7 @@ pub(super) struct State {
     pub(super) stages: BTreeMap<StageId, u64>,
     pub(super) writers: BTreeMap<StageId, Writer>,
     pub(super) pending: BTreeMap<StageId, Pending>,
+    pub(super) ledger: Option<Ledger>,
     pub(super) writer_changed: bool,
 }
 
@@ -40,16 +42,18 @@ impl Serialize for State {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         // A local transaction holds separate registry and stage partitions. No
         // declaration key is part of a registration receipt or a writer grant.
-        (&self.receipts, &self.writers, &self.pending).serialize(serializer)
+        (&self.receipts, &self.writers, &self.pending, &self.ledger).serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for State {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let (receipts, writers, pending) =
-            <(Vec<Receipt>, BTreeMap<StageId, Writer>, BTreeMap<StageId, Pending>)>::deserialize(
-                d,
-            )?;
+        let (receipts, writers, pending, ledger) = <(
+            Vec<Receipt>,
+            BTreeMap<StageId, Writer>,
+            BTreeMap<StageId, Pending>,
+            Option<Ledger>,
+        )>::deserialize(d)?;
         let mut state = Self::default();
         if receipts.is_empty() {
             return Err(D::Error::custom(Error::Recovery));
@@ -78,7 +82,11 @@ impl<'de> Deserialize<'de> for State {
                 .validate(store, *stage, *binding, state.generation())
                 .map_err(D::Error::custom)?;
             if let Some(operation) = writer.operation()
-                && pending.get(stage).map(Pending::operation) != Some(operation)
+                && pending
+                    .get(stage)
+                    .map(Pending::operation)
+                    .or_else(|| ledger.as_ref()?.operation(*stage))
+                    != Some(operation)
             {
                 return Err(D::Error::custom(Error::Recovery));
             }
@@ -90,6 +98,10 @@ impl<'de> Deserialize<'de> for State {
         }
         state.pending = pending;
         state.writers = writers;
+        if let Some(book) = &ledger {
+            book.validate(&state, store).map_err(D::Error::custom)?;
+        }
+        state.ledger = ledger;
         Ok(state)
     }
 }

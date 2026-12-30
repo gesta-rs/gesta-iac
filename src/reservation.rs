@@ -187,6 +187,9 @@ impl DeclarationIndex {
     pub fn retired(&self) -> impl Iterator<Item = (ResourceId, OperationId)> + '_ {
         self.retired.iter().map(|(&id, &op)| (id, op))
     }
+    pub(crate) fn by_resource(&self, id: ResourceId) -> Option<&Row> {
+        self.rows.get(&id)
+    }
     pub fn lookup(&self, key: &ResourceKey) -> Option<&Row> {
         self.rows.get(self.keys.get(key)?)
     }

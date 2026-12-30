@@ -107,6 +107,10 @@ impl ClaimIndex {
         Ok(index)
     }
 
+    pub(crate) fn get(&self, resource: ResourceId) -> Option<&Claim> {
+        self.rows.get(&resource)
+    }
+
     pub fn rows(&self) -> impl Iterator<Item = &Claim> {
         self.rows.values()
     }

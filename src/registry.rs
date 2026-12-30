@@ -2,6 +2,7 @@
 //! Registration does not acquire a lease. A replay returns historical metadata, so resolve
 //! the current binding and membership again before acquiring writer authority.
 
+mod capacity;
 mod grant;
 mod local;
 mod stage;
@@ -90,6 +91,12 @@ pub enum Error {
     InvalidParent,
     #[error("reservation_mismatch")]
     ReservationMismatch,
+    #[error(transparent)]
+    Capacity(#[from] crate::capacity::Error),
+    #[error("reserved")]
+    Reserved,
+    #[error("duplicate_instance")]
+    DuplicateInstance,
 }
 
 /// One conditional bootstrap. Retry with the original request and candidates.
