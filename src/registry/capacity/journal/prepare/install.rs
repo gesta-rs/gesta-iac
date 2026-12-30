@@ -57,13 +57,13 @@ impl Ledger {
             let ack = p.installed.as_ref().ok_or(Error::Recovery)?;
             active
                 .0
-                .check_start(d, ack, digest(&p.manifest, "delta_root")?, p.root_branch()?)
+                .check_stored(d, ack, digest(&p.manifest, "delta_root")?)
                 .map_err(|_| Error::Recovery)?;
         }
         Ok(())
     }
 
-    fn decided(
+    pub(super) fn decided(
         &self,
         g: &Grant,
         operation: OperationId,

@@ -178,22 +178,18 @@ impl Publication {
         })
     }
 
-    pub(crate) fn check_start(
+    pub(crate) fn check_stored(
         &self,
         d: &Decision,
         ack: &Install,
         root: &str,
-        branch: Option<Value>,
     ) -> Result<(), Error> {
-        let mut expected = Shadow::new(d.stage, d.operation, d.manifest.clone(), root.to_owned())?;
-        if let Some(page) = branch {
-            expected.expand(page)?;
-        }
         if self.decision != *d
             || self.installed != ack.installed
             || self.epoch != ack.ownership_epoch
-            || self.phase != Phase::Staging
-            || self.shadow != expected
+            || self.phase > Phase::Flipped
+            || (self.phase == Phase::Flipped && !self.progress().complete)
+            || !self.shadow.valid(d, root)
         {
             return Err(Error::DecisionMismatch);
         }

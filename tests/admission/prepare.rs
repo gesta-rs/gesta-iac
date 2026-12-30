@@ -273,6 +273,7 @@ pub(super) fn check(
     assert_eq!(publish(b, &next, id, later()), Ok(result));
     assert_eq!(a.current_base(binding), current);
     if local {
+        assert_eq!(a.publish_owners(&next, op, id, 0, later), Err(D::Blocked.into()));
         return;
     }
     assert!(a.install_publication(g, op, id, later).is_err());
@@ -290,6 +291,10 @@ pub(super) fn check(
     );
     assert_eq!(b.current_base(binding), Err(Error::Fenced));
     assert_eq!(b.begin_ownership(&next, op, &wrong.manifest, later), Err(Error::DecisionMismatch));
+    assert_eq!(
+        a.publish_owners(&next, op, id, 0, later),
+        Err(if name == "create-first" { Error::Incomplete } else { D::Blocked.into() })
+    );
     for registry in [a, b] {
         assert_eq!(
             to_value(registry.begin_ownership(&next, op, id, later).unwrap()).unwrap(),
@@ -299,6 +304,56 @@ pub(super) fn check(
         assert_eq!(registry.current_base(binding), Err(Error::Fenced));
         assert_eq!(
             to_value(registry.dispatch_roots(&next, plan, later).unwrap().dirty).unwrap(),
+            cp["dirty"]
+        );
+    }
+    let case = &P[&format!("{name}-batch-0")];
+    let mut batch = case["input"]["message"].clone();
+    batch["grant"] = json!(next);
+    batch["manifest"] = json!(id);
+    let mut done = case["expect"]["ok"].clone();
+    done["manifest"] = json!(id);
+    let mut flipped = P[&format!("{name}-owners")]["expect"]["ok"].clone();
+    flipped["manifest"] = json!(id);
+    assert_eq!(b.publish_owners(&next, op, id, 1, later), Err(Error::Incomplete));
+    assert_eq!(
+        a.expand_owners(&next, op, id, &canonical(page(&manifest["delta_root"])).unwrap(), later),
+        Err(Error::WrongPage)
+    );
+    let send =
+        |r: &Registry, m: &Value| r.stage_owners(&next, op, id, &canonical(m).unwrap(), later);
+    let mut skipped = batch.clone();
+    skipped["offset"] = json!(1);
+    assert_eq!(send(a, &skipped), Err(Error::StaleBatch));
+    let mut changed = batch.clone();
+    changed["entries"][0]["value"]["after"]["owner_generation"] = json!(9);
+    assert_eq!(send(b, &changed), Err(Error::BatchConflict));
+    assert_eq!(to_value(send(a, &batch).unwrap()).unwrap(), done);
+    assert_eq!(send(b, &changed), Err(Error::BatchConflict));
+    assert_eq!(b.publish_owners(&next, op, id, 2, later), Err(Error::Incomplete));
+    if name == "replacement" {
+        assert_eq!(a.publish_owners(&next, op, id, 1, later), Ok(flipped.clone()));
+    }
+    let mut lease = body("takeover");
+    lease["nonce"] = json!("0000000000000000000000000000fafb");
+    lease["holder"] = json!("recover-owners");
+    let resume = || next.expires_ms;
+    let successor = b.acquire(g.stage, from_value(lease).unwrap(), resume).unwrap();
+    assert!(a.publish_owners(&next, op, id, 1, resume).is_err());
+    assert_eq!(to_value(a.begin_ownership(&successor, op, id, resume).unwrap()).unwrap(), done);
+    let retry = |m: &Value| b.stage_owners(&successor, op, id, &canonical(m).unwrap(), resume);
+    assert!(retry(&batch).is_err());
+    batch["grant"] = json!(successor);
+    if name != "replacement" {
+        assert_eq!(to_value(retry(&batch).unwrap()).unwrap(), done);
+    }
+    for r in [a, b] {
+        assert_eq!(r.publish_owners(&successor, op, id, 1, resume), Ok(flipped.clone()));
+        assert_eq!(r.publish_owners(&successor, op, id, 0, resume), Err(Error::Incomplete));
+        assert_eq!(retry(&batch), Err(Error::SupersededOperation));
+        assert_eq!(r.current_base(binding), Err(Error::Fenced));
+        assert_eq!(
+            to_value(r.dispatch_roots(&successor, plan, resume).unwrap().dirty).unwrap(),
             cp["dirty"]
         );
     }

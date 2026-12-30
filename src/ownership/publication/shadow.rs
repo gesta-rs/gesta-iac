@@ -201,6 +201,30 @@ impl Shadow {
         &self.cursor
     }
 
+    pub(super) fn valid(&self, d: &super::Decision, root: &str) -> bool {
+        let p = &self.cursor;
+        self.stage == d.stage
+            && p.operation == d.operation
+            && p.manifest == d.manifest
+            && p.root == root
+            && !p.visible
+            && p.complete == self.frontier.is_empty()
+            && (p.next_batch == 0) == self.last.is_none()
+            && p.leaf_index <= p.next_batch
+            && p.next_batch <= self.changes.len() as u64
+            && (1..=4096).contains(&self.pages)
+            && p.leaf_index + self.frontier.len() as u64 <= self.pages as u64
+            && self
+                .frontier
+                .iter()
+                .all(|page| valid_hash(&page.hash) && (1..=16).contains(&page.depth))
+            && if p.offset == 0 {
+                self.cached.is_empty()
+            } else {
+                !p.complete && self.cached.len() <= 256 && p.offset < self.cached.len()
+            }
+    }
+
     /// Replace exactly the next branch with its children in ascending traversal order.
     pub fn expand(&mut self, page: Value) -> Result<(), Error> {
         let top = self.frontier.last().ok_or(Error::WrongPage)?;
@@ -401,5 +425,52 @@ impl Shadow {
             self.cursor.offset += count;
         }
         Ok(&self.cursor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Serialize, Deserialize)]
+    struct Stored(#[serde(with = "StoredShadow")] Shadow);
+
+    #[test]
+    fn reopen_mid_leaf_preserves_replay_and_the_untransmitted_suffix() {
+        let cases: BTreeMap<_, _> =
+            include_str!("../../../tests/fixtures/m32-1/v9/participants.jsonl")
+                .lines()
+                .filter(|s| s.contains("wide-batch-"))
+                .map(|s| {
+                    let row: Value = serde_json::from_str(s).unwrap();
+                    (row["case"].as_str().unwrap().to_owned(), row)
+                })
+                .collect();
+        for suffix in ["", "-bytes"] {
+            let first = &cases[&format!("wide-batch-0{suffix}")];
+            let second = &cases[&format!("wide-batch-1{suffix}")];
+            let grant: Grant =
+                serde_json::from_value(first["input"]["before"]["active"].clone()).unwrap();
+            let message = &first["input"]["message"];
+            let mut stored = Stored(
+                Shadow::new(
+                    grant.stage,
+                    serde_json::from_value(message["operation"].clone()).unwrap(),
+                    message["manifest"].as_str().unwrap().into(),
+                    message["leaf"].as_str().unwrap().into(),
+                )
+                .unwrap(),
+            );
+            let bytes = canonical(message).unwrap();
+            stored.0.apply(&bytes, &grant, 2000, |_| None).unwrap();
+            let mut restored: Stored =
+                serde_json::from_slice(&serde_json::to_vec(&stored).unwrap()).unwrap();
+            for row in [first, second] {
+                let bytes = canonical(&row["input"]["message"]).unwrap();
+                let cursor = restored.0.apply(&bytes, &grant, 2000, |_| None).unwrap();
+                assert_eq!(serde_json::to_value(cursor).unwrap(), row["expect"]["ok"]);
+            }
+            assert_eq!(restored.0.changes.len(), if suffix.is_empty() { 65 } else { 40 });
+        }
     }
 }

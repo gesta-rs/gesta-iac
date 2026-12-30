@@ -37,6 +37,18 @@ pub enum Error {
     Fenced,
     #[error("decision_mismatch")]
     DecisionMismatch,
+    #[error("batch_conflict")]
+    BatchConflict,
+    #[error("stale_batch")]
+    StaleBatch,
+    #[error("wrong_leaf")]
+    WrongLeaf,
+    #[error("wrong_page")]
+    WrongPage,
+    #[error("incomplete")]
+    Incomplete,
+    #[error("superseded_operation")]
+    SupersededOperation,
     #[error("registry_io")]
     Io,
     #[error("copied_root")]
