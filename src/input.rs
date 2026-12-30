@@ -18,6 +18,11 @@ pub const REF_KEY: &str = "$gesta:ref";
 /// `@stack/stage` points into that stage's outputs instead ([`StackRef`](crate::StackRef)).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Reference {
+    /// Canonical local target. External outputs have no declaration in this program.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<std::sync::Arc<crate::identity::ResourcePath>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) evaluation: Option<std::num::NonZeroU64>,
     pub fqn: String,
     pub path: Vec<String>,
     /// For a reference into another stage's outputs: the output is read as a
@@ -210,6 +215,8 @@ mod tests {
 
     fn reference(fqn: &str, path: &[&str]) -> Reference {
         Reference {
+            target: None,
+            evaluation: None,
             fqn: fqn.into(),
             path: path.iter().map(|s| (*s).to_owned()).collect(),
             secret: false,

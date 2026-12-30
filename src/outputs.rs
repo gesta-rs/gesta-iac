@@ -108,6 +108,8 @@ impl StackRef {
     /// plain value read as a `Secret`.
     pub fn output<T: 'static>(&self, path: &str) -> Input<T> {
         Input::Ref(Reference {
+            target: None,
+            evaluation: None,
             fqn: self.fqn.clone(),
             path: path.split('.').map(str::to_owned).collect(),
             secret: TypeId::of::<T>() == TypeId::of::<Secret>(),

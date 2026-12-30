@@ -18,13 +18,13 @@ use std::{fmt, str::FromStr};
 #[error("invalid_id")]
 pub struct InvalidId;
 
-struct IdVisitor<T>(std::marker::PhantomData<T>);
+struct TextVisitor<T>(std::marker::PhantomData<T>);
 
-impl<T: FromStr<Err = InvalidId>> serde::de::Visitor<'_> for IdVisitor<T> {
+impl<T: FromStr<Err: fmt::Display>> serde::de::Visitor<'_> for TextVisitor<T> {
     type Value = T;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a canonical id string")
+        f.write_str("a canonical identity string")
     }
 
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<T, E> {
@@ -42,7 +42,7 @@ macro_rules! text_codec {
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                deserializer.deserialize_str(IdVisitor(std::marker::PhantomData))
+                deserializer.deserialize_str(TextVisitor(std::marker::PhantomData))
             }
         }
     };
@@ -115,3 +115,4 @@ impl fmt::Display for InstanceId {
 }
 
 text_codec!(InstanceId);
+text_codec!(ResourcePath);

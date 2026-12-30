@@ -465,6 +465,7 @@ impl<S: StateStore> Session<'_, S> {
         options: PlanOptions,
     ) -> Result<Plan, Error> {
         self.check_stage(stack.stage())?;
+        stack.check_legacy_layout().map_err(|e| Error::Invalid(vec![e]))?;
         let json = stack.resources().iter().map(|d| &d.props).chain(stack.outputs().values());
         let wrappers = self.engine.wrappers(keys);
         let (externals, mut read_errors) = outputs::read(&self.engine.store, json, &wrappers).await;

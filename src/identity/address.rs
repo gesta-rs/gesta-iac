@@ -311,6 +311,14 @@ pub struct ResourceAddress {
 
 impl ResourceAddress {
     pub fn new(stage: StageAddress, path: ResourcePath) -> Result<Self, AddressError> {
+        Self::check_size(&stage, &path)?;
+        Ok(Self { stage, path })
+    }
+
+    pub(crate) fn check_size(
+        stage: &StageAddress,
+        path: &ResourcePath,
+    ) -> Result<(), AddressError> {
         let mut len = stage.stack.project.len() + stage.stack.stack.len() + stage.stage.len() + 4;
         for (i, segment) in path.0.iter().enumerate() {
             let name = segment.name.as_str();
@@ -323,7 +331,7 @@ impl ResourceAddress {
         if len > ADDRESS_BYTES {
             return Err(AddressError::AddressTooLong);
         }
-        Ok(Self { stage, path })
+        Ok(())
     }
 
     pub fn stage(&self) -> &StageAddress {

@@ -542,7 +542,7 @@ fn invalid_stacks_are_refused_with_every_problem_at_once() {
     let expected = [
         "invalid resource id \"a b\"",
         "\"dup\" is declared twice",
-        "references \"elsewhere\", which is not declared before it",
+        "references \"elsewhere\" from another evaluation",
         "no provider is registered for Fake.Unregistered",
     ];
     assert_eq!(errors.len(), expected.len(), "{errors:#?}");
