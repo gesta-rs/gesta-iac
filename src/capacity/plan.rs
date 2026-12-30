@@ -14,7 +14,7 @@ pub struct FrozenPlan {
     operation: OperationId,
     root: Option<String>,
     resources: BTreeSet<ResourceId>,
-    creates: BTreeSet<(ResourceId, InstanceId)>,
+    creates: BTreeSet<(ResourceId, InstanceId, bool)>,
     dispatches: Vec<Dispatch>,
 }
 
@@ -50,7 +50,11 @@ impl FrozenPlan {
                 dispatch.action,
                 Action::Create | Action::CreateReplacement | Action::ReplaceCreateFirst
             ) {
-                plan.creates.insert((dispatch.resource, dispatch.instance));
+                plan.creates.insert((
+                    dispatch.resource,
+                    dispatch.instance,
+                    dispatch.action == Action::Create,
+                ));
             }
         }
         Ok(plan)
@@ -83,7 +87,12 @@ impl FrozenPlan {
 
     /// Membership includes blocked creations. Dispatch still needs prerequisite evidence.
     pub fn approves_create(&self, resource: ResourceId, instance: InstanceId) -> bool {
-        self.creates.contains(&(resource, instance))
+        self.approves_initial(resource, instance)
+            || self.creates.contains(&(resource, instance, false))
+    }
+
+    pub(crate) fn approves_initial(&self, resource: ResourceId, instance: InstanceId) -> bool {
+        self.creates.contains(&(resource, instance, true))
     }
 }
 

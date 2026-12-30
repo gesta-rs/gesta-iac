@@ -1,5 +1,6 @@
 mod execution;
 mod existing;
+mod replacement;
 use super::{Error, Grant, Ledger, Mode, Phase, Refusal, Registry, State, Work};
 use crate::{
     capacity::{Dirty, FrozenPlan, Reservation},
@@ -10,6 +11,7 @@ use crate::{
     ownership::{ClaimIndex, ClaimStatus},
     record::{JournalIndex, MAX_COUNTER, Map, Slot, transport},
 };
+use replacement::Binding;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -23,7 +25,7 @@ pub(super) struct Journal {
     dirty: Option<Dirty>,
     members: BTreeSet<ResourceId>,
     slots: BTreeMap<DispatchId, Stored>,
-    existing: BTreeMap<ResourceId, DispatchId>,
+    existing: BTreeMap<ResourceId, Binding>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -50,7 +52,7 @@ fn version(bytes: &[u8]) -> String {
 
 impl Journal {
     pub(super) fn is_dirty(&self) -> bool {
-        self.dirty.is_some()
+        self.dirty.is_some() || self.existing.values().any(|b| b.replacement.is_some())
     }
 
     pub(super) fn validate(
@@ -90,8 +92,14 @@ impl Journal {
                     claim.instance == Some(slot.resolution.instance)
                         && slot.admitted_by.is_some() == (claim.status != ClaimStatus::Reserved)
                 }),
-                "update" | "delete" | "cleanup" => {
-                    self.existing.get(&e.resource) == Some(id) && slot.attempt <= 1
+                "update"
+                | "delete"
+                | "cleanup"
+                | "replace_create_first"
+                | "replace_delete_first"
+                | "create_replacement" => {
+                    self.existing.get(&e.resource).is_some_and(|b| b.valid_slot(slot, &self.slots))
+                        && slot.attempt <= 1
                 }
                 _ => false,
             };
@@ -145,8 +153,31 @@ impl Work {
         let bounds = &self.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds;
         let mut remaining =
             (bounds.provider_outcomes, bounds.recovery_locators, bounds.engine_bytes);
+        for (key, binding) in &self.journal.existing {
+            if let Some(hold) = &binding.replacement {
+                if *key == resource {
+                    if !binding.includes(dispatch)
+                        || outcome > hold.outcome
+                        || locator > hold.locator
+                        || encoded as u64 > hold.encoded
+                    {
+                        return Err(Denied::Capacity.into());
+                    }
+                } else {
+                    remaining.0 = remaining.0.checked_sub(hold.outcome).ok_or(Denied::Capacity)?;
+                    remaining.1 = remaining.1.checked_sub(hold.locator).ok_or(Denied::Capacity)?;
+                    remaining.2 = remaining.2.checked_sub(hold.encoded).ok_or(Denied::Capacity)?;
+                }
+            }
+        }
         for (id, r) in &self.journal.slots {
-            if *id == dispatch {
+            if *id == dispatch
+                || self
+                    .journal
+                    .existing
+                    .get(&r.entry.resource)
+                    .is_some_and(|b| b.replacement.is_some())
+            {
                 continue;
             }
             if r.entry.resource == resource {
@@ -242,7 +273,7 @@ impl Registry {
                 if w.journal
                     .existing
                     .get(id)
-                    .is_some_and(|d| plan.dispatch(*d).is_some_and(|s| s.resource == *id))
+                    .is_some_and(|b| plan.dispatch(b.first).is_some_and(|s| s.resource == *id))
                 {
                     continue;
                 }

@@ -2,6 +2,8 @@
 mod existing;
 #[path = "admission/provider.rs"]
 mod provider;
+#[path = "admission/replacement.rs"]
+mod replacement;
 mod support;
 use gesta_iac::{
     capacity::{

@@ -2,7 +2,7 @@ use super::{Error, field};
 use crate::{
     capacity::Base,
     identity::{EvidenceId, ResourceId},
-    record::{MAX_FRAME, Map, Record, RecordKey, Slot, transport},
+    record::{MAX_FRAME, Map, Record, RecordKey, Slot, preflight_count, transport},
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -71,9 +71,39 @@ impl PriorProof<'_> {
         let record = key.open(self.resource, &Slot::new("resource", resource, None)?)?;
         let payload = record.payload()?;
         let prior = field(approved, "prior")?;
-        let matches_copy = match field(approved, "action")?.text()? {
+        let action = field(approved, "action")?.text()?;
+        let matches_copy = match action {
             "update" | "delete" => field(payload, "current")? == prior,
             "cleanup" => field(payload, "old")?.array()?.contains(prior),
+            "replace_create_first" | "replace_delete_first" | "create_replacement" => {
+                if field(approved, "recorded_basis")?.text()? != base.head {
+                    return Err(Error::IntentMismatch);
+                }
+                for policy in [
+                    field(payload, "policy")?,
+                    field(prior.map()?, "safeguard")?,
+                    field(approved, "policy")?,
+                ] {
+                    let policy = policy.map()?;
+                    if field(policy, "protect")? != &crate::record::Value::Bool(false)
+                        || field(policy, "removal")?.text()? != "destroy"
+                    {
+                        return Err(Error::Preflight);
+                    }
+                }
+                let old = field(payload, "old")?.array()?;
+                if action == "replace_create_first" {
+                    preflight_count("old_copies", old.len() + 1)?;
+                }
+                // The intent decoder already requires a proposal distinct from prior.
+                let proposed = field(field(approved, "proposal")?.map()?, "instance")?;
+                for copy in old {
+                    if field(copy.map()?, "instance")? == proposed {
+                        return Err(Error::ProposalChanged);
+                    }
+                }
+                field(payload, "current")? == prior
+            }
             _ => return Err(Error::PlanCeiling),
         };
         if !matches_copy || field(payload, "type")? != field(approved, "type")? {
@@ -82,21 +112,57 @@ impl PriorProof<'_> {
 
         let observation = key.open(self.evidence, &Slot::new("evidence", resource, None)?)?;
         let observed = observation.payload()?;
-        for name in ["stage", "resource", "type", "scope", "instance", "owner_generation"] {
+        for name in ["stage", "resource", "type", "scope", "owner_generation"] {
             if field(observed, name)? != field(approved, name)? {
                 return Err(Error::EvidenceMismatch);
             }
         }
-        let preflight = field(approved, "preflight")?.map()?;
         if field(observed, "evidence")?.text()?.parse() != Ok(self.evidence_id)
+            || field(observed, "instance")? != field(approved, "prior_instance")?
             || field(observed, "lookup")? != field(prior.map()?, "lookup")?
-            || field(observed, "physical_id")? != field(preflight, "physical_id")?
-            || field(observed, "owner")? != field(preflight, "ownership")?
         {
             return Err(Error::EvidenceMismatch);
         }
+        // After deleted_prior the preflight describes the absent successor, not this copy.
+        if action != "create_replacement" {
+            let preflight = field(approved, "preflight")?.map()?;
+            if field(observed, "physical_id")? != field(preflight, "physical_id")?
+                || field(observed, "owner")? != field(preflight, "ownership")?
+            {
+                return Err(Error::EvidenceMismatch);
+            }
+        }
         Ok((revision, record))
     }
+}
+
+/// Compare opened intents before reserving a replacement. The decoder checks each
+/// action's target, ceiling, order, destructive details and preflight independently.
+pub(crate) fn replacement_pair(first: &Map, next: Option<&Map>) -> Result<(), Error> {
+    if !field(first, "dependencies")?.array()?.is_empty() {
+        return Err(Error::Blocked);
+    }
+    let next = match (field(first, "action")?.text()?, next) {
+        ("replace_create_first", None) => return Ok(()),
+        ("replace_delete_first", Some(next))
+            if field(next, "action")?.text()? == "create_replacement" =>
+        {
+            next
+        }
+        _ => return Err(Error::ReplacementOrder),
+    };
+    if field(next, "dependencies")?.array()? != std::slice::from_ref(field(first, "dispatch")?) {
+        return Err(Error::Blocked);
+    }
+    for (name, value) in first {
+        match name.as_str() {
+            "dispatch" | "action" | "maximum" | "instance" | "destroys" | "preflight"
+            | "dependencies" => continue,
+            _ if field(next, name)? != value => return Err(Error::IntentMismatch),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn fields<'a, const N: usize>(value: &'a Value, names: [&str; N]) -> Result<[&'a Value; N], Error> {

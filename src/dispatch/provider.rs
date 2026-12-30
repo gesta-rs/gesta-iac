@@ -36,9 +36,8 @@ pub struct RecoveryRequest<'a, P, A> {
 
 /// Opt in to operations on a previously observed copy. All calls must honor the
 /// pinned lookup. Never adopt a copy or derive a different name from the context.
-pub trait ExistingProvider<R: Resource>: Provider<R> {
-    /// Normalized destination, excluding credentials.
-    fn scope(&self) -> &[u8];
+/// Replacement creation uses [`CreateProvider`] on the same client and scope.
+pub trait ExistingProvider<R: Resource>: CreateProvider<R> {
     /// Return fresh ownership and physical id. Absence is not proof of deletion.
     fn observe_copy(
         &self,
@@ -66,6 +65,8 @@ pub trait ExistingProvider<R: Resource>: Provider<R> {
 pub enum ExistingResult {
     Observed,
     Deleted,
+    /// The prior copy is gone. Only the distinct, approved creation may follow.
+    DeletedPrior,
     Unknown,
     Failed,
     NotAppliedFinal,

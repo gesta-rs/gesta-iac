@@ -1,6 +1,8 @@
 use super::{
     Denied, Error, Grant, Ledger, Mode, Refusal, Registry, State, Stored, Work,
-    execution::encode_attrs, version,
+    execution::encode_attrs,
+    replacement::{self, Binding, Deletion},
+    version,
 };
 use crate::{
     Action, Cx, Diff, Generation, Owner, Preflight, Removal, Resource, ResourceState, STATE_FORMAT,
@@ -29,7 +31,15 @@ fn checked<'a>(s: &'a State, g: &Grant, c: &Existing<'_>) -> Result<&'a Work, Er
     let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
     let w = book.checked(g, c.plan)?;
     let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
-    if !matches!(step.action(), "update" | "delete" | "cleanup") {
+    if !matches!(
+        step.action(),
+        "update"
+            | "delete"
+            | "cleanup"
+            | "replace_create_first"
+            | "replace_delete_first"
+            | "create_replacement"
+    ) {
         return Err(Denied::DispatchConflict.into());
     }
     if book.claims.0.get(step.resource).is_some()
@@ -42,7 +52,7 @@ fn checked<'a>(s: &'a State, g: &Grant, c: &Existing<'_>) -> Result<&'a Work, Er
 fn bound<'a>(s: &'a State, g: &Grant, c: &Existing<'_>) -> Result<&'a Work, Error> {
     let w = checked(s, g, c)?;
     let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
-    if w.journal.existing.get(&step.resource) != Some(&c.dispatch) {
+    if w.journal.existing.get(&step.resource).is_none_or(|b| !b.includes(c.dispatch)) {
         return Err(Denied::StaleOwner.into());
     }
     Ok(w)
@@ -117,27 +127,66 @@ impl Registry {
             let w = checked(s, g, c)?;
             let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
             let intent = c.plan.open_intent(c.binding, c.key, c.dispatch, c.intent)?;
-            c.prior.verify(c.key, &w.base, intent.payload().map_err(Denied::from)?)?;
-            if let Some(id) = w.journal.existing.get(&step.resource) {
-                return if *id == c.dispatch {
-                    Ok(())
-                } else {
-                    Err(Denied::DispatchConflict.into())
-                };
+            if !matches!(step.action(), "update" | "delete" | "cleanup") {
+                return Err(Denied::DispatchConflict.into());
             }
-            if g.mode != Mode::Active {
-                return Err(Error::RecoveryOnly);
-            }
-            if s.ledger.as_ref().is_some_and(|b| b.bound_existing(step.resource)) {
-                return Err(Error::Reserved);
-            }
-            edit(s, g)?.journal.existing.insert(step.resource, c.dispatch);
-            s.writer_changed = true;
-            Ok(())
+            let (_, resource) =
+                c.prior.verify(c.key, &w.base, intent.payload().map_err(Denied::from)?)?;
+            Self::install_binding(s, g, step.resource, Binding::new(c.dispatch, &resource)?)
         })
     }
 
-    /// Install one authenticated pending update, delete or cleanup. Exact replay
+    /// Reserve the successor instance and both calls' maximum charges before changing
+    /// the old copy. Supply the separate creation approval only for delete-first.
+    pub fn reserve_replacement(
+        &self,
+        g: &Grant,
+        first: &Existing<'_>,
+        successor: Option<&Existing<'_>>,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<(), Error> {
+        self.update(false, |s| {
+            s.check_writer(g, clock())?;
+            let w = checked(s, g, first)?;
+            let step = first.plan.dispatch(first.dispatch).ok_or(Denied::MissingObject)?;
+            if !matches!(step.action(), "replace_create_first" | "replace_delete_first") {
+                return Err(Denied::DispatchConflict.into());
+            }
+            let intent =
+                first.plan.open_intent(first.binding, first.key, first.dispatch, first.intent)?;
+            let p = intent.payload().map_err(Denied::from)?;
+            let (_, resource) = first.prior.verify(first.key, &w.base, p)?;
+            let mut binding = Binding::new(first.dispatch, &resource)?;
+            binding.reserve(w, first, p, successor)?;
+            Self::install_binding(s, g, step.resource, binding)
+        })
+    }
+
+    fn install_binding(
+        s: &mut State,
+        g: &Grant,
+        id: ResourceId,
+        binding: Binding,
+    ) -> Result<(), Error> {
+        let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+        if let Some(current) =
+            book.operations.get(&g.stage).and_then(|w| w.journal.existing.get(&id))
+        {
+            return if current == &binding { Ok(()) } else { Err(Denied::DispatchConflict.into()) };
+        }
+        if g.mode != Mode::Active {
+            return Err(Error::RecoveryOnly);
+        }
+        if book.bound_existing(id) {
+            return Err(Error::Reserved);
+        }
+        book.check_instances(&binding)?;
+        edit(s, g)?.journal.existing.insert(id, binding);
+        s.writer_changed = true;
+        Ok(())
+    }
+
+    /// Install one authenticated pending update, delete, replacement or cleanup. Exact replay
     /// returns its original version and never grants permission to call the provider.
     pub fn record_existing(
         &self,
@@ -175,7 +224,8 @@ impl Registry {
                 predecessor,
                 reservation: w.reservation()?,
             };
-            reader.open(&entry, c.intent, pending, &[])?;
+            let deletion = Deletion::load(w, c)?;
+            replacement::open(&reader, &entry, c, pending, deletion.as_ref())?;
             if let Some(current) = w.journal.slots.get(&c.dispatch) {
                 return if current.entry == entry {
                     Ok(entry)
@@ -183,7 +233,7 @@ impl Registry {
                     Err(Denied::StaleJournal.into())
                 };
             }
-            if g.mode != Mode::Active {
+            if g.mode != Mode::Active && deletion.is_none() {
                 return Err(Error::RecoveryOnly);
             }
             let limits = field(p, "provider_bounds")?.map().map_err(Denied::from)?;
@@ -258,7 +308,7 @@ impl Registry {
     ) -> Result<Outcome, Error> {
         let snapshot = self.read_dispatch(g, c.plan, c.dispatch, &clock)?;
         let entry = &snapshot.entry;
-        let (base, reservation, limit) = self.read(|s| {
+        let (base, reservation, limit, deletion) = self.read(|s| {
             s.check_writer(g, clock())?;
             let w = bound(s, g, c)?;
             let slot = w.journal.slots.get(&c.dispatch).ok_or(Denied::MissingObject)?;
@@ -272,6 +322,7 @@ impl Registry {
                 w.base.clone(),
                 w.reservation()?,
                 slot.outcome_limit.min(MAX_FRAME as u64) as usize,
+                Deletion::load(w, c)?,
             ))
         })?;
         let reader = JournalReader {
@@ -281,7 +332,7 @@ impl Registry {
             predecessor: entry.predecessor,
             reservation,
         };
-        let journal = reader.open(entry, c.intent, &snapshot.frame, &[])?;
+        let journal = replacement::open(&reader, entry, c, &snapshot.frame, deletion.as_ref())?;
         let p = journal.approval().payload().map_err(Denied::from)?;
         let (revision, resource) = c.prior.verify(c.key, &base, p)?;
         if revision != entry.predecessor
@@ -299,6 +350,7 @@ impl Registry {
         match entry.outcome.as_str() {
             "observed" => return Ok(Outcome::Observed),
             "deleted" => return Ok(Outcome::Deleted),
+            "deleted_prior" => return Ok(Outcome::DeletedPrior),
             "failed" => return Ok(Outcome::Failed),
             _ => {}
         }
@@ -308,7 +360,8 @@ impl Registry {
         let prior = field(p, "prior")?.map().map_err(Denied::from)?;
         let old: R = decode(prior, "props")?;
         let attrs: R::Attrs = decode(prior, "attrs")?;
-        let desired: Option<R> = if target.action == "update" {
+        let creating = matches!(target.action, "replace_create_first" | "create_replacement");
+        let desired: Option<R> = if !matches!(target.action, "delete" | "cleanup") {
             Some(decode(field(p, "proposal")?.map().map_err(Denied::from)?, "props")?)
         } else {
             None
@@ -324,7 +377,11 @@ impl Registry {
             instance: target.instance,
             scope: target.scope,
             lookup: target.lookup,
-            props: desired.as_ref().unwrap_or(&old),
+            props: if target.action == "replace_delete_first" {
+                &old
+            } else {
+                desired.as_ref().unwrap_or(&old)
+            },
             prior: Some(&attrs),
         };
         let address = c.binding.address();
@@ -339,7 +396,7 @@ impl Registry {
         };
         let evidence = request.correlation();
         let result = if let Some((proposed, generation)) = start {
-            if g.mode != Mode::Active {
+            if g.mode != Mode::Active && deletion.is_none() {
                 return Err(Error::RecoveryOnly);
             }
             if dispatch::check_intent(journal.approval(), proposed)?
@@ -352,6 +409,10 @@ impl Registry {
                 "update" => Action::Update,
                 "delete" => Action::Delete,
                 "cleanup" => Action::Cleanup { delete: 1, forget: 0 },
+                "replace_delete_first" | "create_replacement" => {
+                    Action::Replace { delete_first: true }
+                }
+                "replace_create_first" => Action::Replace { delete_first: false },
                 _ => return Err(Denied::DispatchConflict.into()),
             };
             if provider
@@ -367,7 +428,12 @@ impl Registry {
                 return Err(Denied::Preflight.into());
             }
             if let Some(news) = &desired {
-                if provider.diff(news, &old, Some(&attrs)) != Diff::Update
+                let expected = match target.action {
+                    "update" => Diff::Update,
+                    "replace_create_first" => Diff::Replace { delete_first: false },
+                    _ => Diff::Replace { delete_first: true },
+                };
+                if provider.diff(news, &old, Some(&attrs)) != expected
                     || provider.refuse(news, &old, Some(&attrs)).is_some()
                 {
                     return Err(Denied::PlanCeiling.into());
@@ -376,14 +442,31 @@ impl Registry {
                     return Err(Denied::DestructiveDetail.into());
                 }
             }
-            let (owner, physical) =
-                provider.observe_copy(&cx, &request).await.map_err(|_| Denied::Preflight)?;
-            let preflight = field(p, "preflight")?.map().map_err(Denied::from)?;
-            if owner != Owner::Ours {
-                return Err(Denied::ForeignOwner.into());
+            if deletion.is_none() {
+                let observed = if target.action == "replace_create_first" {
+                    let instance = field(prior, "instance")?.text().map_err(Denied::from)?;
+                    let prior_cx = Cx { instance_id: instance.into(), ..cx.clone() };
+                    let old_request = RecoveryRequest {
+                        instance: instance.parse().map_err(|_| Denied::IntentMismatch)?,
+                        lookup: field(prior, "lookup")?.bytes().map_err(Denied::from)?,
+                        props: &old,
+                        ..request
+                    };
+                    provider.observe_copy(&prior_cx, &old_request).await
+                } else {
+                    provider.observe_copy(&cx, &request).await
+                };
+                let (owner, physical) = observed.map_err(|_| Denied::Preflight)?;
+                let preflight = field(p, "preflight")?.map().map_err(Denied::from)?;
+                if owner != Owner::Ours {
+                    return Err(Denied::ForeignOwner.into());
+                }
+                if physical != field(preflight, "physical_id")?.text().map_err(Denied::from)? {
+                    return Err(Denied::StaleOwner.into());
+                }
             }
-            if physical != field(preflight, "physical_id")?.text().map_err(Denied::from)? {
-                return Err(Denied::StaleOwner.into());
+            if creating && !provider.absent(&cx, &request).await.map_err(|_| Denied::Preflight)? {
+                return Err(Denied::ForeignOwner.into());
             }
             if provider.scope() != target.scope {
                 return Err(Denied::ScopeChanged.into());
@@ -401,7 +484,9 @@ impl Registry {
                 s.writer_changed = true;
                 Ok(())
             })?;
-            if desired.is_some() {
+            if creating {
+                provider.create(&cx, &request).await.map(Recovery::Applied)
+            } else if target.action == "update" {
                 provider.update_copy(&cx, &request).await.map(Recovery::Applied)
             } else {
                 provider.delete_copy(&cx, &request).await.map(|()| Recovery::Deleted)
@@ -475,6 +560,7 @@ impl Registry {
             let outcome = match slot.entry.outcome.as_str() {
                 "observed" => Outcome::Observed,
                 "deleted" => Outcome::Deleted,
+                "deleted_prior" => Outcome::DeletedPrior,
                 "failed" => Outcome::Failed,
                 "unknown" if negative => Outcome::NotAppliedFinal,
                 "unknown" => Outcome::Unknown,

@@ -338,6 +338,7 @@ impl Ledger {
     }
     pub(super) fn validate(&self, s: &State, store: StoreId) -> Result<(), Error> {
         let mut ids = BTreeSet::new();
+        let mut instances: BTreeSet<_> = self.claims.0.rows().filter_map(|c| c.instance).collect();
         let mut index = self.quota.index;
         self.costs.required(0)?;
         for (&stage, w) in &self.operations {
@@ -393,6 +394,9 @@ impl Ledger {
                 return Err(Error::Recovery);
             }
             w.journal.validate(stage, w, &self.claims.0)?;
+            if !w.closing() && w.journal.instances().any(|id| !instances.insert(id)) {
+                return Err(Error::Recovery);
+            }
             if w.phase == Phase::Reserved && !w.admitted {
                 return Err(Error::Recovery);
             }
@@ -573,8 +577,11 @@ impl Registry {
             if !s.pending.get(&g.stage).is_some_and(|p| p.contains(row)) {
                 return Err(Error::ReservationMismatch);
             }
-            if !row.instance().is_some_and(|id| plan.approves_create(row.resource(), id)) {
+            if !row.instance().is_some_and(|id| plan.approves_initial(row.resource(), id)) {
                 return Err(Error::OutsideScope);
+            }
+            if row.instance().is_some_and(|id| book.bound_instance(id)) {
+                return Err(Error::DuplicateInstance);
             }
             let inserted = book.claims.0.get(row.resource()).is_none();
             let claim = book.claims.0.reserve(request(row)).map_err(|e| match e {

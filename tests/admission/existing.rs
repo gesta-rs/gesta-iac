@@ -2,8 +2,8 @@ use super::*;
 use gesta_iac::{
     Cx, Observed, Owner, Prior, Provider, ProviderError, Resource,
     dispatch::{
-        Existing, ExistingProvider, ExistingResult as Outcome, PriorProof, Recovery,
-        RecoveryRequest,
+        CreateProvider, Existing, ExistingProvider, ExistingResult as Outcome, PriorProof,
+        Recovery, RecoveryRequest,
     },
     record::{JournalIndex, Map, Slot},
 };
@@ -101,10 +101,18 @@ impl Provider<Queue> for Account {
     }
 }
 
-impl ExistingProvider<Queue> for Account {
+impl CreateProvider<Queue> for Account {
     fn scope(&self) -> &[u8] {
         self.approved["scope"].bytes().unwrap()
     }
+    async fn absent(&self, _: &Cx, _: &Request<'_>) -> Result<bool, ProviderError> {
+        panic!("unexpected creation probe")
+    }
+    async fn create(&self, _: &Cx, _: &Request<'_>) -> Result<Value, ProviderError> {
+        panic!("unexpected creation")
+    }
+}
+impl ExistingProvider<Queue> for Account {
     async fn observe_copy(
         &self,
         cx: &Cx,
