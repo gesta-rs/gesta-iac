@@ -1,0 +1,158 @@
+use super::*;
+use gesta_iac::{
+    StageBinding,
+    dispatch::{CheckpointProof, CopyObservation, JournalReader, ObservedCandidate},
+    ownership::Owner,
+    record::Slot,
+};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+fn digest(v: &Value) -> String {
+    use std::fmt::Write;
+    let mut result = String::with_capacity(64);
+    for byte in Sha256::digest(canonical(v).unwrap()) {
+        write!(result, "{byte:02x}").unwrap();
+    }
+    result
+}
+
+pub(super) fn check(
+    a: &Registry,
+    b: &Registry,
+    g: &Grant,
+    name: &str,
+    binding: &StageBinding,
+    key: &RecordKey<'_>,
+    plan: &FrozenPlan,
+) {
+    let now = || g.expires_ms - 1;
+    let case = format!("{name}-prepare");
+    let input = body(&case);
+    let mut manifest = input["manifest"].clone();
+    let mut cp = input["checkpoint"].clone();
+    let prior = canonical(&OBJECTS[manifest["predecessor_head"].as_str().unwrap()]).unwrap();
+    let reader = JournalReader {
+        binding,
+        key,
+        plan,
+        predecessor: manifest["predecessor"].as_u64().unwrap(),
+        reservation: from_value(cp["capacity"].clone()).unwrap(),
+    };
+    let head = &OBJECTS[manifest["candidate_head"].as_str().unwrap()];
+    let roots = &head["roots"];
+    let page = |id: &Value| &OBJECTS[id.as_str().unwrap()];
+    let first = body("first-prepare");
+    let delta =
+        if name == "update" { &first["manifest"]["delta_root"] } else { &manifest["delta_root"] };
+    let change = &page(delta)["entries"][0]["value"];
+    let after: Owner = from_value(change["after"].clone()).unwrap();
+    let before: Option<Owner> = if name == "update" {
+        Some(after.clone())
+    } else {
+        from_value(change["before"].clone()).unwrap()
+    };
+    // Runtime settlement uses a fresh nonce. Rebuild the two journal pages from the
+    // exact stored versions, leaving the candidate and ownership indexes untouched.
+    let mut outer = page(&cp["journal_root"]).clone();
+    let mut inner = page(&outer["entries"][0]["value"]).clone();
+    for item in inner["entries"].as_array_mut().unwrap() {
+        let id = from_value(item["key"].clone()).unwrap();
+        item["value"] = to_value(a.read_dispatch(g, plan, id, now).unwrap().entry).unwrap();
+    }
+    outer["entries"][0]["value"] = json!(digest(&inner));
+    cp["journal_root"] = json!(digest(&outer));
+    manifest["checkpoint"] = json!(digest(&cp));
+    let pages = [
+        &outer,
+        &inner,
+        page(&roots["resources"]),
+        page(&roots["ownership"]),
+        page(&roots["evidence"]),
+        page(&cp["evidence_root"]),
+    ]
+    .map(|p| canonical(p).unwrap());
+    let pages = pages.each_ref().map(Vec::as_slice);
+    let versions: Value =
+        serde_json::from_str(include_str!("../fixtures/m32-1/v9/versions.json")).unwrap();
+    let bytes = |row: &Value| {
+        decode(versions[row["value"]["version"].as_str().unwrap()].as_str().unwrap()).unwrap()
+    };
+    let resource = bytes(&page(&roots["resources"])["entries"][0]);
+    let evidence: Vec<_> =
+        page(&roots["evidence"])["entries"].as_array().unwrap().iter().map(bytes).collect();
+    let slot = Slot::new("evidence", after.resource(), None).unwrap();
+    let ids: Vec<_> = evidence
+        .iter()
+        .map(|e| {
+            key.open(e, &slot).unwrap().payload().unwrap()["physical_id"].text().unwrap().to_owned()
+        })
+        .collect();
+    let observations: Vec<_> = evidence
+        .iter()
+        .zip(&ids)
+        .map(|(e, id)| CopyObservation { evidence: e, physical_id: id })
+        .collect();
+    let head = canonical(head).unwrap();
+    let prepare = |r: &Registry, cp: &Value, observations: &[CopyObservation<'_>], time| {
+        let mut m = manifest.clone();
+        m["checkpoint"] = json!(digest(cp));
+        let proof = CheckpointProof {
+            checkpoint: &canonical(cp).unwrap(),
+            head: &head,
+            pages: &pages,
+            resource: &resource,
+            observations,
+        };
+        r.prepare_observed(
+            g,
+            &reader,
+            &prior,
+            &canonical(&m).unwrap(),
+            &[ObservedCandidate { before: before.as_ref(), after: &after, proof }],
+            || time,
+        )
+    };
+    assert_eq!(
+        a.prepare_observed(g, &reader, &prior, &canonical(&manifest).unwrap(), &[], now),
+        Err(D::Blocked.into())
+    );
+    for field in [
+        "graph_generation",
+        "membership_generation",
+        "ownership_epoch",
+        "affected",
+        "resolution_root",
+        "journal_root",
+        "obligations_root",
+        "dirty",
+        "availability",
+        "result",
+    ] {
+        let mut wrong = cp.clone();
+        wrong[field] = json!("0".repeat(64));
+        assert!(prepare(a, &wrong, &observations, now()).is_err(), "accepted {field}");
+    }
+    assert!(prepare(a, &cp, &[], now()).is_err());
+    assert!(prepare(a, &cp, &observations, g.expires_ms).is_err());
+    let mut expected = ok(&case).clone();
+    if name != "first" {
+        expected["manifest"] = json!(digest(&manifest));
+    }
+    assert_eq!(prepare(a, &cp, &observations, now()), Ok(expected.clone()), "{name}");
+    assert_eq!(
+        b.prepare_observed(g, &reader, &prior, &canonical(&manifest).unwrap(), &[], now),
+        Ok(expected)
+    );
+    let mut other = manifest.clone();
+    other["inventory"] = json!("0".repeat(64));
+    assert_eq!(
+        b.prepare_observed(g, &reader, &prior, &canonical(&other).unwrap(), &[], now),
+        Err(Error::RequestConflict)
+    );
+    assert_eq!(
+        a.mark_dirty(g, plan, 0, &[after.resource()], cp["dirty"]["root"].as_str().unwrap(), now),
+        Err(Error::Reserved)
+    );
+    assert_eq!(a.dispatch_roots(g, plan, now).unwrap().journal_root.unwrap(), cp["journal_root"]);
+}

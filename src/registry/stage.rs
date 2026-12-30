@@ -13,6 +13,9 @@ pub(super) struct Pending {
 }
 
 impl Pending {
+    pub(super) fn rows(&self) -> impl Iterator<Item = &Row> {
+        self.declarations.rows()
+    }
     pub(super) fn contains(&self, row: &Row) -> bool {
         self.declarations.lookup(row.key()) == Some(row)
     }
@@ -69,7 +72,7 @@ impl Registry {
             let operation = row.operation();
             if let Some(book) = &s.ledger {
                 book.require_admission(stage, operation)?;
-                if book.bound_existing(row.resource()) {
+                if book.prepared(stage) || book.bound_existing(row.resource()) {
                     return Err(Error::Reserved);
                 }
             }

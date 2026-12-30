@@ -1,0 +1,234 @@
+use super::{
+    Denied, Error, Grant, Refusal, Registry, Stored, Work, dispatch, field, transport, version,
+};
+use crate::{
+    dispatch::{JournalReader, ObservedCandidate, VerifiedJournal},
+    identity::StageId,
+    ownership::{ClaimIndex, CopyDisposition},
+    record::MAX_COUNTER,
+    registry::Action,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Prepared {
+    manifest: Value,
+    checkpoint: Value,
+    head: Value,
+    cursor: Value,
+    pins: BTreeMap<String, String>,
+}
+
+fn object(bytes: &[u8]) -> Result<Value, Denied> {
+    if bytes.len() > 4096 {
+        return Err(Denied::TooLarge);
+    }
+    Ok(transport::parse(bytes)?)
+}
+fn hash(value: &Value) -> Result<String, Denied> {
+    Ok(version(&transport::canonical(value)?))
+}
+fn digest<'a>(v: &'a Value, name: &str) -> Result<&'a str, Denied> {
+    v.get(name)
+        .and_then(Value::as_str)
+        .filter(|s| transport::valid_hash(s))
+        .ok_or(Denied::InvalidIndex)
+}
+fn counter(v: &Value, name: &str) -> Result<u64, Denied> {
+    Ok(transport::counter(v.get(name).ok_or(Denied::InvalidIndex)?)?)
+}
+
+impl Work {
+    pub(super) fn roots(&self) -> Result<dispatch::Roots, Error> {
+        let slots = &self.journal.slots;
+        Ok(dispatch::Roots {
+            dirty: self.journal.dirty.as_ref().unwrap_or(&self.base.dirty).clone(),
+            journal_root: dispatch::journal_root(slots.values().map(|s| &s.entry))?,
+            resolution_root: dispatch::resolution_root(
+                slots.iter().map(|(&id, s)| (id, &s.resolution)),
+            )?,
+        })
+    }
+    fn initial_cursor(&self, manifest: &Value) -> Result<Value, Error> {
+        let first = self.journal.members.first().ok_or(Denied::MissingDirty)?;
+        let inventory = digest(manifest, "inventory")?;
+        let frontier = dispatch::ordered_root([(*first, json!({"depth":0,"page":inventory}))])?;
+        Ok(
+            json!({"operation":self.open.operation,"manifest":hash(manifest)?,"inventory":inventory,"frontier":frontier,"visited":null,"offset":0,"phase":"inventory","version":0}),
+        )
+    }
+}
+
+impl Prepared {
+    pub(super) fn validate(&self, w: &Work, stage: StageId) -> Result<(), Error> {
+        let roots = w.roots()?;
+        let cp = &self.checkpoint;
+        let m = &self.manifest;
+        let frozen = w.frozen.as_ref().ok_or(Refusal::StalePlan)?;
+        let head_roots = self.head.get("roots").ok_or(Denied::InvalidIndex)?;
+        let availability = head_roots.get("availability").ok_or(Denied::InvalidIndex)?;
+        if !availability.is_null() {
+            digest(head_roots, "availability")?;
+        }
+        let expected = json!({"store":w.store,"stage":stage,"operation":w.open.operation,"binding_generation":w.binding_generation,"membership_generation":w.membership_generation,"graph_generation":w.graph_generation,"ownership_epoch":w.base.ownership_epoch,"predecessor_head":w.base.head,"dirty":roots.dirty,"capacity":w.reservation()?,"plan_root":frozen.plan_root,"journal_root":roots.journal_root,"resolution_root":roots.resolution_root,"obligations_root":null,"result":"success","availability":availability,"affected":digest(cp,"affected")?,"evidence_root":digest(cp,"evidence_root")?});
+        if *cp != expected
+            || digest(m, "checkpoint")? != hash(cp)?
+            || digest(m, "candidate_head")? != hash(&self.head)?
+            || self.cursor != w.initial_cursor(m)?
+        {
+            return Err(Denied::StaleJournal.into());
+        }
+        if w.journal.slots.values().any(|s| {
+            s.admitted_by.is_none()
+                || !matches!(s.entry.outcome.as_str(), "observed" | "deleted_prior")
+        }) {
+            return Err(Denied::Blocked.into());
+        }
+        for (id, bytes) in &self.pins {
+            if version(&transport::decode(bytes).map_err(Denied::from)?) != *id {
+                return Err(Error::Recovery);
+            }
+        }
+        Ok(())
+    }
+    fn pin(&mut self, bytes: &[u8], remaining: &mut u64) -> Result<(), Error> {
+        if let std::collections::btree_map::Entry::Vacant(e) = self.pins.entry(version(bytes)) {
+            let encoded = transport::encode(bytes).map_err(Denied::from)?;
+            *remaining =
+                remaining.checked_sub(encoded.len() as u64 + 64).ok_or(Denied::Capacity)?;
+            e.insert(encoded);
+        }
+        Ok(())
+    }
+}
+
+fn open<'a>(
+    reader: &'a JournalReader<'a>,
+    slot: &'a Stored,
+    deps: &[&VerifiedJournal<'_>],
+) -> Result<VerifiedJournal<'a>, Denied> {
+    reader.open(
+        &slot.entry,
+        &transport::decode(&slot.intent)?,
+        &transport::decode(&slot.frame)?,
+        deps,
+    )
+}
+
+// Rebuild the ownership delta rather than accepting an unrelated digest beside a valid proof.
+fn change(
+    w: &Work,
+    claims: &ClaimIndex,
+    c: &ObservedCandidate<'_>,
+    slot: &Stored,
+    verified: &VerifiedJournal<'_>,
+) -> Result<Option<Value>, Error> {
+    let after = c.after;
+    let id = after.resource();
+    let action = slot.resolution.action.as_str();
+    let mut disposition = None;
+    if action == "create" {
+        let claim = claims.get(id).ok_or(Denied::StaleOwner)?;
+        claims.check_publication(claim.request(), Some(after)).map_err(|_| Denied::StaleOwner)?;
+        if c.before.is_some() {
+            return Err(Denied::StaleOwner.into());
+        }
+    } else {
+        let before = c.before.ok_or(Denied::StaleOwner)?;
+        let bound = w.journal.existing.get(&id).ok_or(Denied::StaleOwner)?;
+        let approval = verified.approval().payload().map_err(Denied::from)?;
+        if before.resource() != id
+            || before.stage() != after.stage()
+            || before.token() != after.token()
+            || before.generation() != after.generation()
+            || before.generation()
+                != field(approval, "owner_generation")?.uint().map_err(Denied::from)?
+            || !before.instances().iter().map(|p| p.id).eq(bound.copies.iter().copied())
+        {
+            return Err(Denied::StaleOwner.into());
+        }
+        if action == "update" {
+            before.check_prior(after).map_err(|_| Denied::StaleOwner)?;
+            return Ok(None);
+        }
+        let (_, remaining) = after.instances().split_first().ok_or(Denied::StaleOwner)?;
+        let retained = if action == "create_replacement" {
+            let (prior, old) = before.instances().split_first().ok_or(Denied::StaleOwner)?;
+            disposition =
+                Some(CopyDisposition::Deleted { dispatch: bound.first, instance: prior.id });
+            old
+        } else {
+            before.instances()
+        };
+        if remaining != retained {
+            return Err(Denied::StaleOwner.into());
+        }
+    }
+    Ok(Some(json!({"before":c.before,"after":after,"disposition":disposition})))
+}
+
+impl Registry {
+    /// Freeze a successful provider-only operation and return its initial inventory cursor.
+    /// Supply observed candidates in resource order, with both approval and deletion
+    /// already journaled for delete-first. Replay the same manifest after a lost reply.
+    /// This is not a decision: inventory verification and publication still have to run.
+    pub fn prepare_observed(
+        &self,
+        g: &Grant,
+        reader: &JournalReader<'_>,
+        predecessor: &[u8],
+        manifest: &[u8],
+        candidates: &[ObservedCandidate<'_>],
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Value, Error> {
+        self.update(false,|s|{
+            s.check_writer(g,clock())?;
+            g.authorize(Action::Prepare,reader.plan.operation(),None,None)?;
+            if reader.binding.stage()!=g.stage || s.resolve(g.store,reader.binding.address())?.as_ref()!=Some(reader.binding){return Err(Error::StaleBinding);}
+            let book=s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+            let w=book.checked(g,reader.plan)?;
+            let m=object(manifest)?;
+            if let Some(p)=&w.journal.prepared{
+                return if p.manifest==m{Ok(p.cursor.clone())}else{Err(Error::RequestConflict)};
+            }
+            let base=object(predecessor)?;
+            if version(predecessor)!=w.base.head || reader.predecessor!=counter(&base,"revision")? || reader.reservation!=w.reservation()?{return Err(Refusal::StalePlan.into());}
+            let j=&w.journal;
+            if j.slots.len()!=reader.plan.dispatch_count() || !candidates.iter().map(|c|c.after.resource()).eq(j.members.iter().copied()) || candidates.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!j.members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
+            let first=candidates.first().ok_or(Denied::MissingDirty)?;
+            let mut p=Prepared{cursor:w.initial_cursor(&m)?,manifest:m,checkpoint:object(first.proof.checkpoint)?,head:object(first.proof.head)?,pins:BTreeMap::new()};
+            p.validate(w,g.stage)?;
+            let mut remaining=w.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds.engine_bytes;
+            let mut slots=BTreeMap::new();
+            for slot in j.slots.values(){
+                remaining=remaining.checked_sub((slot.intent.len()+slot.frame.len()) as u64).ok_or(Denied::Capacity)?;
+                let step=reader.plan.dispatch(slot.entry.dispatch).ok_or(Denied::Blocked)?;
+                if step.resource!=slot.entry.resource || step.action()!=slot.resolution.action || step.instance!=slot.resolution.instance || step.version!=slot.resolution.intent{return Err(Denied::IntentMismatch.into());}
+                if slot.entry.outcome=="observed" && slots.insert(step.resource,slot).is_some(){return Err(Denied::DispatchConflict.into());}
+            }
+            let mut delta=Vec::new();
+            for c in candidates{
+                let id=c.after.resource();
+                let slot=slots.get(&id).ok_or(Denied::Blocked)?;
+                let step=reader.plan.dispatch(slot.entry.dispatch).ok_or(Denied::Blocked)?;
+                let deletion=step.requires.map(|d|open(reader,j.slots.get(&d).ok_or(Denied::Blocked)?,&[])).transpose()?;
+                let verified=if let Some(d)=&deletion{open(reader,slot,&[d])?}else{open(reader,slot,&[])?};
+                verified.verify_checkpoint(digest(&p.manifest,"checkpoint")?,digest(&p.manifest,"candidate_head")?,c.after,&c.proof)?;
+                if let Some(row)=change(w,&book.claims.0,c,slot,&verified)?{delta.push((id,row));}
+                for bytes in c.proof.pages.iter().copied().chain([c.proof.resource]).chain(c.proof.observations.iter().map(|o|o.evidence)){p.pin(bytes,&mut remaining)?;}
+            }
+            let affected=dispatch::ordered_root(candidates.iter().map(|c|(c.after.resource(),c.after.generation())))?;
+            let delta_root=dispatch::ordered_root(delta)?;
+            let acks=if delta_root.is_none(){vec!["stage"]}else{vec!["stage","registry"]};
+            let revision=reader.predecessor.checked_add(1).ok_or(Denied::InvalidIndex)?;
+            if revision>MAX_COUNTER || affected.as_deref()!=Some(digest(&p.checkpoint,"affected")?) || counter(&p.head,"deployment")?!=counter(&base,"deployment")?+1 || counter(&p.head,"ownership_epoch")?!=w.base.ownership_epoch.max(1) || p.manifest!=json!({"acks":acks,"stage":g.stage,"operation":w.open.operation,"revision":revision,"predecessor":reader.predecessor,"predecessor_head":w.base.head,"candidate_head":hash(&p.head)?,"checkpoint":hash(&p.checkpoint)?,"membership_generation":w.membership_generation,"ownership_epoch":w.base.ownership_epoch,"delta_root":delta_root,"inventory":digest(&p.manifest,"inventory")?}){return Err(Denied::IntentMismatch.into());}
+            let cursor=p.cursor.clone();
+            s.ledger.as_mut().and_then(|b|b.operations.get_mut(&g.stage)).ok_or(Error::Recovery)?.journal.prepared=Some(p);
+            s.writer_changed=true;
+            Ok(cursor)
+        })
+    }
+}

@@ -1,5 +1,6 @@
 mod execution;
 mod existing;
+mod prepare;
 mod replacement;
 use super::{Error, Grant, Ledger, Mode, Phase, Refusal, Registry, State, Work};
 use crate::{
@@ -26,6 +27,7 @@ pub(super) struct Journal {
     members: BTreeSet<ResourceId>,
     slots: BTreeMap<DispatchId, Stored>,
     existing: BTreeMap<ResourceId, Binding>,
+    prepared: Option<prepare::Prepared>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -62,7 +64,7 @@ impl Journal {
         claims: &ClaimIndex,
     ) -> Result<(), Error> {
         let Some(dirty) = &self.dirty else {
-            return if self.members.is_empty() && self.slots.is_empty() {
+            return if self.members.is_empty() && self.slots.is_empty() && self.prepared.is_none() {
                 Ok(())
             } else {
                 Err(Error::Recovery)
@@ -126,7 +128,13 @@ impl Journal {
                 return Err(Error::Recovery);
             }
         }
+        if let Some(p) = &self.prepared {
+            p.validate(w, stage).map_err(|_| Error::Recovery)?;
+        }
         Ok(())
+    }
+    pub(super) fn prepared(&self) -> bool {
+        self.prepared.is_some()
     }
     fn covers(&self, id: ResourceId, generation: u64) -> Result<(), Denied> {
         let mark = self.dirty.as_ref().ok_or(Denied::MissingDirty)?;
@@ -259,6 +267,9 @@ impl Registry {
             s.check_writer(g, clock())?;
             let book = s.ledger.as_mut().ok_or(Refusal::BoundsPending)?;
             let w = book.checked(g, plan)?;
+            if w.journal.prepared() {
+                return Err(Error::Reserved);
+            }
             let current = w.journal.dirty.as_ref().unwrap_or(&w.base.dirty);
             if w.base.dirty.root.is_some() {
                 return Err(Denied::StaleDirty.into());
@@ -559,14 +570,7 @@ impl Registry {
         self.read(|s| {
             s.check_writer(g, clock())?;
             let w = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?.checked(g, plan)?;
-            let slots = &w.journal.slots;
-            Ok(dispatch::Roots {
-                dirty: w.journal.dirty.as_ref().unwrap_or(&w.base.dirty).clone(),
-                journal_root: dispatch::journal_root(slots.values().map(|s| &s.entry))?,
-                resolution_root: dispatch::resolution_root(
-                    slots.iter().map(|(&id, s)| (id, &s.resolution)),
-                )?,
-            })
+            w.roots()
         })
     }
 }

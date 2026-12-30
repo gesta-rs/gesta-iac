@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 #[serde(deny_unknown_fields)]
 pub(super) struct Binding {
     pub first: DispatchId,
-    copies: Vec<InstanceId>,
+    pub(super) copies: Vec<InstanceId>,
     pub replacement: Option<Hold>,
 }
 #[derive(Serialize, Deserialize, PartialEq, Eq)]

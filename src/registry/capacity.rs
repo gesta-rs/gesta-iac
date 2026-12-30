@@ -300,6 +300,9 @@ impl Ledger {
     pub(super) fn operation(&self, stage: StageId) -> Option<OperationId> {
         Some(self.operations.get(&stage)?.open.operation)
     }
+    pub(super) fn prepared(&self, stage: StageId) -> bool {
+        self.operations.get(&stage).is_some_and(|w| w.journal.prepared())
+    }
     pub(super) fn require_admission(
         &self,
         stage: StageId,
@@ -539,6 +542,9 @@ impl Registry {
             let free = book.free(g.stage)?;
             let w = book.operations.get_mut(&g.stage).ok_or(Refusal::MissingCharge)?;
             w.check(g, operation, id)?;
+            if w.journal.prepared() {
+                return Err(Error::Reserved);
+            }
             if matches!(step, Step::BeginRelease)
                 && (s.pending.contains_key(&g.stage) || w.journal.is_dirty())
             {

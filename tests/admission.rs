@@ -1,5 +1,7 @@
 #[path = "admission/existing.rs"]
 mod existing;
+#[path = "admission/prepare.rs"]
+mod prepare;
 #[path = "admission/provider.rs"]
 mod provider;
 #[path = "admission/replacement.rs"]
@@ -278,6 +280,7 @@ fn create_journal_is_durable_but_not_a_replayable_dispatch_permit() {
             b.dispatch_roots(&successor, plan, later).unwrap().journal_root.unwrap(),
             body("first-checkpoint")["checkpoint"]["journal_root"]
         );
+        prepare::check(a, b, &successor, "first", binding, key, plan);
     });
 }
 

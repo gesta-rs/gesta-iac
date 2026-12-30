@@ -60,6 +60,10 @@ impl FrozenPlan {
         Ok(plan)
     }
 
+    pub(crate) fn dispatch_count(&self) -> usize {
+        self.dispatches.len()
+    }
+
     pub(crate) fn dispatch(&self, id: DispatchId) -> Option<&Dispatch> {
         let index = self.dispatches.binary_search_by_key(&id, |d| d.key).ok()?;
         self.dispatches.get(index)

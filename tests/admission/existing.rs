@@ -127,7 +127,7 @@ impl ExistingProvider<Queue> for Account {
     async fn update_copy(&self, cx: &Cx, r: &Request<'_>) -> Result<Value, ProviderError> {
         assert_eq!(r.action, "update");
         self.send(cx, r)?;
-        Ok(Value::from("updated"))
+        Ok(serde_json::json!({"delivery_delay":1,"name":"archive"}))
     }
     async fn delete_copy(&self, cx: &Cx, r: &Request<'_>) -> Result<(), ProviderError> {
         assert!(matches!(r.action, "delete" | "cleanup"));
@@ -272,7 +272,10 @@ fn only_the_observed_owned_copy_can_be_updated_or_deleted() {
             assert!(payload["cleanup"].array().unwrap().is_empty());
             if action == "update" {
                 let copy = payload["observed"].map().unwrap();
-                assert!(copy["attrs"].bytes().unwrap() == br#""updated""#);
+                assert!(
+                    copy["attrs"].bytes().unwrap() == br#"{"delivery_delay":1,"name":"archive"}"#
+                );
+                prepare::check(a, b, &g, "update", c.binding, c.key, c.plan);
             }
         });
     }

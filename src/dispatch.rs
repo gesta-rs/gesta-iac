@@ -143,6 +143,14 @@ pub struct Snapshot {
     pub not_applied_final: bool,
 }
 
+/// One resource in a successful stage preparation. The previous owner comes from
+/// the pinned registry view. An update keeps that owner unchanged.
+pub struct ObservedCandidate<'a> {
+    pub before: Option<&'a crate::ownership::Owner>,
+    pub after: &'a crate::ownership::Owner,
+    pub proof: CheckpointProof<'a>,
+}
+
 /// Current commitments for a single operation. None denotes an empty index.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Roots {

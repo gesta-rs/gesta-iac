@@ -102,7 +102,7 @@ pub fn resolution_root<'a>(
     ordered_root(entries)
 }
 
-fn ordered_root<K: Copy + Ord + Serialize, V: Serialize>(
+pub(crate) fn ordered_root<K: Copy + Ord + Serialize, V: Serialize>(
     entries: impl IntoIterator<Item = (K, V)>,
 ) -> Result<Option<String>, Error> {
     let mut level = pages(

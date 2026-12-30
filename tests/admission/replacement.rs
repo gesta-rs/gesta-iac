@@ -96,7 +96,7 @@ impl Provider<Queue> for Account {
             Ok(Recovery::Deleted)
         } else {
             self.check(cx, &r, "proposal");
-            Ok(Recovery::Applied(Value::from("new")))
+            Ok(Recovery::Applied(serde_json::json!({"name":"archive"})))
         }
     }
 }
@@ -116,7 +116,7 @@ impl CreateProvider<Queue> for Account {
         assert!(self.absent.get());
         assert_eq!(self.observed.get(), r.action == "replace_create_first");
         self.send()?;
-        Ok(Value::from("new"))
+        Ok(serde_json::json!({"name":"archive"}))
     }
 }
 
@@ -331,9 +331,10 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
             if outcome == Outcome::Observed {
                 let copy = payload["observed"].map().unwrap();
                 assert!(copy["instance"] == approved["instance"]);
-                assert!(copy["attrs"].bytes().unwrap() == br#""new""#);
+                assert!(copy["attrs"].bytes().unwrap() == br#"{"name":"archive"}"#);
             }
         }
+        prepare::check(a, b, &g, name, &binding, &key, &plan);
     });
 }
 
