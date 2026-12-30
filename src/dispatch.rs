@@ -4,6 +4,9 @@ mod approval;
 mod evidence;
 pub use evidence::*;
 mod index;
+mod journal;
+pub use journal::{JournalReader, VerifiedJournal, check_transition};
+pub(crate) use journal::{check_payload, seal_outcome};
 mod provider;
 use crate::{
     capacity::FrozenPlan,
@@ -18,6 +21,10 @@ use sha2::{Digest, Sha256};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("invalid_transition")]
+    InvalidTransition,
+    #[error("terminal_outcome")]
+    TerminalOutcome,
     #[error("evidence_mismatch")]
     EvidenceMismatch,
     #[error("inconclusive")]

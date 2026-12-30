@@ -1,0 +1,243 @@
+use super::{Correlation, Error, JournalEntry, Recovery, Verdict, field};
+use crate::{
+    capacity::{FrozenPlan, Reservation},
+    identity::StageBinding,
+    record::{JournalIndex, MAX_FRAME, Map, Record, RecordKey, Slot, Value, transport},
+};
+use sha2::{Digest, Sha256};
+
+/// Validate a change of outcome, after checking for an exact replay by version.
+pub fn check_transition(action: &str, previous: &str, next: &str) -> Result<(), Error> {
+    let terminal = match action {
+        "create" | "update" | "create_replacement" | "replace_create_first" => "observed",
+        "replace_delete_first" => "deleted_prior",
+        "cleanup" | "delete" => "deleted",
+        _ => return Err(Error::InvalidTransition),
+    };
+    match previous {
+        "pending" if next == "unknown" => Ok(()),
+        "pending" | "unknown" if next == terminal || next == "failed" => Ok(()),
+        "observed" | "deleted" | "deleted_prior" | "failed" => Err(Error::TerminalOutcome),
+        _ => Err(Error::InvalidTransition),
+    }
+}
+
+pub(crate) fn check_payload(
+    p: &Map,
+    reservation: Reservation,
+    approved: &Map,
+) -> Result<String, Error> {
+    for (name, basis) in
+        [("type", "type"), ("action", "action"), ("prior", "prior"), ("proposed", "proposal")]
+    {
+        if field(p, name)? != field(approved, basis)? {
+            return Err(Error::IntentMismatch);
+        }
+    }
+    let cap = field(p, "capacity")?.map()?;
+    if field(cap, "id")?.text()?.parse() != Ok(reservation.id)
+        || field(cap, "stage_bytes")?.uint()? != reservation.stage_bytes
+        || field(cap, "index_bytes")?.uint()? != reservation.index_bytes
+        || field(cap, "emergency_bytes")?.uint()? != reservation.emergency_bytes
+    {
+        return Err(Error::Capacity);
+    }
+    // Record validation checks that the prior is present exactly while owed.
+    // No other copy belongs to this dispatch, even if another lane owes its cleanup.
+    let cleanup = field(p, "cleanup")?.array()?;
+    if !cleanup.is_empty()
+        && (cleanup.len() != 1 || cleanup.first() != Some(field(approved, "prior_instance")?))
+    {
+        return Err(Error::JournalIdentity);
+    }
+    Ok(field(p, "outcome")?.text()?.to_owned())
+}
+
+pub(crate) fn seal_outcome(
+    key: &RecordKey<'_>,
+    journal: &Record,
+    index: &JournalIndex,
+    limit: usize,
+    outcome: &str,
+    attrs: Option<Vec<u8>>,
+) -> Result<Vec<u8>, Error> {
+    let old = journal.payload()?;
+    check_transition(field(old, "action")?.text()?, field(old, "outcome")?.text()?, outcome)?;
+    let mut p = old.clone();
+    p.insert("outcome".into(), Value::Text(outcome.into()));
+    if matches!(outcome, "deleted" | "deleted_prior") {
+        p.insert("cleanup".into(), Value::Array(Vec::new()));
+    }
+    if let Some(attrs) = attrs {
+        if attrs.len() > limit {
+            return Err(Error::Capacity);
+        }
+        let mut copy = field(old, "proposed")?.map()?.clone();
+        copy.insert("attrs".into(), Value::Bytes(attrs));
+        p.insert("observed".into(), Value::Map(copy));
+    }
+    let record = journal.with_payload(p)?;
+    let frame = key.seal(&record, &Slot::new("journal", index.resource, Some(index))?)?;
+    if frame.len() > limit {
+        return Err(Error::Capacity);
+    }
+    Ok(frame)
+}
+
+/// Inputs pinned by the operation header. The revision and capacity come from the
+/// trusted predecessor and reservation, never the frame being opened.
+pub struct JournalReader<'a> {
+    pub plan: &'a FrozenPlan,
+    pub binding: &'a StageBinding,
+    pub key: &'a RecordKey<'a>,
+    pub predecessor: u64,
+    pub reservation: Reservation,
+}
+
+/// An authenticated, approved dispatch. This is evidence, not a writer grant.
+pub struct VerifiedJournal<'a> {
+    reader: &'a JournalReader<'a>,
+    entry: &'a JournalEntry,
+    approval: Record,
+    journal: Record,
+    index: JournalIndex,
+    limit: usize,
+}
+
+impl<'a> JournalReader<'a> {
+    /// Authenticate an indexed version and all required earlier calls from this same
+    /// pinned operation. A delete-first creation needs the matching `deleted_prior`.
+    pub fn open(
+        &'a self,
+        entry: &'a JournalEntry,
+        intent: &[u8],
+        frame: &[u8],
+        dependencies: &[&VerifiedJournal<'_>],
+    ) -> Result<VerifiedJournal<'a>, Error> {
+        if entry.stage != self.plan.stage()
+            || entry.operation != self.plan.operation()
+            || entry.predecessor != self.predecessor
+            || frame.len() as u64 != entry.length
+            || frame.len() > MAX_FRAME
+            || !transport::matches_digest(&entry.version, &Sha256::digest(frame))
+        {
+            return Err(Error::JournalIdentity);
+        }
+        let step = self.plan.dispatch(entry.dispatch).ok_or(Error::MissingObject)?;
+        if step.resource != entry.resource {
+            return Err(Error::JournalIdentity);
+        }
+        let approval = self.plan.open_intent(self.binding, self.key, entry.dispatch, intent)?;
+        let p = approval.payload()?;
+        let mut index = JournalIndex::new(
+            entry.stage,
+            entry.operation,
+            entry.resource,
+            entry.dispatch,
+            self.predecessor,
+        );
+        index.outcome = Some(entry.outcome.clone());
+        let journal = self.key.open(frame, &Slot::new("journal", entry.resource, Some(&index))?)?;
+        index.outcome = None;
+        check_payload(journal.payload()?, self.reservation, p)?;
+        let limits = field(p, "provider_bounds")?.map()?;
+        let limit = field(limits, "outcome_bytes")?.uint()?.min(MAX_FRAME as u64) as usize;
+        let locator = field(limits, "locator_bytes")?.uint()?;
+        if frame.len() > limit || locator == 0 {
+            return Err(Error::Capacity);
+        }
+        let required = field(p, "dependencies")?.array()?;
+        if required.len() != dependencies.len() {
+            return Err(Error::Blocked);
+        }
+        for dep in required {
+            let id = dep.text()?.parse().map_err(|_| Error::Blocked)?;
+            let other = dependencies
+                .iter()
+                .find(|v| v.entry.dispatch == id && std::ptr::eq(v.reader, self))
+                .ok_or(Error::Blocked)?;
+            if step.action() == "create_replacement" && step.requires == Some(id) {
+                if other.entry.outcome != "deleted_prior" {
+                    return Err(Error::Blocked);
+                }
+                let old = other.approval.payload()?;
+                for name in ["type", "scope", "prior", "proposal", "owner_generation"] {
+                    if field(old, name)? != field(p, name)? {
+                        return Err(Error::IntentMismatch);
+                    }
+                }
+            } else if !matches!(
+                other.entry.outcome.as_str(),
+                "observed" | "deleted" | "deleted_prior"
+            ) {
+                return Err(Error::Blocked);
+            }
+        }
+        let verified = VerifiedJournal { reader: self, entry, approval, journal, index, limit };
+        if verified.correlation()?.lookup.len() as u64 > locator {
+            return Err(Error::Capacity);
+        }
+        Ok(verified)
+    }
+}
+
+impl VerifiedJournal<'_> {
+    /// Deletion targets the prior copy even when the approval also names its successor.
+    pub fn correlation(&self) -> Result<Correlation<'_>, Error> {
+        let step = self.reader.plan.dispatch(self.entry.dispatch).ok_or(Error::MissingObject)?;
+        let p = self.approval.payload()?;
+        let target = match step.action() {
+            "delete" | "cleanup" | "replace_delete_first" => "prior",
+            _ => "proposal",
+        };
+        Ok(Correlation {
+            dispatch: self.entry.dispatch,
+            intent: &step.version,
+            action: step.action(),
+            instance: step.instance,
+            scope: field(p, "scope")?.bytes()?,
+            lookup: field(field(p, target)?.map()?, "lookup")?.bytes()?,
+        })
+    }
+
+    /// Construct the next sealed frame for a conditional write against this version.
+    /// No frame means the journal is already unknown. A negative proof is never a
+    /// failed call or a retry permit. The writer must fence and persist it separately.
+    pub fn settle(
+        &self,
+        evidence: &Correlation<'_>,
+        proof: Recovery<Vec<u8>>,
+    ) -> Result<Option<Vec<u8>>, Error> {
+        let expected = self.correlation()?;
+        let (outcome, attrs) = match expected.check(evidence, &proof)? {
+            Verdict::Record => {
+                let Recovery::Applied(attrs) = proof else {
+                    return Err(Error::InvalidRecovery);
+                };
+                ("observed", Some(attrs))
+            }
+            Verdict::RecordDeleted if expected.action == "replace_delete_first" => {
+                ("deleted_prior", None)
+            }
+            Verdict::RecordDeleted => ("deleted", None),
+            Verdict::Fail => ("failed", None),
+            Verdict::Retry | Verdict::Wait => ("unknown", None),
+        };
+        if outcome == "unknown" && self.entry.outcome == "unknown" {
+            return Ok(None);
+        }
+        let seal = |outcome, attrs| {
+            seal_outcome(self.reader.key, &self.journal, &self.index, self.limit, outcome, attrs)
+        };
+        match seal(outcome, attrs) {
+            Err(Error::Capacity) if outcome == "observed" => {
+                if self.entry.outcome == "unknown" {
+                    Ok(None)
+                } else {
+                    seal("unknown", None).map(Some)
+                }
+            }
+            result => result.map(Some),
+        }
+    }
+}

@@ -2,7 +2,9 @@ mod execution;
 use super::{Error, Grant, Ledger, Mode, Phase, Refusal, Registry, State, Work};
 use crate::{
     capacity::{Dirty, FrozenPlan, Reservation},
-    dispatch::{self, Create, Error as Denied, JournalEntry, JournalWrite, Resolution, field},
+    dispatch::{
+        self, Create, Error as Denied, JournalEntry, JournalWrite, Resolution, check_payload, field,
+    },
     identity::{DispatchId, ResourceId, StageId},
     ownership::{ClaimIndex, ClaimStatus},
     record::{JournalIndex, MAX_COUNTER, Map, Slot, transport},
@@ -143,28 +145,6 @@ fn check_frame(
     );
     let record = c.key.open(frame, &Slot::new("journal", step.resource, Some(&index))?)?;
     check_payload(record.payload()?, reservation, approved)
-}
-
-fn check_payload(p: &Map, reservation: Reservation, approved: &Map) -> Result<String, Denied> {
-    for (name, basis) in
-        [("type", "type"), ("action", "action"), ("prior", "prior"), ("proposed", "proposal")]
-    {
-        if field(p, name)? != field(approved, basis)? {
-            return Err(Denied::IntentMismatch);
-        }
-    }
-    let cap = field(p, "capacity")?.map()?;
-    if field(cap, "id")?.text()?.parse() != Ok(reservation.id)
-        || field(cap, "stage_bytes")?.uint()? != reservation.stage_bytes
-        || field(cap, "index_bytes")?.uint()? != reservation.index_bytes
-        || field(cap, "emergency_bytes")?.uint()? != reservation.emergency_bytes
-    {
-        return Err(Denied::Capacity);
-    }
-    if !field(p, "cleanup")?.array()?.is_empty() {
-        return Err(Denied::JournalIdentity);
-    }
-    Ok(field(p, "outcome")?.text()?.to_owned())
 }
 
 fn check_binding(s: &State, g: &Grant, c: &Create<'_>) -> Result<(), Error> {
@@ -327,9 +307,9 @@ impl Registry {
             match (old.map(|r| r.entry.outcome.as_str()), outcome.as_str()) {
                 (None, "pending")
                     if g.mode == Mode::Active && claim.status == ClaimStatus::Reserved => {}
-                (Some("pending"), "unknown" | "failed" | "observed")
-                | (Some("unknown"), "observed" | "failed")
-                    if old.is_some_and(|slot| slot.admitted_by.is_some()) => {}
+                (Some(previous), next) if old.is_some_and(|slot| slot.admitted_by.is_some()) => {
+                    dispatch::check_transition(step.action(), previous, next)?;
+                }
                 _ => return Err(Denied::DispatchConflict.into()),
             }
             let limits = field(approved, "provider_bounds")?.map().map_err(Denied::from)?;

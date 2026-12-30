@@ -5,7 +5,7 @@ use crate::{
         Correlation, Create, CreateProvider, CreateResult, JournalWrite, Recovery, RecoveryRequest,
         Retry, Snapshot, field,
     },
-    record::{JournalIndex, Record, Slot, Value, transport},
+    record::{JournalIndex, Record, Slot, transport},
     resource::Adopt,
 };
 use sha2::{Digest, Sha256};
@@ -44,20 +44,7 @@ impl Attempt {
         outcome: &str,
         attrs: Option<Vec<u8>>,
     ) -> Result<Vec<u8>, Denied> {
-        let mut p = self.journal.payload()?.clone();
-        p.insert("outcome".into(), Value::Text(outcome.into()));
-        if let Some(attrs) = attrs {
-            let mut copy = field(&p, "proposed")?.map()?.clone();
-            copy.insert("attrs".into(), Value::Bytes(attrs));
-            p.insert("observed".into(), Value::Map(copy));
-        }
-        let record = self.journal.with_payload(p)?;
-        let slot = Slot::new("journal", self.index.resource, Some(&self.index))?;
-        let frame = c.key.seal(&record, &slot)?;
-        if frame.len() > self.limit {
-            return Err(Denied::Capacity);
-        }
-        Ok(frame)
+        crate::dispatch::seal_outcome(c.key, &self.journal, &self.index, self.limit, outcome, attrs)
     }
     fn observed<A: serde::Serialize>(&self, c: &Create<'_>, attrs: &A) -> Result<Vec<u8>, Denied> {
         let mut out = Bounded { bytes: Vec::new(), limit: self.limit };
