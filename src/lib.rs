@@ -68,6 +68,7 @@
 mod apply;
 pub mod capacity;
 mod cli;
+pub mod dispatch;
 mod drift;
 mod engine;
 mod generated;

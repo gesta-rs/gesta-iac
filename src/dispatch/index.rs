@@ -1,0 +1,182 @@
+use super::Error;
+use crate::{
+    identity::{DispatchId, InstanceId, OperationId, ResourceId, StageId},
+    record::{
+        MAX_COUNTER, MAX_FRAME,
+        transport::{canonical, valid_hash},
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeSet, fmt::Write};
+
+/// Public slot metadata. The previous version is a CAS argument, never part of this value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JournalEntry {
+    pub stage: StageId,
+    pub operation: OperationId,
+    pub resource: ResourceId,
+    pub dispatch: DispatchId,
+    pub predecessor: u64,
+    pub outcome: String,
+    pub length: u64,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resolution {
+    pub action: String,
+    pub instance: InstanceId,
+    pub intent: String,
+    pub mode: String,
+}
+
+/// Each resource points to its own ordered dispatch index. A dispatch belongs to one resource.
+pub fn journal_root<'a>(
+    rows: impl IntoIterator<Item = &'a JournalEntry>,
+) -> Result<Option<String>, Error> {
+    let mut rows: Vec<_> = rows.into_iter().collect();
+    let Some(&first) = rows.first() else { return Ok(None) };
+    let mut dispatches = BTreeSet::new();
+    for row in &rows {
+        if (row.stage, row.operation, row.predecessor)
+            != (first.stage, first.operation, first.predecessor)
+            || !dispatches.insert(row.dispatch)
+            || row.predecessor > MAX_COUNTER
+            || !(1..=MAX_FRAME as u64).contains(&row.length)
+            || !valid_hash(&row.version)
+            || !matches!(
+                row.outcome.as_str(),
+                "pending" | "unknown" | "observed" | "deleted" | "deleted_prior" | "failed"
+            )
+        {
+            return Err(Error::InvalidIndex);
+        }
+    }
+    rows.sort_unstable_by_key(|row| (row.resource, row.dispatch));
+    let mut resources = Vec::new();
+    for group in rows.chunk_by(|a, b| a.resource == b.resource) {
+        let resource = group.first().ok_or(Error::InvalidIndex)?.resource;
+        let root = ordered_root(group.iter().map(|row| (row.dispatch, *row)))?;
+        resources.push((resource, root.ok_or(Error::InvalidIndex)?));
+    }
+    ordered_root(resources)
+}
+
+pub fn dirty_root(members: impl IntoIterator<Item = ResourceId>) -> Result<Option<String>, Error> {
+    let mut members: Vec<_> = members.into_iter().collect();
+    members.sort_unstable();
+    ordered_root(members.into_iter().map(|id| (id, true)))
+}
+
+pub fn resolution_root<'a>(
+    entries: impl IntoIterator<Item = (DispatchId, &'a Resolution)>,
+) -> Result<Option<String>, Error> {
+    let mut entries: Vec<_> = entries.into_iter().collect();
+    for (_, entry) in &entries {
+        if !valid_hash(&entry.intent)
+            || !matches!(
+                entry.mode.as_str(),
+                "approved" | "reduced" | "satisfied" | "refused" | "blocked"
+            )
+            || !matches!(
+                entry.action.as_str(),
+                "create"
+                    | "update"
+                    | "delete"
+                    | "cleanup"
+                    | "replace_create_first"
+                    | "replace_delete_first"
+                    | "create_replacement"
+                    | "retain"
+                    | "noop"
+            )
+        {
+            return Err(Error::InvalidIndex);
+        }
+    }
+    entries.sort_unstable_by_key(|&(id, _)| id);
+    ordered_root(entries)
+}
+
+fn ordered_root<K: Copy + Ord + Serialize, V: Serialize>(
+    entries: impl IntoIterator<Item = (K, V)>,
+) -> Result<Option<String>, Error> {
+    let mut level = pages(
+        entries,
+        br#"{"entries":["#,
+        br#"],"kind":"leaf"}"#,
+        |key, value| json!({"key": key, "value": value}),
+    )?;
+    while level.len() > 1 {
+        level = pages(
+            level,
+            br#"{"children":["#,
+            br#"],"kind":"branch"}"#,
+            |first, page| json!({"first": first, "page": page}),
+        )?;
+    }
+    Ok(level.pop().map(|(_, digest)| digest))
+}
+
+// Stream canonical array members into the digest. Include both delimiters and each comma
+// in the byte budget, without serializing the growing page again after every insertion.
+fn pages<K: Copy + Ord, V>(
+    entries: impl IntoIterator<Item = (K, V)>,
+    prefix: &[u8],
+    suffix: &[u8],
+    encode: impl Fn(K, V) -> Value,
+) -> Result<Vec<(K, String)>, Error> {
+    const MAX_BYTES: usize = 65_536;
+    const MAX_ENTRIES: usize = 256;
+    let overhead = prefix.len() + suffix.len();
+    let mut pages = Vec::new();
+    let mut first = None;
+    let mut previous = None;
+    let mut count = 0;
+    let mut size = overhead;
+    let mut hash = Sha256::new_with_prefix(prefix);
+    for (key, value) in entries {
+        if previous.is_some_and(|prev| prev >= key) {
+            return Err(Error::InvalidIndex);
+        }
+        previous = Some(key);
+        let bytes = canonical(&encode(key, value))?;
+        if overhead + bytes.len() > MAX_BYTES {
+            return Err(Error::TooLarge);
+        }
+        if let Some(min) = first
+            && (count == MAX_ENTRIES || size + 1 + bytes.len() > MAX_BYTES)
+        {
+            pages.push((min, finish(hash, suffix)));
+            count = 0;
+            size = overhead;
+            hash = Sha256::new_with_prefix(prefix);
+        }
+        if count == 0 {
+            first = Some(key);
+        } else {
+            hash.update(b",");
+            size += 1;
+        }
+        hash.update(&bytes);
+        size += bytes.len();
+        count += 1;
+    }
+    if let Some(min) = first {
+        pages.push((min, finish(hash, suffix)));
+    }
+    Ok(pages)
+}
+
+fn finish(mut hash: Sha256, suffix: &[u8]) -> String {
+    hash.update(suffix);
+    let mut digest = String::with_capacity(64);
+    for byte in hash.finalize() {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    digest
+}

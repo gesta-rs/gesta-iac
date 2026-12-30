@@ -1,5 +1,6 @@
 //! The memory and file backends share a lock, but commit one participant transition
 //! at a time. No debit is rolled back just because the next transaction failed.
+mod journal;
 use super::{Error, Grant, Mode, Registry, State};
 use crate::{
     capacity::{
@@ -60,6 +61,7 @@ struct Work {
     debit: Option<Debit>,
     frozen: Option<Summary>,
     admitted: bool,
+    journal: journal::Journal,
 }
 
 use crate::record::transport::valid_hash as hash;
@@ -390,6 +392,7 @@ impl Ledger {
             } else if w.admitted || matches!(w.phase, Phase::Frozen | Phase::Reserved) {
                 return Err(Error::Recovery);
             }
+            w.journal.validate(stage, w, &self.claims.0)?;
             if w.phase == Phase::Reserved && !w.admitted {
                 return Err(Error::Recovery);
             }
@@ -507,6 +510,7 @@ impl Registry {
                 debit: None,
                 frozen: None,
                 admitted: false,
+                journal: journal::Journal::default(),
             };
             let reply = work.opening(g.stage);
             book.operations.insert(g.stage, work);

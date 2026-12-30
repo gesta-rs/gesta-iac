@@ -1,0 +1,487 @@
+use super::{Error, Grant, Ledger, Mode, Phase, Refusal, Registry, State, Work};
+use crate::{
+    capacity::{Dirty, FrozenPlan, Reservation},
+    dispatch::{self, Create, Error as Denied, JournalEntry, JournalWrite, Resolution, field},
+    identity::{DispatchId, ResourceId, StageId},
+    ownership::{ClaimIndex, ClaimStatus},
+    record::{JournalIndex, MAX_COUNTER, Map, Slot, transport},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Journal {
+    dirty: Option<Dirty>,
+    members: BTreeSet<ResourceId>,
+    slots: BTreeMap<DispatchId, Stored>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored {
+    entry: JournalEntry,
+    resolution: Resolution,
+    intent: String,
+    frame: String,
+    outcome_limit: u64,
+    locator_limit: u64,
+    admitted_by: Option<u64>,
+}
+
+fn version(bytes: &[u8]) -> String {
+    let mut id = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
+}
+
+impl Journal {
+    pub(super) fn validate(
+        &self,
+        stage: StageId,
+        w: &Work,
+        claims: &ClaimIndex,
+    ) -> Result<(), Error> {
+        let Some(dirty) = &self.dirty else {
+            return if self.members.is_empty() && self.slots.is_empty() {
+                Ok(())
+            } else {
+                Err(Error::Recovery)
+            };
+        };
+        if w.phase != Phase::Reserved
+            || self.members.is_empty()
+            || dirty.generation <= w.base.dirty.generation
+            || dirty.generation > MAX_COUNTER
+            || dirty.root != dispatch::dirty_root(self.members.iter().copied())?
+        {
+            return Err(Error::Recovery);
+        }
+        for resource in &self.members {
+            let c = claims.get(*resource).ok_or(Error::Recovery)?;
+            if c.stage != stage || c.operation != w.open.operation {
+                return Err(Error::Recovery);
+            }
+        }
+        for (id, slot) in &self.slots {
+            let e = &slot.entry;
+            let claim = claims.get(e.resource).ok_or(Error::Recovery)?;
+            if *id != e.dispatch
+                || e.stage != stage
+                || e.operation != w.open.operation
+                || !self.members.contains(&e.resource)
+                || claim.instance != Some(slot.resolution.instance)
+                || slot.resolution.action != "create"
+                || slot.resolution.mode != "approved"
+                || slot.admitted_by.is_some() != (claim.status != ClaimStatus::Reserved)
+            {
+                return Err(Error::Recovery);
+            }
+            let frame = transport::decode(&slot.frame).map_err(|_| Error::Recovery)?;
+            let intent = transport::decode(&slot.intent).map_err(|_| Error::Recovery)?;
+            if frame.len() as u64 != e.length
+                || !transport::matches_digest(&e.version, &Sha256::digest(&frame))
+                || !transport::matches_digest(&slot.resolution.intent, &Sha256::digest(&intent))
+            {
+                return Err(Error::Recovery);
+            }
+        }
+        Ok(())
+    }
+    fn covers(&self, id: ResourceId, generation: u64) -> Result<(), Denied> {
+        let mark = self.dirty.as_ref().ok_or(Denied::MissingDirty)?;
+        if mark.generation != generation {
+            return Err(Denied::StaleDirty);
+        }
+        if !self.members.contains(&id) {
+            return Err(Denied::MissingDirty);
+        }
+        Ok(())
+    }
+}
+
+impl Ledger {
+    fn checked(&self, g: &Grant, plan: &FrozenPlan) -> Result<&Work, Error> {
+        self.require_admission(g.stage, plan.operation())?;
+        let w = self.operations.get(&g.stage).ok_or(Error::Recovery)?;
+        w.check(g, plan.operation(), w.open.requested_capacity)?;
+        if w.frozen.as_ref() != Some(&w.summary(g.stage, plan)?) {
+            return Err(Refusal::StalePlan.into());
+        }
+        Ok(w)
+    }
+}
+
+fn check_frame(
+    c: &Create<'_>,
+    frame: &[u8],
+    reservation: Reservation,
+    predecessor: u64,
+    approved: &Map,
+) -> Result<String, Denied> {
+    let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
+    let index = JournalIndex::new(
+        c.plan.stage(),
+        c.plan.operation(),
+        step.resource,
+        c.dispatch,
+        predecessor,
+    );
+    let record = c.key.open(frame, &Slot::new("journal", step.resource, Some(&index))?)?;
+    let p = record.payload()?;
+    for (name, basis) in
+        [("type", "type"), ("action", "action"), ("prior", "prior"), ("proposed", "proposal")]
+    {
+        if field(p, name)? != field(approved, basis)? {
+            return Err(Denied::IntentMismatch);
+        }
+    }
+    let cap = field(p, "capacity")?.map()?;
+    if field(cap, "id")?.text()?.parse() != Ok(reservation.id)
+        || field(cap, "stage_bytes")?.uint()? != reservation.stage_bytes
+        || field(cap, "index_bytes")?.uint()? != reservation.index_bytes
+        || field(cap, "emergency_bytes")?.uint()? != reservation.emergency_bytes
+    {
+        return Err(Denied::Capacity);
+    }
+    if !field(p, "cleanup")?.array()?.is_empty() {
+        return Err(Denied::JournalIdentity);
+    }
+    Ok(field(p, "outcome")?.text()?.to_owned())
+}
+
+fn check_binding(s: &State, g: &Grant, c: &Create<'_>) -> Result<(), Error> {
+    if c.binding.stage() != g.stage
+        || s.resolve(g.store, c.binding.address())?.as_ref() != Some(c.binding)
+    {
+        return Err(Error::StaleBinding);
+    }
+    Ok(())
+}
+
+impl Registry {
+    /// Mark the affected initial creates before writing a pending journal. Extensions
+    /// advance the generation and keep earlier members. A stale generation cannot shrink it.
+    pub fn mark_dirty(
+        &self,
+        g: &Grant,
+        plan: &FrozenPlan,
+        expected: u64,
+        add: &[ResourceId],
+        root: &str,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Dirty, Error> {
+        self.update(false, |s| {
+            s.check_writer(g, clock())?;
+            let book = s.ledger.as_mut().ok_or(Refusal::BoundsPending)?;
+            let w = book.checked(g, plan)?;
+            let current = w.journal.dirty.as_ref().unwrap_or(&w.base.dirty);
+            if w.base.dirty.root.is_some() {
+                return Err(Denied::StaleDirty.into());
+            }
+            if add.is_empty()
+                || add.len() > 256
+                || add.windows(2).any(|pair| matches!(pair,[a,b] if a>=b))
+            {
+                return Err(Denied::InvalidIndex.into());
+            }
+            for id in add {
+                let claim = book.claims.0.get(*id).ok_or(Denied::StaleOwner)?;
+                if claim.stage != g.stage
+                    || claim.operation != plan.operation()
+                    || !plan.contains(*id)
+                {
+                    return Err(Denied::StaleOwner.into());
+                }
+            }
+            if current.generation != expected {
+                if expected.checked_add(1) == Some(current.generation)
+                    && current.root.as_deref() == Some(root)
+                    && add.iter().all(|r| w.journal.members.contains(r))
+                {
+                    return Ok(current.clone());
+                }
+                return Err(Denied::StaleDirty.into());
+            }
+            if g.mode != Mode::Active {
+                return Err(Error::RecoveryOnly);
+            }
+            if expected >= MAX_COUNTER {
+                return Err(Error::CounterExhausted);
+            }
+            let mut members = w.journal.members.clone();
+            members.extend(add);
+            let computed = dispatch::dirty_root(members.iter().copied())?;
+            if computed.as_deref() != Some(root) || computed == current.root {
+                return Err(Denied::StaleDirty.into());
+            }
+            let mark = Dirty { generation: expected + 1, root: computed };
+            let journal = &mut book.operations.get_mut(&g.stage).ok_or(Error::Recovery)?.journal;
+            journal.members = members;
+            journal.dirty = Some(mark.clone());
+            s.writer_changed = true;
+            Ok(mark)
+        })
+    }
+
+    /// Authenticate an initial create's frozen approval and journal frame. A pending
+    /// write records the resolution atomically. A late result cannot overwrite a newer one.
+    pub fn record_create(
+        &self,
+        g: &Grant,
+        c: &Create<'_>,
+        write: JournalWrite<'_>,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<JournalEntry, Error> {
+        self.update(false, |s| {
+            s.check_writer(g, clock())?;
+            check_binding(s, g, c)?;
+            let book = s.ledger.as_mut().ok_or(Refusal::BoundsPending)?;
+            let w = book.checked(g, c.plan)?;
+            let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
+            if step.action() != "create" {
+                return Err(Denied::DispatchConflict.into());
+            }
+            let old = w.journal.slots.get(&c.dispatch);
+            if old.is_none() {
+                w.journal
+                    .covers(step.resource, write.dirty_generation.ok_or(Denied::MissingDirty)?)?;
+            }
+            let claim = book.claims.0.get(step.resource).ok_or(Denied::StaleOwner)?;
+            if claim.stage != g.stage
+                || claim.operation != c.plan.operation()
+                || claim.instance != Some(step.instance)
+            {
+                return Err(Denied::StaleOwner.into());
+            }
+            let declaration = s
+                .pending
+                .get(&g.stage)
+                .and_then(|p| p.by_resource(step.resource))
+                .ok_or(Error::ReservationMismatch)?;
+            if c.predecessor.len() > 4096
+                || !transport::matches_digest(&w.base.head, &Sha256::digest(c.predecessor))
+            {
+                return Err(Refusal::StalePlan.into());
+            }
+            let head = transport::parse(c.predecessor).map_err(|_| Denied::InvalidIndex)?;
+            if head.get("stage").and_then(Value::as_str).and_then(|v| v.parse().ok())
+                != Some(g.stage)
+                || head.get("ownership_epoch").and_then(Value::as_u64)
+                    != Some(w.base.ownership_epoch)
+            {
+                return Err(Refusal::StalePlan.into());
+            }
+            let predecessor =
+                head.get("revision").and_then(Value::as_u64).ok_or(Denied::InvalidIndex)?;
+            let intent = c.plan.open_intent(c.binding, c.key, c.dispatch, c.intent)?;
+            let approved = intent.payload().map_err(Denied::from)?;
+            if field(approved, "type")?.text().map_err(Denied::from)?
+                != declaration.key().segment.token.as_str()
+            {
+                return Err(Denied::IntentMismatch.into());
+            }
+            let outcome = check_frame(c, write.frame, w.reservation()?, predecessor, approved)?;
+            let version = version(write.frame);
+            if let Some(slot) = old
+                && slot.entry.version == version
+            {
+                return Ok(slot.entry.clone());
+            }
+            if old.map(|r| r.entry.version.as_str()) != write.expected {
+                return Err(Denied::StaleJournal.into());
+            }
+            match (old.map(|r| r.entry.outcome.as_str()), outcome.as_str()) {
+                (None, "pending")
+                    if g.mode == Mode::Active && claim.status == ClaimStatus::Reserved => {}
+                (Some("pending"), "unknown" | "failed" | "observed")
+                | (Some("unknown"), "observed" | "failed")
+                    if old.is_some_and(|slot| slot.admitted_by.is_some()) => {}
+                _ => return Err(Denied::DispatchConflict.into()),
+            }
+            let limits = field(approved, "provider_bounds")?.map().map_err(Denied::from)?;
+            let outcome_limit = field(limits, "outcome_bytes")?.uint().map_err(Denied::from)?;
+            let locator_limit = field(limits, "locator_bytes")?.uint().map_err(Denied::from)?;
+            if field(field(approved, "proposal")?.map().map_err(Denied::from)?, "lookup")?
+                .bytes()
+                .map_err(Denied::from)?
+                .len() as u64
+                > locator_limit
+            {
+                return Err(Denied::Capacity.into());
+            }
+            let bounds = &w.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds;
+            let mut remaining =
+                (bounds.provider_outcomes, bounds.recovery_locators, bounds.engine_bytes);
+            for (id, r) in &w.journal.slots {
+                if *id == c.dispatch {
+                    continue;
+                }
+                if r.entry.resource == step.resource {
+                    return Err(Denied::DispatchConflict.into());
+                }
+                remaining.0 = remaining.0.checked_sub(r.outcome_limit).ok_or(Denied::Capacity)?;
+                remaining.1 = remaining.1.checked_sub(r.locator_limit).ok_or(Denied::Capacity)?;
+                remaining.2 = remaining
+                    .2
+                    .checked_sub((r.frame.len() + r.intent.len()) as u64)
+                    .ok_or(Denied::Capacity)?;
+            }
+            if outcome_limit == 0
+                || locator_limit == 0
+                || outcome_limit > remaining.0
+                || locator_limit > remaining.1
+                || write.frame.len() as u64 > outcome_limit
+            {
+                return Err(Denied::Capacity.into());
+            }
+            let intent = transport::encode(c.intent).map_err(Denied::from)?;
+            let frame = transport::encode(write.frame).map_err(Denied::from)?;
+            if (intent.len() + frame.len()) as u64 > remaining.2 {
+                return Err(Denied::Capacity.into());
+            }
+            let entry = JournalEntry {
+                stage: g.stage,
+                operation: c.plan.operation(),
+                resource: step.resource,
+                dispatch: c.dispatch,
+                predecessor,
+                outcome,
+                length: write.frame.len() as u64,
+                version,
+            };
+            let resolution = Resolution {
+                action: "create".into(),
+                instance: step.instance,
+                intent: step.version.clone(),
+                mode: "approved".into(),
+            };
+            let stored = Stored {
+                entry: entry.clone(),
+                resolution,
+                intent,
+                frame,
+                outcome_limit,
+                locator_limit,
+                admitted_by: old.and_then(|s| s.admitted_by),
+            };
+            let work = book.operations.get_mut(&g.stage).ok_or(Error::Recovery)?;
+            if entry.outcome == "unknown" {
+                book.claims.0.ambiguous(claim.request()).map_err(|_| Denied::DispatchConflict)?;
+            }
+            work.journal.slots.insert(c.dispatch, stored);
+            s.writer_changed = true;
+            Ok(entry)
+        })
+    }
+
+    /// Admit the first provider attempt once. Compare a fresh re-diff with the sealed
+    /// approval. A lost successful reply requires observation, never a second dispatch.
+    pub fn admit_create(
+        &self,
+        g: &Grant,
+        c: &Create<'_>,
+        proposed: &Map,
+        pending: &str,
+        dirty_generation: u64,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<(), Error> {
+        self.update(false, |s| {
+            s.check_writer(g, clock())?;
+            check_binding(s, g, c)?;
+            let book = s.ledger.as_mut().ok_or(Refusal::BoundsPending)?;
+            let w = book.checked(g, c.plan)?;
+            let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
+            w.journal.covers(step.resource, dirty_generation)?;
+            let stored = w.journal.slots.get(&c.dispatch).ok_or(Denied::MissingObject)?;
+            if stored.entry.version != pending {
+                return Err(Denied::StaleJournal.into());
+            }
+            if stored.entry.outcome != "pending" || stored.admitted_by.is_some() {
+                return Err(Denied::DispatchConflict.into());
+            }
+            if g.mode != Mode::Active {
+                return Err(Error::RecoveryOnly);
+            }
+            let intent = c.plan.open_intent(c.binding, c.key, c.dispatch, c.intent)?;
+            dispatch::check_intent(&intent, proposed)?;
+            for dep in field(proposed, "dependencies")?.array().map_err(Denied::from)? {
+                let id: DispatchId = dep
+                    .text()
+                    .map_err(Denied::from)?
+                    .parse()
+                    .map_err(|_| Denied::IntentMismatch)?;
+                if w.journal.slots.get(&id).is_none_or(|s| s.entry.outcome != "observed") {
+                    return Err(Denied::Blocked.into());
+                }
+            }
+            let claim = book.claims.0.get(step.resource).ok_or(Denied::StaleOwner)?.request();
+            let slot = book
+                .operations
+                .get_mut(&g.stage)
+                .and_then(|w| w.journal.slots.get_mut(&c.dispatch))
+                .ok_or(Error::Recovery)?;
+            book.claims.0.dispatch(claim).map_err(|_| Denied::DispatchConflict)?;
+            slot.admitted_by = Some(g.writer_generation);
+            s.writer_changed = true;
+            Ok(())
+        })
+    }
+
+    /// Recover the original approval and current journal from one snapshot. This read
+    /// does not authorize a provider retry. Open both records in their trusted slots.
+    pub fn read_dispatch(
+        &self,
+        g: &Grant,
+        plan: &FrozenPlan,
+        id: DispatchId,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<dispatch::Snapshot, Error> {
+        self.read(|s| {
+            s.check_writer(g, clock())?;
+            let w = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?.checked(g, plan)?;
+            let stored = w.journal.slots.get(&id).ok_or(Denied::MissingObject)?;
+            let step = plan.dispatch(id).ok_or(Denied::MissingObject)?;
+            if step.version != stored.resolution.intent
+                || step.resource != stored.entry.resource
+                || step.instance != stored.resolution.instance
+            {
+                return Err(Error::Recovery);
+            }
+            Ok(dispatch::Snapshot {
+                entry: stored.entry.clone(),
+                intent: transport::decode(&stored.intent).map_err(Denied::from)?,
+                frame: transport::decode(&stored.frame).map_err(Denied::from)?,
+                admitted: stored.admitted_by.is_some(),
+            })
+        })
+    }
+
+    /// Read the current roots without exposing a sealed payload or granting authority.
+    pub fn dispatch_roots(
+        &self,
+        g: &Grant,
+        plan: &FrozenPlan,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<dispatch::Roots, Error> {
+        self.read(|s| {
+            s.check_writer(g, clock())?;
+            let w = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?.checked(g, plan)?;
+            let slots = &w.journal.slots;
+            Ok(dispatch::Roots {
+                dirty: w.journal.dirty.as_ref().unwrap_or(&w.base.dirty).clone(),
+                journal_root: dispatch::journal_root(slots.values().map(|s| &s.entry))?,
+                resolution_root: dispatch::resolution_root(
+                    slots.iter().map(|(&id, s)| (id, &s.resolution)),
+                )?,
+            })
+        })
+    }
+}
+use serde_json::Value;

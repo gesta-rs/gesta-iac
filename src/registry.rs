@@ -97,6 +97,8 @@ pub enum Error {
     Reserved,
     #[error("duplicate_instance")]
     DuplicateInstance,
+    #[error(transparent)]
+    Dispatch(#[from] crate::dispatch::Error),
 }
 
 /// One conditional bootstrap. Retry with the original request and candidates.

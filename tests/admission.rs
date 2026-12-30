@@ -147,6 +147,126 @@ fn admission() -> Admission {
 }
 
 #[test]
+fn create_journal_is_durable_but_not_a_replayable_dispatch_permit() {
+    use gesta_iac::{
+        dispatch::{Create, Error as D, JournalWrite},
+        record::{RecordKey, transport::decode},
+        seal::Key,
+    };
+    both(QUOTA, |a, b, g| {
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        charge(a, b, &g, "reserve-capacity");
+        let plan = plan(&g, "first-freeze");
+        call(a, &g, Step::Freeze(&plan)).unwrap();
+        call(b, &g, Step::Admit).unwrap();
+        call(a, &g, Step::ConfirmBounds(&admission())).unwrap();
+        let r = row();
+        b.reserve_declaration(&g, r.clone(), || 3000).unwrap();
+        a.reserve_owner(&g, &r, &plan, || 3000).unwrap();
+        let fixture: Value =
+            serde_json::from_str(include_str!("fixtures/m32-1/v9/versions.json")).unwrap();
+        let intent_id = OBJECTS[plan.root().unwrap()]["entries"][0]["value"]["intent"]["version"]
+            .as_str()
+            .unwrap();
+        let intent = decode(fixture[intent_id].as_str().unwrap()).unwrap();
+        let key = Key::parse("ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8").unwrap();
+        let key = RecordKey::new(binding.stack(), g.stage, "test-1", &key).unwrap();
+        let c = Create {
+            binding: &binding,
+            plan: &plan,
+            key: &key,
+            dispatch: from_value(body("record-create")["dispatch"].clone()).unwrap(),
+            predecessor: &canonical(&OBJECTS[&base().head]).unwrap(),
+            intent: &intent,
+        };
+        let bytes = |name| decode(body(name)["record"].as_str().unwrap()).unwrap();
+        let pending = bytes("record-create");
+        let start = || JournalWrite { frame: &pending, expected: None, dirty_generation: Some(1) };
+        let now = || 3000;
+        assert_eq!(a.record_create(&g, &c, start(), now), Err(D::MissingDirty.into()));
+        let mark = body("first-mark");
+        let root = mark["root"].as_str().unwrap();
+        assert_eq!(
+            a.mark_dirty(&g, &plan, 0, &[r.resource()], &base().head, now),
+            Err(D::StaleDirty.into())
+        );
+        let dirty = a.mark_dirty(&g, &plan, 0, &[r.resource()], root, now).unwrap();
+        assert_eq!(b.mark_dirty(&g, &plan, 0, &[r.resource()], root, now).unwrap(), dirty);
+        assert_eq!(dirty.generation, 1);
+        assert_eq!(
+            b.record_create(&g, &Create { intent: &pending, ..c }, start(), now),
+            Err(D::IntentMismatch.into())
+        );
+        assert!(a.record_create(&g, &c, JournalWrite { frame: &intent, ..start() }, now).is_err());
+        assert_eq!(b.dispatch_roots(&g, &plan, now).unwrap().journal_root, None);
+        let first = a.record_create(&g, &c, start(), now).unwrap();
+        assert_eq!(first.version, ok("record-create")["version"]);
+        assert_eq!(b.record_create(&g, &c, start(), now).unwrap(), first);
+        let roots = b.dispatch_roots(&g, &plan, now).unwrap();
+        assert_eq!(
+            roots.journal_root.as_deref(),
+            Some("a7bb69b05b79c72089a7586b1b0096286022ffe8e41975ec0a0326276c6fc0f7")
+        );
+        assert_eq!(
+            roots.resolution_root.unwrap(),
+            body("first-checkpoint")["checkpoint"]["resolution_root"]
+        );
+        let proposed = plan.open_intent(&binding, &key, c.dispatch, &intent).unwrap();
+        let proposed = proposed.payload().unwrap();
+        assert_eq!(
+            b.admit_create(&g, &c, proposed, &first.version, 0, now),
+            Err(D::StaleDirty.into())
+        );
+        assert_eq!(
+            a.admit_create(&g, &c, proposed, &base().head, 1, now),
+            Err(D::StaleJournal.into())
+        );
+        let unknown = bytes("record-create-unknown");
+        let uncertain = || JournalWrite {
+            frame: &unknown,
+            expected: Some(&first.version),
+            dirty_generation: None,
+        };
+        assert_eq!(a.record_create(&g, &c, uncertain(), now), Err(D::DispatchConflict.into()));
+        b.admit_create(&g, &c, proposed, &first.version, 1, now).unwrap();
+        assert_eq!(
+            a.admit_create(&g, &c, proposed, &first.version, 1, now),
+            Err(D::DispatchConflict.into())
+        );
+        let ambiguous = a.record_create(&g, &c, uncertain(), now).unwrap();
+        assert_eq!(ambiguous.version, ok("record-create-unknown")["version"]);
+        assert_eq!(b.record_create(&g, &c, start(), now), Err(D::StaleJournal.into()));
+        let successor =
+            b.acquire(g.stage, from_value(body("takeover")).unwrap(), || g.expires_ms).unwrap();
+        let later = || g.expires_ms;
+        let snapshot = b.read_dispatch(&successor, &plan, c.dispatch, later).unwrap();
+        assert!(snapshot.admitted);
+        assert_eq!(snapshot.entry, ambiguous);
+        assert_eq!(snapshot.intent, intent);
+        assert_eq!(snapshot.frame, unknown);
+        assert!(a.admit_create(&g, &c, proposed, &first.version, 1, later).is_err());
+        assert!(b.admit_create(&successor, &c, proposed, &ambiguous.version, 1, later).is_err());
+        let observed = bytes("record-create-recovered");
+        let recover = || JournalWrite {
+            frame: &observed,
+            expected: Some(&ambiguous.version),
+            dirty_generation: None,
+        };
+        let result = a.record_create(&successor, &c, recover(), later).unwrap();
+        assert_eq!(result.version, ok("record-create-recovered")["version"]);
+        assert_eq!(b.record_create(&successor, &c, recover(), later).unwrap(), result);
+        assert_eq!(
+            a.record_create(&successor, &c, uncertain(), later),
+            Err(D::StaleJournal.into())
+        );
+        assert_eq!(
+            b.dispatch_roots(&successor, &plan, later).unwrap().journal_root.unwrap(),
+            body("first-checkpoint")["checkpoint"]["journal_root"]
+        );
+    });
+}
+
+#[test]
 fn confirmed_bounds_and_the_exact_stage_row_precede_owner_reservation() {
     both(QUOTA, |a, b, g| {
         charge(a, b, &g, "reserve-capacity");

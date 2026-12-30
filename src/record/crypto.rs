@@ -129,6 +129,10 @@ impl<'a> RecordKey<'a> {
         Ok(Self { stack, stage, dek, key })
     }
 
+    pub(crate) fn bound_to(&self, stack: StackId, stage: StageId) -> bool {
+        self.stack == stack && self.stage == stage
+    }
+
     /// Canonical associated data for key wrapping, distinct from record encryption.
     pub fn wrapping_context(stack: StackId, stage: StageId, dek: &str) -> Result<Vec<u8>> {
         check_dek(dek)?;

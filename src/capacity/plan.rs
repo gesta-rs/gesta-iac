@@ -15,12 +15,20 @@ pub struct FrozenPlan {
     root: Option<String>,
     resources: BTreeSet<ResourceId>,
     creates: BTreeSet<(ResourceId, InstanceId)>,
+    dispatches: Vec<Dispatch>,
 }
 
 impl FrozenPlan {
     /// A null root denotes no dispatches, never a missing page.
     pub fn empty(stage: StageId, operation: OperationId) -> Self {
-        Self { stage, operation, root: None, resources: BTreeSet::new(), creates: BTreeSet::new() }
+        Self {
+            stage,
+            operation,
+            root: None,
+            resources: BTreeSet::new(),
+            creates: BTreeSet::new(),
+            dispatches: Vec::new(),
+        }
     }
 
     /// `read` must resolve only plan pages admitted for this stage and operation.
@@ -35,7 +43,8 @@ impl FrozenPlan {
         index.check_prerequisites()?;
         let mut plan = Self::empty(stage, operation);
         plan.root = Some(root.to_owned());
-        for dispatch in index.dispatches {
+        plan.dispatches = index.dispatches;
+        for dispatch in &plan.dispatches {
             plan.resources.insert(dispatch.resource);
             if matches!(
                 dispatch.action,
@@ -45,6 +54,11 @@ impl FrozenPlan {
             }
         }
         Ok(plan)
+    }
+
+    pub(crate) fn dispatch(&self, id: DispatchId) -> Option<&Dispatch> {
+        let index = self.dispatches.binary_search_by_key(&id, |d| d.key).ok()?;
+        self.dispatches.get(index)
     }
 
     pub fn stage(&self) -> StageId {
@@ -79,7 +93,7 @@ struct Index {
     dispatches: Vec<Dispatch>,
 }
 
-#[derive(PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Action {
     Create,
@@ -92,12 +106,30 @@ enum Action {
     CreateReplacement,
 }
 
-struct Dispatch {
+#[derive(Debug)]
+pub(crate) struct Dispatch {
     key: DispatchId,
     action: Action,
-    instance: InstanceId,
-    resource: ResourceId,
-    requires: Option<DispatchId>,
+    pub(crate) instance: InstanceId,
+    pub(crate) resource: ResourceId,
+    pub(crate) requires: Option<DispatchId>,
+    pub(crate) length: usize,
+    pub(crate) version: String,
+}
+
+impl Dispatch {
+    pub(crate) fn action(&self) -> &'static str {
+        match self.action {
+            Action::Create => "create",
+            Action::Update => "update",
+            Action::Delete => "delete",
+            Action::Cleanup => "cleanup",
+            Action::Retain => "retain",
+            Action::ReplaceCreateFirst => "replace_create_first",
+            Action::ReplaceDeleteFirst => "replace_delete_first",
+            Action::CreateReplacement => "create_replacement",
+        }
+    }
 }
 
 use crate::record::transport::valid_hash as digest;
@@ -132,6 +164,8 @@ impl Dispatch {
         }
         Ok(Self {
             key: id(key)?,
+            length: length.as_u64().ok_or(Error::InvalidPlan)? as usize,
+            version: version.as_str().ok_or(Error::InvalidPlan)?.to_owned(),
             action: serde::Deserialize::deserialize(action).map_err(|_| Error::InvalidPlan)?,
             instance: id(instance)?,
             resource: id(resource)?,

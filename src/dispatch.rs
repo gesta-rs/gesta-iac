@@ -1,0 +1,144 @@
+//! Dispatch preparation. A public plan proves membership, not consent. Authenticate
+//! the exact sealed approval before comparing a provider's proposed action.
+mod approval;
+mod index;
+use crate::{
+    capacity::FrozenPlan,
+    identity::{DispatchId, StageBinding},
+    record::{Map, Record, RecordKey, Slot, transport},
+};
+pub use approval::*;
+pub use index::*;
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum Error {
+    #[error(transparent)]
+    Record(#[from] crate::record::Error),
+    #[error("plan_ceiling")]
+    PlanCeiling,
+    #[error("destructive_detail")]
+    DestructiveDetail,
+    #[error("scope_changed")]
+    ScopeChanged,
+    #[error("proposal_changed")]
+    ProposalChanged,
+    #[error("foreign_owner")]
+    ForeignOwner,
+    #[error("stale_owner")]
+    StaleOwner,
+    #[error("replacement_order")]
+    ReplacementOrder,
+    #[error("intent_mismatch")]
+    IntentMismatch,
+    #[error("missing_object")]
+    MissingObject,
+    #[error("stale_journal")]
+    StaleJournal,
+    #[error("journal_identity")]
+    JournalIdentity,
+    #[error("dispatch_conflict")]
+    DispatchConflict,
+    #[error("stale_dirty")]
+    StaleDirty,
+    #[error("missing_dirty")]
+    MissingDirty,
+    #[error("blocked")]
+    Blocked,
+    #[error("too_large")]
+    TooLarge,
+    #[error("invalid_index")]
+    InvalidIndex,
+    #[error("wrong_operation")]
+    WrongOperation,
+    #[error("wrong_stage")]
+    WrongStage,
+    #[error("capacity")]
+    Capacity,
+}
+
+pub(crate) fn field<'a>(m: &'a Map, name: &str) -> Result<&'a crate::record::Value, Error> {
+    m.get(name).ok_or(Error::IntentMismatch)
+}
+
+impl FrozenPlan {
+    /// Open the exact frame committed by this dispatch. The key and binding come from
+    /// trusted stage selection. An authenticated record in a different slot is not consent.
+    pub fn open_intent(
+        &self,
+        binding: &StageBinding,
+        key: &RecordKey<'_>,
+        dispatch: DispatchId,
+        frame: &[u8],
+    ) -> Result<Record, Error> {
+        if binding.stage() != self.stage() || !key.bound_to(binding.stack(), self.stage()) {
+            return Err(Error::WrongStage);
+        }
+        let step = self.dispatch(dispatch).ok_or(Error::MissingObject)?;
+        if frame.len() != step.length
+            || !transport::matches_digest(&step.version, &Sha256::digest(frame))
+        {
+            return Err(Error::IntentMismatch);
+        }
+        let record = key.open(frame, &Slot::new("approved_intent", step.resource, None)?)?;
+        let p = record.payload()?;
+        if field(p, "operation")?.text()?.parse() != Ok(self.operation())
+            || field(p, "dispatch")?.text()?.parse() != Ok(dispatch)
+            || field(p, "instance")?.text()?.parse() != Ok(step.instance)
+            || field(p, "action")?.text()? != step.action()
+        {
+            return Err(Error::IntentMismatch);
+        }
+        let dependencies = field(p, "dependencies")?.array()?;
+        if let Some(id) = step.requires
+            && !dependencies.iter().any(|v| v.text().is_ok_and(|v| v.parse() == Ok(id)))
+        {
+            return Err(Error::IntentMismatch);
+        }
+        for dependency in dependencies {
+            if self
+                .dispatch(dependency.text()?.parse().map_err(|_| Error::IntentMismatch)?)
+                .is_none()
+            {
+                return Err(Error::IntentMismatch);
+            }
+        }
+        Ok(record)
+    }
+}
+
+/// Sealed recovery evidence, not a permit to repeat the call.
+pub struct Snapshot {
+    pub entry: JournalEntry,
+    pub intent: Vec<u8>,
+    pub frame: Vec<u8>,
+    pub admitted: bool,
+}
+
+/// Current commitments for a single operation. None denotes an empty index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Roots {
+    pub dirty: crate::capacity::Dirty,
+    pub journal_root: Option<String>,
+    pub resolution_root: Option<String>,
+}
+
+/// Trusted inputs for one create. The predecessor is the canonical published head,
+/// not a revision supplied by the caller of a public mutation route.
+pub struct Create<'a> {
+    pub binding: &'a StageBinding,
+    pub plan: &'a FrozenPlan,
+    pub key: &'a RecordKey<'a>,
+    pub dispatch: DispatchId,
+    pub predecessor: &'a [u8],
+    pub intent: &'a [u8],
+}
+
+/// A conditional write to a dispatch slot. Only a first pending record requires
+/// current dirty coverage. A later observation still has to match the prior version.
+pub struct JournalWrite<'a> {
+    pub frame: &'a [u8],
+    pub expected: Option<&'a str>,
+    pub dirty_generation: Option<u64>,
+}
