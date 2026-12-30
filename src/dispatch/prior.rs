@@ -269,7 +269,7 @@ pub(crate) fn read_path<K: Copy + Ord + FromStr>(
     root: &Value,
     target: K,
     mut read: impl FnMut(&str) -> Result<Vec<u8>, Error>,
-    pages: &mut Vec<Vec<u8>>,
+    mut pages: Option<&mut Vec<Vec<u8>>>,
 ) -> Result<Value, Error> {
     let mut selected = None;
     walk(
@@ -282,7 +282,9 @@ pub(crate) fn read_path<K: Copy + Ord + FromStr>(
                 return Err(Error::InvalidIndex);
             }
             let page = transport::parse(&bytes)?;
-            pages.push(bytes);
+            if let Some(pages) = &mut pages {
+                pages.push(bytes);
+            }
             Ok(page)
         },
         root,

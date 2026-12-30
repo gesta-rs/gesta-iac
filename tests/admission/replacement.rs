@@ -466,7 +466,61 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
                 assert!(copy["attrs"].bytes().unwrap() == br#"{"name":"archive"}"#);
             }
         }
+        let reader = fresh.then(|| {
+            let snapshot = a.current_base(&binding).unwrap();
+            let mut stale = snapshot.clone();
+            stale.dirty.generation += 1;
+            assert_eq!(b.pin_resources(&binding, &stale, || now), Err(Error::Restart));
+            let pin = a.pin_resources(&binding, &snapshot, || now).unwrap();
+            assert_eq!(pin.dirty, snapshot.dirty);
+            let old = b.pinned_resource(&binding, &pin, row().resource(), || now).unwrap();
+            assert_eq!(old, first.prior.resource);
+            (pin, old)
+        });
         prepare::check(a, b, &g, name, &binding, &key, &plan);
+        if let Some((pin, old)) = reader {
+            let before = || pin.expires_ms - 1;
+            let expired = || pin.expires_ms;
+            assert_eq!(a.begin_reclamation(&binding, before), Ok(None));
+            assert_eq!(
+                b.pinned_resource(&binding, &pin, row().resource(), before),
+                Ok(old.clone())
+            );
+            let current = a.current_base(&binding).unwrap();
+            let live = b.pin_resources(&binding, &current, before).unwrap();
+            let new = a.pinned_resource(&binding, &live, row().resource(), before).unwrap();
+            assert_ne!(new, old);
+            assert_eq!(
+                b.pinned_resource(&binding, &pin, row().resource(), expired),
+                Err(Error::Restart)
+            );
+            let ticket = a.begin_reclamation(&binding, expired).unwrap().unwrap();
+            assert_eq!(ticket.parent, pin.head);
+            assert_eq!(b.acknowledge_reclamation(&binding, &ticket), Err(Error::AckMismatch));
+            let mut wrong = ticket.clone();
+            wrong.edge = live.head.clone();
+            assert_eq!(a.release_edge(&binding, &wrong), Err(Error::AckMismatch));
+            let effect = b.release_edge(&binding, &ticket).unwrap();
+            assert_eq!(effect.remaining, 0);
+            assert_eq!(a.begin_reclamation(&binding, expired), Ok(Some(ticket.clone())));
+            assert_eq!(a.release_edge(&binding, &ticket), Ok(effect));
+            b.acknowledge_reclamation(&binding, &ticket).unwrap();
+            for _ in 0..16 {
+                let Some(next) = b.begin_reclamation(&binding, expired).unwrap() else {
+                    break;
+                };
+                assert_eq!(a.release_edge(&binding, &ticket), Err(Error::AckMismatch));
+                a.release_edge(&binding, &next).unwrap();
+                b.acknowledge_reclamation(&binding, &next).unwrap();
+            }
+            assert_eq!(a.begin_reclamation(&binding, expired), Ok(None));
+            assert_eq!(b.pinned_resource(&binding, &live, row().resource(), expired), Ok(new));
+            b.unpin_resources(&binding, live.id, expired).unwrap();
+            assert_eq!(
+                a.pinned_resource(&binding, &live, row().resource(), expired),
+                Err(Error::Restart)
+            );
+        }
     });
 }
 

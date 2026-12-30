@@ -23,6 +23,7 @@ pub(in crate::registry::capacity) struct Published {
     pub(super) base: Base,
     pub(super) head: Value,
     pub(super) objects: BTreeMap<String, String>,
+    pub(super) retention: super::retention::Retention,
     declarations: BTreeMap<ResourceId, Row>,
     owners: BTreeMap<ResourceId, Owner>,
     completed: BTreeMap<OperationId, Completed>,
@@ -100,6 +101,7 @@ impl Ledger {
                     return Err(Error::Recovery);
                 }
             }
+            p.retention.validate(p, stage)?;
             for (id, bytes) in &p.objects {
                 if version(&transport::decode(bytes).map_err(|_| Error::Recovery)?) != *id {
                     return Err(Error::Recovery);
@@ -179,15 +181,20 @@ impl Ledger {
         }
         let operation = w.open.operation;
         let capacity = w.open.requested_capacity;
+        let added = super::retention::Additions::plan(self.published.get(&stage), p)?;
         let mut p = self
             .operations
             .remove(&stage)
             .and_then(|w| w.journal.prepared)
             .ok_or(Error::Recovery)?;
         let prior = self.published.remove(&stage);
-        let (mut objects, mut declarations, mut owners, mut completed) =
-            prior.map(|p| (p.objects, p.declarations, p.owners, p.completed)).unwrap_or_default();
-        objects.append(&mut p.pins);
+        let (mut objects, mut declarations, mut owners, mut completed, mut retention) = prior
+            .map(|mut p| {
+                p.retention.retire(p.base.head, p.head);
+                (p.objects, p.declarations, p.owners, p.completed, p.retention)
+            })
+            .unwrap_or_default();
+        added.install(&mut retention, &mut objects, p.pins);
         owners.append(&mut p.prior_owners);
         if let Some(rows) = changes {
             for (&id, owner) in rows {
@@ -210,7 +217,7 @@ impl Ledger {
         completed.insert(operation, Completed { capacity, receipt });
         self.published.insert(
             stage,
-            Published { base, head: p.head, objects, declarations, owners, completed },
+            Published { base, head: p.head, objects, declarations, owners, completed, retention },
         );
         self.decisions.remove(&stage);
         self.publications.remove(&stage);

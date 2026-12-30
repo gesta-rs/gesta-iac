@@ -5,6 +5,8 @@
 mod capacity;
 mod grant;
 mod local;
+mod retention;
+pub use retention::{EdgeRelease, ReadPin, ReleaseTicket};
 mod stage;
 mod state;
 mod writer;

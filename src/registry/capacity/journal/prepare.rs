@@ -19,6 +19,7 @@ mod install;
 mod inventory;
 mod reach;
 mod recovery;
+mod retention;
 pub(super) use inventory::Inventory;
 
 #[derive(Serialize, Deserialize)]

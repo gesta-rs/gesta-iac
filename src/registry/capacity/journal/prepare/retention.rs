@@ -1,0 +1,278 @@
+use super::{
+    Denied, Error, MAX_COUNTER, Prepared, Published, Refusal, Registry, Value, counter, digest,
+    dispatch, hash, transport,
+};
+use crate::{
+    identity::{PinId, ResourceId, StageBinding, StageId, TicketId},
+    registry::{EdgeRelease, ReadPin, ReleaseTicket, State},
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+mod reader;
+#[cfg(test)]
+mod tests;
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Retention {
+    nodes: BTreeMap<String, Node>,
+    pins: BTreeMap<PinId, ReadPin>,
+    historical: BTreeMap<String, Value>,
+    queue: VecDeque<(String, String)>,
+    ticket: Option<(ReleaseTicket, Option<EdgeRelease>)>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Node {
+    page: bool,
+    references: u64,
+}
+
+fn roots(head: &Value) -> impl Iterator<Item = &str> {
+    ["resources", "ownership", "evidence", "availability"]
+        .into_iter()
+        .filter_map(move |k| head.get("roots")?.get(k)?.as_str())
+}
+
+fn children(node: &Node, encoded: Option<&String>) -> Result<Vec<(String, bool)>, Error> {
+    // An unchanged subtree of an externally supplied predecessor may still be opaque.
+    let Some(encoded) = encoded.filter(|_| node.page) else { return Ok(Vec::new()) };
+    let page = transport::parse(&transport::decode(encoded).map_err(Denied::from)?)
+        .map_err(Denied::from)?;
+    let mut result = Vec::new();
+    match page.get("kind").and_then(Value::as_str) {
+        Some("branch") => {
+            for child in page.get("children").and_then(Value::as_array).ok_or(Error::Recovery)? {
+                result.push((digest(child, "page")?.to_owned(), true));
+            }
+        }
+        Some("leaf") => {
+            for row in page.get("entries").and_then(Value::as_array).ok_or(Error::Recovery)? {
+                let value = row.get("value").ok_or(Error::Recovery)?;
+                if value.get("version").is_some() {
+                    result.push((digest(value, "version")?.to_owned(), false));
+                }
+            }
+        }
+        _ => return Err(Error::Recovery),
+    }
+    Ok(result)
+}
+
+// Compute the fallible part before taking the operation out of the memory ledger.
+pub(super) struct Additions(BTreeMap<String, Node>);
+impl Additions {
+    pub(super) fn plan(prior: Option<&Published>, candidate: &Prepared) -> Result<Self, Error> {
+        Self::build(prior.map(|p| (&p.retention, &p.objects)), &candidate.head, &candidate.pins)
+    }
+    fn build(
+        prior: Option<(&Retention, &BTreeMap<String, String>)>,
+        head: &Value,
+        pins: &BTreeMap<String, String>,
+    ) -> Result<Self, Error> {
+        let mut added = BTreeMap::<String, Node>::new();
+        let mut pending: Vec<_> = roots(head).map(|id| (id.to_owned(), true)).collect();
+        while let Some((id, page)) = pending.pop() {
+            let old = prior.and_then(|(r, _)| r.nodes.get(&id));
+            let first = !added.contains_key(&id);
+            let node = added
+                .entry(id.clone())
+                .or_insert_with(|| Node { page, references: old.map_or(0, |n| n.references) });
+            if page != node.page
+                || old.is_some_and(|n| n.page != page)
+                || node.references >= MAX_COUNTER
+            {
+                return Err(Error::Recovery);
+            }
+            node.references += 1;
+            if !first || prior.is_some_and(|(_, objects)| objects.contains_key(&id)) {
+                continue;
+            }
+            pending.extend(children(node, pins.get(&id))?);
+        }
+        Ok(Self(added))
+    }
+    pub(super) fn install(
+        self,
+        r: &mut Retention,
+        objects: &mut BTreeMap<String, String>,
+        mut pins: BTreeMap<String, String>,
+    ) {
+        for (id, node) in self.0 {
+            if !objects.contains_key(&id)
+                && let Some(payload) = pins.remove(&id)
+            {
+                objects.insert(id.clone(), payload);
+            }
+            r.nodes.insert(id, node);
+        }
+    }
+}
+
+impl Retention {
+    pub(super) fn retire(&mut self, id: String, head: Value) {
+        if self.pins.values().any(|pin| pin.head == id) {
+            self.historical.insert(id, head);
+        } else {
+            self.enqueue(&id, &head);
+        }
+    }
+    fn enqueue(&mut self, id: &str, head: &Value) {
+        self.queue.extend(roots(head).map(|child| (id.to_owned(), child.to_owned())));
+    }
+    fn prune(&mut self, now: u64) {
+        self.pins.retain(|_, p| p.expires_ms > now);
+        self.historical.retain(|id, head| {
+            if self.pins.values().any(|p| &p.head == id) {
+                return true;
+            }
+            self.queue.extend(roots(head).map(|child| (id.clone(), child.to_owned())));
+            false
+        });
+    }
+    pub(super) fn validate(&self, p: &Published, stage: StageId) -> Result<(), Error> {
+        let mut incoming = BTreeMap::<String, u64>::new();
+        for (id, head) in &self.historical {
+            if hash(head)? != *id || !self.pins.values().any(|pin| pin.head == *id) {
+                return Err(Error::Recovery);
+            }
+        }
+        for (id, pin) in &self.pins {
+            if pin.id != *id
+                || pin.stage != stage
+                || (pin.head != p.base.head && !self.historical.contains_key(&pin.head))
+            {
+                return Err(Error::Recovery);
+            }
+        }
+        for id in std::iter::once(&p.head)
+            .chain(self.historical.values())
+            .flat_map(roots)
+            .chain(self.queue.iter().map(|(_, id)| id.as_str()))
+        {
+            *incoming.entry(id.to_owned()).or_default() += 1;
+        }
+        for (id, node) in &self.nodes {
+            for (child, page) in children(node, p.objects.get(id))? {
+                if self.nodes.get(&child).is_none_or(|n| n.page != page) {
+                    return Err(Error::Recovery);
+                }
+                *incoming.entry(child).or_default() += 1;
+            }
+        }
+        if incoming.len() != self.nodes.len()
+            || self.nodes.iter().any(|(k, n)| incoming.get(k) != Some(&n.references))
+            || p.objects.keys().any(|id| !self.nodes.contains_key(id))
+            || self.pins.len() > 64
+        {
+            return Err(Error::Recovery);
+        }
+        Ok(())
+    }
+    fn begin(&mut self, stage: StageId, now: u64) -> Result<Option<ReleaseTicket>, Error> {
+        if let Some((ticket, _)) = &self.ticket {
+            return Ok(Some(ticket.clone()));
+        }
+        self.prune(now);
+        let Some((parent, edge)) = self.queue.front() else { return Ok(None) };
+        let ticket = ReleaseTicket {
+            id: TicketId::candidate().map_err(|_| Error::Io)?,
+            stage,
+            parent: parent.clone(),
+            edge: edge.clone(),
+        };
+        self.ticket = Some((ticket.clone(), None));
+        Ok(Some(ticket))
+    }
+    fn apply(
+        &mut self,
+        objects: &mut BTreeMap<String, String>,
+        request: &ReleaseTicket,
+    ) -> Result<EdgeRelease, Error> {
+        let (_, receipt) =
+            self.ticket.as_mut().filter(|(t, _)| t == request).ok_or(Error::AckMismatch)?;
+        if let Some(effect) = receipt {
+            return Ok(effect.clone());
+        }
+        let (parent, id) = self.queue.front().ok_or(Error::Recovery)?;
+        if parent != &request.parent || id != &request.edge {
+            return Err(Error::Recovery);
+        }
+        let node = self.nodes.get_mut(id).ok_or(Error::Recovery)?;
+        let remaining = node.references.checked_sub(1).ok_or(Error::Recovery)?;
+        let enqueue = if remaining == 0 {
+            let outgoing = children(node, objects.get(id))?;
+            objects.remove(id);
+            self.nodes.remove(id);
+            let id = id.clone();
+            self.queue.extend(outgoing.into_iter().map(|(edge, _)| (id.clone(), edge)));
+            Some(id)
+        } else {
+            node.references = remaining;
+            None
+        };
+        self.queue.pop_front();
+        let effect = EdgeRelease { remaining, enqueue };
+        *receipt = Some(effect.clone());
+        Ok(effect)
+    }
+}
+
+fn published<'a>(s: &'a mut State, binding: &StageBinding) -> Result<&'a mut Published, Error> {
+    if s.resolve(binding.store(), binding.address())?.as_ref() != Some(binding) {
+        return Err(Error::StaleBinding);
+    }
+    s.ledger.as_mut().and_then(|b| b.published.get_mut(&binding.stage())).ok_or(Error::Incomplete)
+}
+
+impl Registry {
+    /// Journal one release before decrementing. A restart returns the same ticket,
+    /// even after a successful decrement whose reply was lost. None means no work is ready.
+    pub fn begin_reclamation(
+        &self,
+        binding: &StageBinding,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Option<ReleaseTicket>, Error> {
+        self.update(false, |s| {
+            let r = &mut published(s, binding)?.retention;
+            let new = r.ticket.is_none();
+            let count = r.pins.len();
+            let result = r.begin(binding.stage(), clock())?;
+            s.writer_changed = new && (result.is_some() || r.pins.len() != count);
+            Ok(result)
+        })
+    }
+    /// Release exactly one parent edge and queue its children on the last reference.
+    /// The effect remains replayable until explicitly acknowledged.
+    pub fn release_edge(
+        &self,
+        binding: &StageBinding,
+        ticket: &ReleaseTicket,
+    ) -> Result<EdgeRelease, Error> {
+        self.update(false, |s| {
+            let p = published(s, binding)?;
+            let changed = matches!(p.retention.ticket, Some((_, None)));
+            let effect = p.retention.apply(&mut p.objects, ticket)?;
+            s.writer_changed = changed;
+            Ok(effect)
+        })
+    }
+    /// Forget an applied ticket. After a lost reply, resume with `begin_reclamation`.
+    pub fn acknowledge_reclamation(
+        &self,
+        binding: &StageBinding,
+        ticket: &ReleaseTicket,
+    ) -> Result<(), Error> {
+        self.update(false, |s| {
+            let r = &mut published(s, binding)?.retention;
+            match &r.ticket {
+                Some((t, Some(_))) if t == ticket => r.ticket = None,
+                None => return Ok(()),
+                _ => return Err(Error::AckMismatch),
+            }
+            s.writer_changed = true;
+            Ok(())
+        })
+    }
+}

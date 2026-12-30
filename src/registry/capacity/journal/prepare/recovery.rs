@@ -7,11 +7,11 @@ use crate::{
 };
 
 impl Published {
-    fn object(&self, id: &str) -> Result<Vec<u8>, Denied> {
+    pub(super) fn object(&self, id: &str) -> Result<Vec<u8>, Denied> {
         let encoded = self.objects.get(id).ok_or(Denied::MissingObject)?;
         Ok(transport::decode(encoded)?)
     }
-    fn frame(&self, entry: &Value) -> Result<Vec<u8>, Denied> {
+    pub(super) fn frame(&self, entry: &Value) -> Result<Vec<u8>, Denied> {
         let size = counter(entry, "length")?;
         if !(1..=MAX_FRAME as u64).contains(&size) {
             return Err(Denied::InvalidIndex);
@@ -104,10 +104,10 @@ impl Registry {
                 root("resources")?,
                 step.resource,
                 read,
-                &mut pages,
+                Some(&mut pages),
             )?)?;
             let generation =
-                dispatch::read_path(root("ownership")?, step.resource, read, &mut pages)?;
+                dispatch::read_path(root("ownership")?, step.resource, read, Some(&mut pages))?;
             if generation.as_u64() != Some(owner.generation()) {
                 return Err(Denied::StaleOwner.into());
             }
@@ -115,7 +115,7 @@ impl Registry {
                 root("evidence")?,
                 evidence_id,
                 read,
-                &mut pages,
+                Some(&mut pages),
             )?)?;
             Ok(RecoveredExisting {
                 intent,

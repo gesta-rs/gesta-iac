@@ -213,41 +213,46 @@ impl Registry {
     /// release. Recheck the sample before returning a current read. A closed gate
     /// refuses new samples without invalidating historical pins or recovery reads.
     pub fn current_base(&self, binding: &StageBinding) -> Result<Base, Error> {
-        self.read(|s| {
-            if s.resolve(binding.store(), binding.address())?.as_ref() != Some(binding) {
-                return Err(Error::StaleBinding);
-            }
-            let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
-            let stage = binding.stage();
-            let Some(w) = book.operations.get(&stage) else {
-                return book
-                    .published
-                    .get(&stage)
-                    .map(|p| p.base.clone())
-                    .ok_or(Refusal::BoundsPending.into());
-            };
-            if book.decisions.contains_key(&stage) {
-                let dirty = w
-                    .journal
-                    .prepared
-                    .as_ref()
-                    .and_then(|p| p.published_dirty.as_ref())
-                    .ok_or(Error::Fenced)?;
-                return book
-                    .publications
-                    .get(&stage)
-                    .and_then(|a| a.0.open_base(dirty))
-                    .ok_or(Error::Fenced);
-            }
-            if let Some(swap) = w.journal.prepared.as_ref().and_then(|p| p.swap.as_ref()) {
-                return Ok(swap.published.clone());
-            }
-            Ok(Base {
-                head: w.base.head.clone(),
-                gate_sequence: w.base.gate_sequence,
-                ownership_epoch: w.base.ownership_epoch,
-                dirty: w.journal.dirty.as_ref().unwrap_or(&w.base.dirty).clone(),
-            })
+        self.read(|s| Self::sample(s, binding))
+    }
+
+    pub(super) fn sample(
+        s: &crate::registry::State,
+        binding: &StageBinding,
+    ) -> Result<Base, Error> {
+        if s.resolve(binding.store(), binding.address())?.as_ref() != Some(binding) {
+            return Err(Error::StaleBinding);
+        }
+        let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+        let stage = binding.stage();
+        let Some(w) = book.operations.get(&stage) else {
+            return book
+                .published
+                .get(&stage)
+                .map(|p| p.base.clone())
+                .ok_or(Refusal::BoundsPending.into());
+        };
+        if book.decisions.contains_key(&stage) {
+            let dirty = w
+                .journal
+                .prepared
+                .as_ref()
+                .and_then(|p| p.published_dirty.as_ref())
+                .ok_or(Error::Fenced)?;
+            return book
+                .publications
+                .get(&stage)
+                .and_then(|a| a.0.open_base(dirty))
+                .ok_or(Error::Fenced);
+        }
+        if let Some(swap) = w.journal.prepared.as_ref().and_then(|p| p.swap.as_ref()) {
+            return Ok(swap.published.clone());
+        }
+        Ok(Base {
+            head: w.base.head.clone(),
+            gate_sequence: w.base.gate_sequence,
+            ownership_epoch: w.base.ownership_epoch,
+            dirty: w.journal.dirty.as_ref().unwrap_or(&w.base.dirty).clone(),
         })
     }
 }
