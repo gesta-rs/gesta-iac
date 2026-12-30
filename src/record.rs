@@ -206,6 +206,11 @@ impl Record {
         field(&self.inner, "payload")?.map()
     }
 
+    pub(crate) fn with_payload(&self, payload: Map) -> Result<Self> {
+        let optional = field(&self.inner, "extensions")?.map()?.clone();
+        Self::new(field(&self.inner, "kind")?.text()?, payload, optional, self.sealed)
+    }
+
     /// Replace the payload only if every existing extension survives byte for byte.
     pub fn rewrite(&mut self, payload: Map, optional: Map) -> Result<()> {
         let old = field(&self.inner, "extensions")?.map()?;

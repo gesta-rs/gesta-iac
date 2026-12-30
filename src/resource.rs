@@ -295,6 +295,17 @@ pub trait Provider<R: Resource>: 'static {
         attrs: Option<&R::Attrs>,
     ) -> impl Future<Output = Result<Observed<R::Attrs>, ProviderError>>;
 
+    /// Resolve an ambiguous dispatch by its pinned lookup and dispatch id. Presence or
+    /// absence alone proves neither success nor final failure. Without correlated evidence
+    /// leave the effect unresolved. A transport error is also inconclusive.
+    fn recover(
+        &self,
+        _cx: &Cx,
+        _request: crate::dispatch::RecoveryRequest<'_, R, R::Attrs>,
+    ) -> impl Future<Output = Result<crate::dispatch::Recovery<R::Attrs>, ProviderError>> {
+        async { Ok(crate::dispatch::Recovery::Inconclusive) }
+    }
+
     /// What changing `olds` into `news` requires. `attrs` is `None` if the resource's creation
     /// was interrupted. Defaults to [`Diff::of`], which treats a value not known yet as a change.
     ///

@@ -2,6 +2,7 @@
 //! the exact sealed approval before comparing a provider's proposed action.
 mod approval;
 mod index;
+mod provider;
 use crate::{
     capacity::FrozenPlan,
     identity::{DispatchId, StageBinding},
@@ -9,11 +10,18 @@ use crate::{
 };
 pub use approval::*;
 pub use index::*;
+pub use provider::*;
 use sha2::{Digest, Sha256};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("invalid_recovery")]
+    InvalidRecovery,
+    #[error("provider_preflight")]
+    Preflight,
+    #[error("invalid_props")]
+    InvalidProps,
     #[error(transparent)]
     Record(#[from] crate::record::Error),
     #[error("plan_ceiling")]

@@ -1,3 +1,4 @@
+mod execution;
 use super::{Error, Grant, Ledger, Mode, Phase, Refusal, Registry, State, Work};
 use crate::{
     capacity::{Dirty, FrozenPlan, Reservation},
@@ -134,7 +135,10 @@ fn check_frame(
         predecessor,
     );
     let record = c.key.open(frame, &Slot::new("journal", step.resource, Some(&index))?)?;
-    let p = record.payload()?;
+    check_payload(record.payload()?, reservation, approved)
+}
+
+fn check_payload(p: &Map, reservation: Reservation, approved: &Map) -> Result<String, Denied> {
     for (name, basis) in
         [("type", "type"), ("action", "action"), ("prior", "prior"), ("proposed", "proposal")]
     {

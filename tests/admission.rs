@@ -1,3 +1,5 @@
+#[path = "admission/provider.rs"]
+mod provider;
 mod support;
 use gesta_iac::{
     capacity::{
@@ -146,13 +148,13 @@ fn admission() -> Admission {
     from_value(P["bounds-first"]["expect"]["ok"].clone()).unwrap()
 }
 
-#[test]
-fn create_journal_is_durable_but_not_a_replayable_dispatch_permit() {
-    use gesta_iac::{
-        dispatch::{Create, Error as D, JournalWrite},
-        record::{RecordKey, transport::decode},
-        seal::Key,
-    };
+use gesta_iac::{
+    dispatch::{Create, Error as D, JournalWrite},
+    record::{RecordKey, transport::decode},
+    seal::Key,
+};
+
+fn initial_create(test: impl Fn(&Registry, &Registry, Grant, Create<'_>)) {
     both(QUOTA, |a, b, g| {
         let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
         charge(a, b, &g, "reserve-capacity");
@@ -179,6 +181,15 @@ fn create_journal_is_durable_but_not_a_replayable_dispatch_permit() {
             predecessor: &canonical(&OBJECTS[&base().head]).unwrap(),
             intent: &intent,
         };
+        test(a, b, g, c);
+    });
+}
+
+#[test]
+fn create_journal_is_durable_but_not_a_replayable_dispatch_permit() {
+    initial_create(|a, b, g, c| {
+        let Create { binding, plan, key, intent, .. } = c;
+        let r = row();
         let bytes = |name| decode(body(name)["record"].as_str().unwrap()).unwrap();
         let pending = bytes("record-create");
         let start = || JournalWrite { frame: &pending, expected: None, dirty_generation: Some(1) };
@@ -187,22 +198,22 @@ fn create_journal_is_durable_but_not_a_replayable_dispatch_permit() {
         let mark = body("first-mark");
         let root = mark["root"].as_str().unwrap();
         assert_eq!(
-            a.mark_dirty(&g, &plan, 0, &[r.resource()], &base().head, now),
+            a.mark_dirty(&g, plan, 0, &[r.resource()], &base().head, now),
             Err(D::StaleDirty.into())
         );
-        let dirty = a.mark_dirty(&g, &plan, 0, &[r.resource()], root, now).unwrap();
-        assert_eq!(b.mark_dirty(&g, &plan, 0, &[r.resource()], root, now).unwrap(), dirty);
+        let dirty = a.mark_dirty(&g, plan, 0, &[r.resource()], root, now).unwrap();
+        assert_eq!(b.mark_dirty(&g, plan, 0, &[r.resource()], root, now).unwrap(), dirty);
         assert_eq!(dirty.generation, 1);
         assert_eq!(
             b.record_create(&g, &Create { intent: &pending, ..c }, start(), now),
             Err(D::IntentMismatch.into())
         );
-        assert!(a.record_create(&g, &c, JournalWrite { frame: &intent, ..start() }, now).is_err());
-        assert_eq!(b.dispatch_roots(&g, &plan, now).unwrap().journal_root, None);
+        assert!(a.record_create(&g, &c, JournalWrite { frame: intent, ..start() }, now).is_err());
+        assert_eq!(b.dispatch_roots(&g, plan, now).unwrap().journal_root, None);
         let first = a.record_create(&g, &c, start(), now).unwrap();
         assert_eq!(first.version, ok("record-create")["version"]);
         assert_eq!(b.record_create(&g, &c, start(), now).unwrap(), first);
-        let roots = b.dispatch_roots(&g, &plan, now).unwrap();
+        let roots = b.dispatch_roots(&g, plan, now).unwrap();
         assert_eq!(
             roots.journal_root.as_deref(),
             Some("a7bb69b05b79c72089a7586b1b0096286022ffe8e41975ec0a0326276c6fc0f7")
@@ -211,7 +222,7 @@ fn create_journal_is_durable_but_not_a_replayable_dispatch_permit() {
             roots.resolution_root.unwrap(),
             body("first-checkpoint")["checkpoint"]["resolution_root"]
         );
-        let proposed = plan.open_intent(&binding, &key, c.dispatch, &intent).unwrap();
+        let proposed = plan.open_intent(binding, key, c.dispatch, intent).unwrap();
         let proposed = proposed.payload().unwrap();
         assert_eq!(
             b.admit_create(&g, &c, proposed, &first.version, 0, now),
@@ -239,7 +250,7 @@ fn create_journal_is_durable_but_not_a_replayable_dispatch_permit() {
         let successor =
             b.acquire(g.stage, from_value(body("takeover")).unwrap(), || g.expires_ms).unwrap();
         let later = || g.expires_ms;
-        let snapshot = b.read_dispatch(&successor, &plan, c.dispatch, later).unwrap();
+        let snapshot = b.read_dispatch(&successor, plan, c.dispatch, later).unwrap();
         assert!(snapshot.admitted);
         assert_eq!(snapshot.entry, ambiguous);
         assert_eq!(snapshot.intent, intent);
@@ -260,7 +271,7 @@ fn create_journal_is_durable_but_not_a_replayable_dispatch_permit() {
             Err(D::StaleJournal.into())
         );
         assert_eq!(
-            b.dispatch_roots(&successor, &plan, later).unwrap().journal_root.unwrap(),
+            b.dispatch_roots(&successor, plan, later).unwrap().journal_root.unwrap(),
             body("first-checkpoint")["checkpoint"]["journal_root"]
         );
     });
