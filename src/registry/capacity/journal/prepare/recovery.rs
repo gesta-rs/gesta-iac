@@ -11,18 +11,25 @@ impl Published {
         let encoded = self.objects.get(id).ok_or(Denied::MissingObject)?;
         Ok(transport::decode(encoded)?)
     }
-    pub(super) fn frame(&self, entry: &Value) -> Result<Vec<u8>, Denied> {
-        let size = counter(entry, "length")?;
-        if !(1..=MAX_FRAME as u64).contains(&size) {
-            return Err(Denied::InvalidIndex);
-        }
-        let id = digest(entry, "version")?;
-        let bytes = self.object(id)?;
-        if bytes.len() as u64 != size || version(&bytes) != id {
-            return Err(Denied::InvalidIndex);
-        }
-        Ok(bytes)
+    fn frame(&self, entry: &Value) -> Result<Vec<u8>, Denied> {
+        frame(entry, |id| self.object(id))
     }
+}
+
+pub(super) fn frame(
+    entry: &Value,
+    read: impl FnOnce(&str) -> Result<Vec<u8>, Denied>,
+) -> Result<Vec<u8>, Denied> {
+    let size = counter(entry, "length")?;
+    if !(1..=MAX_FRAME as u64).contains(&size) {
+        return Err(Denied::InvalidIndex);
+    }
+    let id = digest(entry, "version")?;
+    let bytes = read(id)?;
+    if bytes.len() as u64 != size || version(&bytes) != id {
+        return Err(Denied::InvalidIndex);
+    }
+    Ok(bytes)
 }
 
 impl Registry {

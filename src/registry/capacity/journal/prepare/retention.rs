@@ -17,6 +17,10 @@ mod tests;
 pub(super) struct Retention {
     nodes: BTreeMap<String, Node>,
     pins: BTreeMap<PinId, ReadPin>,
+    #[serde(default)]
+    dirty: BTreeMap<String, std::collections::BTreeSet<ResourceId>>,
+    #[serde(default)]
+    retained: BTreeMap<String, (crate::capacity::Base, u64)>,
     historical: BTreeMap<String, Value>,
     queue: VecDeque<(String, String)>,
     ticket: Option<(ReleaseTicket, Option<EdgeRelease>)>,
@@ -111,8 +115,11 @@ impl Additions {
 }
 
 impl Retention {
+    pub(super) fn accept(&mut self, readers: BTreeMap<PinId, ReadPin>) {
+        self.pins.extend(readers);
+    }
     pub(super) fn retire(&mut self, id: String, head: Value) {
-        if self.pins.values().any(|pin| pin.head == id) {
+        if self.retained.contains_key(&id) || self.pins.values().any(|pin| pin.head == id) {
             self.historical.insert(id, head);
         } else {
             self.enqueue(&id, &head);
@@ -123,8 +130,11 @@ impl Retention {
     }
     fn prune(&mut self, now: u64) {
         self.pins.retain(|_, p| p.expires_ms > now);
+        self.dirty
+            .retain(|root, _| self.pins.values().any(|pin| pin.dirty.root.as_ref() == Some(root)));
+        self.retained.retain(|_, (_, until)| *until > now);
         self.historical.retain(|id, head| {
-            if self.pins.values().any(|p| &p.head == id) {
+            if self.retained.contains_key(id) || self.pins.values().any(|p| &p.head == id) {
                 return true;
             }
             self.queue.extend(roots(head).map(|child| (id.clone(), child.to_owned())));
@@ -133,14 +143,33 @@ impl Retention {
     }
     pub(super) fn validate(&self, p: &Published, stage: StageId) -> Result<(), Error> {
         let mut incoming = BTreeMap::<String, u64>::new();
+        for (root, members) in &self.dirty {
+            if dispatch::dirty_root(members.iter().copied())?.as_ref() != Some(root)
+                || !self.pins.values().any(|pin| pin.dirty.root.as_ref() == Some(root))
+            {
+                return Err(Error::Recovery);
+            }
+        }
+        for (id, (base, until)) in &self.retained {
+            if id != &base.head
+                || *until > MAX_COUNTER
+                || (*id != p.base.head && !self.historical.contains_key(id))
+            {
+                return Err(Error::Recovery);
+            }
+        }
         for (id, head) in &self.historical {
-            if hash(head)? != *id || !self.pins.values().any(|pin| pin.head == *id) {
+            if hash(head)? != *id
+                || !(self.retained.contains_key(id)
+                    || self.pins.values().any(|pin| pin.head == *id))
+            {
                 return Err(Error::Recovery);
             }
         }
         for (id, pin) in &self.pins {
             if pin.id != *id
                 || pin.stage != stage
+                || pin.dirty.root.as_ref().is_some_and(|root| !self.dirty.contains_key(root))
                 || (pin.head != p.base.head && !self.historical.contains_key(&pin.head))
             {
                 return Err(Error::Recovery);
@@ -237,9 +266,10 @@ impl Registry {
         self.update(false, |s| {
             let r = &mut published(s, binding)?.retention;
             let new = r.ticket.is_none();
-            let count = r.pins.len();
+            let count = r.pins.len() + r.retained.len();
             let result = r.begin(binding.stage(), clock())?;
-            s.writer_changed = new && (result.is_some() || r.pins.len() != count);
+            s.writer_changed =
+                new && (result.is_some() || r.pins.len() + r.retained.len() != count);
             Ok(result)
         })
     }

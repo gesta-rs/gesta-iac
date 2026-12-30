@@ -299,8 +299,16 @@ pub(super) fn check(
     assert_eq!(a.current_base(binding), current);
     if local {
         assert_eq!(a.publish_owners(&next, op, id, 0, later), Err(D::Blocked.into()));
-        assert_eq!(b.dispatch_roots(&next, plan, later).unwrap().dirty, current.unwrap().dirty);
+        let base = current.unwrap();
+        assert_eq!(b.dispatch_roots(&next, plan, later).unwrap().dirty, base.dirty);
+        let pin = a.pin_resources(binding, &base, later).unwrap();
+        assert_eq!(b.pinned_resource(binding, &pin, after.resource(), later).unwrap(), resource);
         cleanup(a, b, binding, &next, &result, false);
+        assert_eq!(
+            a.pinned_resource(binding, &pin, after.resource(), || pin.expires_ms - 1).unwrap(),
+            resource
+        );
+        b.unpin_resources(binding, pin.id, || pin.expires_ms - 1).unwrap();
         return;
     }
     assert!(a.install_publication(g, op, id, later).is_err());
@@ -425,10 +433,23 @@ pub(super) fn check(
         assert_eq!(b.open_gate(&successor, op, id, &stale, resume), Err(Error::AckMismatch));
         assert_eq!(a.current_base(binding), Err(Error::Fenced));
     }
+    assert_eq!(a.pin_resources(binding, &published, resume), Err(Error::Fenced));
     if name != "first" {
         assert_eq!(b.open_gate(&successor, op, id, &stage, resume), Ok(gate.clone()));
         assert_eq!(a.current_base(binding), Ok(published.clone()));
         assert_eq!(a.promote(&successor, &terminal, resume), Err(Error::Incomplete));
+        if name == "create-first" {
+            let pin = a.pin_resources(binding, &published, resume).unwrap();
+            assert_eq!(
+                b.pinned_resource(binding, &pin, after.resource(), resume).unwrap(),
+                resource
+            );
+            b.unpin_resources(binding, pin.id, resume).unwrap();
+            assert_eq!(
+                a.pinned_resource(binding, &pin, after.resource(), resume),
+                Err(Error::Restart)
+            );
+        }
         assert_eq!(b.completed_operation(&successor, op, resume), Ok(None));
         if name == "create-first" {
             assert_eq!(
@@ -453,7 +474,25 @@ pub(super) fn check(
         assert_eq!(r.current_base(binding), Ok(published.clone()));
         assert_eq!(r.dispatch_roots(&writer, plan, last).unwrap().dirty, published.dirty);
     }
+    let read = if name == "first" || name == "create-first" {
+        let pin = b.pin_resources(binding, &published, last).unwrap();
+        assert_eq!(a.pinned_resource(binding, &pin, after.resource(), last).unwrap(), resource);
+        assert!(a.pinned_dirty(binding, &pin, None, 256, last).unwrap().is_empty());
+        Some(pin)
+    } else {
+        None
+    };
     cleanup(a, b, binding, &writer, &terminal, name == "first");
+    if let Some(pin) = read {
+        assert_eq!(
+            b.pinned_resource(binding, &pin, after.resource(), || pin.expires_ms - 1).unwrap(),
+            resource
+        );
+        assert_eq!(
+            a.pinned_resource(binding, &pin, after.resource(), || pin.expires_ms),
+            Err(Error::Restart)
+        );
+    }
 }
 
 fn promote(a: &Registry, b: &Registry, g: &Grant, receipt: &Value) -> Grant {

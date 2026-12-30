@@ -228,9 +228,13 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
             dirty: Dirty { generation, root: None },
         };
         let mut now = 3000;
-        if fresh {
+        let deadline = 900_000;
+        let clean = fresh.then(|| {
             assert_eq!(b.current_base(&binding), Ok(base.clone()));
-        }
+            a.retain_history(&g, &base, deadline, || now).unwrap();
+            b.retain_history(&g, &base, deadline - 1, || now).unwrap();
+            b.pin_resources(&binding, &base, || now).unwrap()
+        });
         a.open_operation(&g, opening, base, || now).unwrap();
         let mut debit = reserve("reserve-capacity");
         if short_budget && let Step::Begin { bounds, .. } = &mut debit {
@@ -308,6 +312,22 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
             )
             .unwrap();
         assert_eq!(dirty.generation, if delete_first { 3 } else { 1 });
+        if let Some(clean) = clean {
+            let base = a.current_base(&binding).unwrap();
+            let marked = b.pin_resources(&binding, &base, || now).unwrap();
+            assert_eq!(clean.head, marked.head);
+            assert_ne!(clean.dirty, marked.dirty);
+            assert!(a.pinned_dirty(&binding, &clean, None, 1, || now).unwrap().is_empty());
+            assert_eq!(
+                a.pinned_dirty(&binding, &marked, None, 1, || now).unwrap(),
+                [row().resource()]
+            );
+            let mut forged = clean.clone();
+            forged.dirty = marked.dirty.clone();
+            assert_eq!(b.pinned_dirty(&binding, &forged, None, 1, || now), Err(Error::Restart));
+            b.unpin_resources(&binding, marked.id, || now).unwrap();
+            a.unpin_resources(&binding, clean.id, || now).unwrap();
+        }
 
         for (i, c) in std::iter::once(&first).chain(successor).enumerate() {
             let recovered;
@@ -494,6 +514,30 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
                 b.pinned_resource(&binding, &pin, row().resource(), expired),
                 Err(Error::Restart)
             );
+            assert_eq!(
+                b.pinned_dirty(&binding, &pin, None, 256, before).unwrap(),
+                [row().resource()]
+            );
+            assert!(
+                a.pinned_dirty(&binding, &pin, Some(row().resource()), 1, before)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(b.pinned_dirty(&binding, &pin, None, 257, before), Err(Error::InvalidLimit));
+            assert_eq!(a.pinned_dirty(&binding, &pin, None, 1, expired), Err(Error::Restart));
+            assert_eq!(a.begin_reclamation(&binding, expired), Ok(None));
+            let history = a.pin_history(&binding, &pin.head, || deadline - 1).unwrap();
+            assert_eq!(history.head, pin.head);
+            assert!(history.dirty.root.is_none());
+            assert_eq!(b.pin_history(&binding, &pin.head, || deadline), Err(Error::Restart));
+            assert_eq!(a.begin_reclamation(&binding, || deadline), Ok(None));
+            assert_eq!(
+                b.pinned_resource(&binding, &history, row().resource(), || deadline).unwrap(),
+                old
+            );
+            b.unpin_resources(&binding, history.id, || deadline).unwrap();
+            let expired = || deadline;
+            let live = a.pin_resources(&binding, &current, expired).unwrap();
             let ticket = a.begin_reclamation(&binding, expired).unwrap().unwrap();
             assert_eq!(ticket.parent, pin.head);
             assert_eq!(b.acknowledge_reclamation(&binding, &ticket), Err(Error::AckMismatch));

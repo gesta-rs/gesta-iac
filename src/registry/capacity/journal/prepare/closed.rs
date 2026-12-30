@@ -194,6 +194,7 @@ impl Ledger {
                 (p.objects, p.declarations, p.owners, p.completed, p.retention)
             })
             .unwrap_or_default();
+        retention.accept(p.readers);
         added.install(&mut retention, &mut objects, p.pins);
         owners.append(&mut p.prior_owners);
         if let Some(rows) = changes {

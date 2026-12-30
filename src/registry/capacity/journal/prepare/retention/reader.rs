@@ -1,9 +1,149 @@
 use super::*;
-use crate::capacity::Base;
+use crate::{
+    capacity::Base,
+    registry::{Grant, Mode, capacity::Ledger},
+};
+use std::ops::Bound::{Excluded, Unbounded};
+
+fn binding_matches(s: &State, binding: &StageBinding) -> Result<(), Error> {
+    if s.resolve(binding.store(), binding.address())?.as_ref() != Some(binding) {
+        return Err(Error::StaleBinding);
+    }
+    Ok(())
+}
+
+impl Ledger {
+    fn pin(&mut self, stage: StageId, base: &Base, now: u64) -> Result<ReadPin, Error> {
+        let p = self.published.get_mut(&stage);
+        let journal = self.operations.get_mut(&stage).map(|w| &mut w.journal);
+        let pending = journal.as_ref().and_then(|j| j.prepared.as_ref());
+        let retained = p.as_ref().map(|p| &p.retention);
+        let completed = p.as_ref().and_then(|p| {
+            if p.base.head == base.head {
+                Some(&p.head)
+            } else {
+                p.retention.historical.get(&base.head)
+            }
+        });
+        let head = match completed {
+            Some(head) => head,
+            None => {
+                &pending
+                    .filter(|v| {
+                        v.manifest.get("candidate_head").and_then(Value::as_str) == Some(&base.head)
+                    })
+                    .ok_or(Error::Incomplete)?
+                    .head
+            }
+        };
+        let id = PinId::candidate().map_err(|_| Error::Io)?;
+        let pin = ReadPin {
+            id,
+            stage,
+            head: base.head.clone(),
+            revision: counter(head, "revision")?,
+            expires_ms: now
+                .checked_add(60_000)
+                .filter(|v| *v <= MAX_COUNTER)
+                .ok_or(Error::CounterExhausted)?,
+            gate_sequence: base.gate_sequence,
+            ownership_epoch: base.ownership_epoch,
+            availability: head
+                .get("roots")
+                .and_then(|r| r.get("availability"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            dirty: base.dirty.clone(),
+        };
+        let mut count = 0;
+        for pins in [retained.map(|r| &r.pins), pending.map(|p| &p.readers)].into_iter().flatten() {
+            if pins.contains_key(&id) {
+                return Err(Error::IdCollision);
+            }
+            count += pins.values().filter(|p| p.expires_ms > now).count();
+        }
+        if count >= 64 {
+            return Err(Refusal::Capacity.into());
+        }
+        let is_pending = completed.is_none();
+        let dirty = if let Some(root) = &base.dirty.root {
+            let j = journal
+                .as_ref()
+                .filter(|j| !is_pending && j.dirty.as_ref() == Some(&base.dirty))
+                .ok_or(Error::Incomplete)?;
+            Some((root, &j.members))
+        } else {
+            None
+        };
+        if let Some(p) = p {
+            let r = &mut p.retention;
+            r.prune(now);
+            if let Some((root, members)) = dirty
+                && !r.dirty.contains_key(root)
+            {
+                r.dirty.insert(root.clone(), members.clone());
+            }
+            if !is_pending {
+                r.pins.insert(id, pin.clone());
+            }
+        }
+        if let Some(candidate) = journal.and_then(|j| j.prepared.as_mut()) {
+            candidate.readers.retain(|_, p| p.expires_ms > now);
+            if is_pending {
+                candidate.readers.insert(id, pin.clone());
+            }
+        }
+        Ok(pin)
+    }
+}
+
+struct Snapshot<'a> {
+    head: &'a Value,
+    published: Option<&'a Published>,
+    pending: Option<&'a Prepared>,
+}
+impl<'a> Snapshot<'a> {
+    fn open(
+        s: &'a State,
+        binding: &StageBinding,
+        pin: &ReadPin,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Self, Error> {
+        binding_matches(s, binding)?;
+        if binding.stage() != pin.stage || clock() >= pin.expires_ms {
+            return Err(Error::Restart);
+        }
+        let book = s.ledger.as_ref().ok_or(Error::Restart)?;
+        let published = book.published.get(&pin.stage);
+        if let Some(p) = published
+            && p.retention.pins.get(&pin.id) == Some(pin)
+        {
+            let head = if pin.head == p.base.head {
+                &p.head
+            } else {
+                p.retention.historical.get(&pin.head).ok_or(Error::Recovery)?
+            };
+            return Ok(Self { head, published, pending: None });
+        }
+        let candidate = book
+            .operations
+            .get(&pin.stage)
+            .and_then(|w| w.journal.prepared.as_ref())
+            .filter(|p| p.readers.get(&pin.id) == Some(pin))
+            .ok_or(Error::Restart)?;
+        Ok(Self { head: &candidate.head, published, pending: Some(candidate) })
+    }
+    fn object(&self, id: &str) -> Result<Vec<u8>, Denied> {
+        if let Some(bytes) = self.pending.and_then(|p| p.pins.get(id)) {
+            return Ok(transport::decode(bytes)?);
+        }
+        self.published.ok_or(Denied::MissingObject)?.object(id)
+    }
+}
 
 impl Registry {
-    /// Pin a completed head for 60 seconds. Compare the complete sample under the
-    /// stage lock. A newer visible head still awaiting release returns `Incomplete`.
+    /// Pin the visible head and dirty set for 60 seconds. The sample must still
+    /// match under the stage lock. Readers survive final release of the operation.
     pub fn pin_resources(
         &self,
         binding: &StageBinding,
@@ -14,41 +154,73 @@ impl Registry {
             if Self::sample(s, binding)? != *expected {
                 return Err(Error::Restart);
             }
-            let p = published(s, binding)?;
-            if p.base.head != expected.head {
-                return Err(Error::Incomplete);
-            }
+            let pin = s.ledger.as_mut().ok_or(Error::Incomplete)?.pin(
+                binding.stage(),
+                expected,
+                clock(),
+            )?;
+            s.writer_changed = true;
+            Ok(pin)
+        })
+    }
+
+    /// Extend the history deadline for the completed, clean stage base. Only an
+    /// active writer can retain it. A delayed retry cannot shorten the deadline.
+    pub fn retain_history(
+        &self,
+        g: &Grant,
+        base: &Base,
+        until_ms: u64,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<(), Error> {
+        self.update(false, |s| {
             let now = clock();
-            let expires_ms = now
-                .checked_add(60_000)
-                .filter(|v| *v <= MAX_COUNTER)
-                .ok_or(Error::CounterExhausted)?;
-            let id = PinId::candidate().map_err(|_| Error::Io)?;
-            let pin = ReadPin {
-                id,
-                stage: binding.stage(),
-                head: p.base.head.clone(),
-                revision: counter(&p.head, "revision")?,
-                expires_ms,
-                gate_sequence: expected.gate_sequence,
-                ownership_epoch: expected.ownership_epoch,
-                availability: p
-                    .head
-                    .get("roots")
-                    .and_then(|r| r.get("availability"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                dirty: expected.dirty.clone(),
-            };
-            let r = &mut p.retention;
-            if r.pins.contains_key(&id) {
-                return Err(Error::IdCollision);
+            s.check_writer(g, now)?;
+            if g.mode != Mode::Active {
+                return Err(Error::RecoveryOnly);
             }
-            r.prune(now);
-            if r.pins.len() >= 64 {
-                return Err(Refusal::Capacity.into());
+            if until_ms <= now || until_ms > MAX_COUNTER {
+                return Err(Error::InvalidLimit);
             }
-            r.pins.insert(id, pin.clone());
+            let p = s
+                .ledger
+                .as_mut()
+                .and_then(|b| b.published.get_mut(&g.stage))
+                .ok_or(Error::Incomplete)?;
+            if &p.base != base || base.dirty.root.is_some() {
+                return Err(Error::Restart);
+            }
+            let held =
+                p.retention.retained.entry(base.head.clone()).or_insert_with(|| (base.clone(), 0));
+            if held.1 < until_ms {
+                held.1 = until_ms;
+                s.writer_changed = true;
+            }
+            Ok(())
+        })
+    }
+
+    /// Pin a retained deployment by its head digest. History expiry prevents new
+    /// readers but never shortens an existing read pin.
+    pub fn pin_history(
+        &self,
+        binding: &StageBinding,
+        head: &str,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<ReadPin, Error> {
+        self.update(false, |s| {
+            binding_matches(s, binding)?;
+            let now = clock();
+            let book = s.ledger.as_mut().ok_or(Error::Restart)?;
+            let base = book
+                .published
+                .get(&binding.stage())
+                .and_then(|p| p.retention.retained.get(head))
+                .filter(|(_, until)| *until > now)
+                .ok_or(Error::Restart)?
+                .0
+                .clone();
+            let pin = book.pin(binding.stage(), &base, now)?;
             s.writer_changed = true;
             Ok(pin)
         })
@@ -64,25 +236,43 @@ impl Registry {
         clock: impl FnOnce() -> u64,
     ) -> Result<Vec<u8>, Error> {
         self.read(|s| {
-            if s.resolve(binding.store(), binding.address())?.as_ref() != Some(binding) {
-                return Err(Error::StaleBinding);
-            }
-            let p = s
-                .ledger
-                .as_ref()
-                .and_then(|b| b.published.get(&binding.stage()))
-                .ok_or(Error::Restart)?;
-            if p.retention.pins.get(&pin.id) != Some(pin) || clock() >= pin.expires_ms {
-                return Err(Error::Restart);
-            }
-            let head = if pin.head == p.base.head {
-                &p.head
-            } else {
-                p.retention.historical.get(&pin.head).ok_or(Error::Recovery)?
-            };
-            let root = head.get("roots").and_then(|v| v.get("resources")).ok_or(Error::Recovery)?;
-            let entry = dispatch::read_path(root, id, |key| p.object(key), None)?;
-            Ok(p.frame(&entry)?)
+            let snapshot = Snapshot::open(s, binding, pin, clock)?;
+            let root = snapshot
+                .head
+                .get("roots")
+                .and_then(|v| v.get("resources"))
+                .ok_or(Error::Recovery)?;
+            let read = |key: &str| snapshot.object(key);
+            let entry = dispatch::read_path(root, id, read, None)?;
+            Ok(super::super::recovery::frame(&entry, read)?)
+        })
+    }
+
+    /// List at most 256 in-flight producers in resource-id order. Resume strictly
+    /// after the last id. This set is independent of the head's availability index.
+    pub fn pinned_dirty(
+        &self,
+        binding: &StageBinding,
+        pin: &ReadPin,
+        after: Option<ResourceId>,
+        limit: usize,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Vec<ResourceId>, Error> {
+        if !(1..=256).contains(&limit) {
+            return Err(Error::InvalidLimit);
+        }
+        self.read(|s| {
+            let snapshot = Snapshot::open(s, binding, pin, clock)?;
+            let Some(root) = &pin.dirty.root else { return Ok(Vec::new()) };
+            let members = snapshot
+                .published
+                .and_then(|p| p.retention.dirty.get(root))
+                .ok_or(Error::Recovery)?;
+            Ok(members
+                .range((after.map_or(Unbounded, Excluded), Unbounded))
+                .take(limit)
+                .copied()
+                .collect())
         })
     }
 
@@ -94,11 +284,19 @@ impl Registry {
         clock: impl FnOnce() -> u64,
     ) -> Result<(), Error> {
         self.update(false, |s| {
-            let r = &mut published(s, binding)?.retention;
-            let n = r.pins.len();
-            r.pins.remove(&id);
-            r.prune(clock());
-            s.writer_changed = r.pins.len() != n;
+            binding_matches(s, binding)?;
+            let book = s.ledger.as_mut().ok_or(Error::Incomplete)?;
+            let now = clock();
+            if let Some(p) = book.published.get_mut(&binding.stage())
+                && p.retention.pins.remove(&id).is_some()
+            {
+                p.retention.prune(now);
+                s.writer_changed = true;
+            } else if let Some(p) =
+                book.operations.get_mut(&binding.stage()).and_then(|w| w.journal.prepared.as_mut())
+            {
+                s.writer_changed = p.readers.remove(&id).is_some();
+            }
             Ok(())
         })
     }
