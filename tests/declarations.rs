@@ -82,6 +82,34 @@ fn a_reordered_evaluation_matches_the_pinned_tree_not_slots_or_root_names() {
 }
 
 #[test]
+fn same_named_parents_match_children_by_parent_id_and_reject_only_exact_duplicates() {
+    let mut stack = Stack::new(stage());
+    let bucket = stack.add("root", Bucket::new("eu"));
+    let queue = stack.add("root", Queue { previous: bucket.recorded("name") });
+    stack.children(&queue, |scope| scope.add("data", Bucket::new("us")));
+    stack.children(&bucket, |scope| scope.add("data", Bucket::new("eu")));
+
+    let previous = BTreeMap::from([
+        (key(None, "root"), id(1)),
+        (ResourceKey::new(None, Segment::new(Queue::TYPE, "root").unwrap()), id(2)),
+        (key(Some(id(1)), "data"), id(3)),
+        (key(Some(id(2)), "data"), id(4)),
+    ]);
+    let matches = stack.match_declarations(&previous).unwrap();
+    let children: BTreeMap<_, _> = matches
+        .iter()
+        .filter_map(|item| Some((item.parent?.to_string(), item.existing)))
+        .collect();
+    assert_eq!(children["Fake.Bucket=root"], Some(id(3)));
+    assert_eq!(children["Fake.Queue=root"], Some(id(4)));
+
+    stack.children(&queue, |scope| scope.add("data", Bucket::new("eu")));
+    let errors = stack.match_declarations(&previous).unwrap_err();
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains("declared twice at Fake.Queue=root/Fake.Bucket=data"));
+}
+
+#[test]
 fn abandoning_a_program_invalidates_every_use_of_its_handles() {
     let stale = Stack::new(stage()).add("data", Bucket::new("eu"));
     let mut stack = Stack::new(stage());

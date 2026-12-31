@@ -115,6 +115,37 @@ fn selectors_respect_stage_parent_type_and_literal_slashes() {
 }
 
 #[test]
+fn reserved_component_namespaces_match_the_entire_first_token() {
+    for token in ["Gesta.Internal.Task", "Other.Storage.Bucket"] {
+        assert_eq!(
+            token.parse::<TypeToken>().unwrap().check_component(["Cloudflare", "Other"]),
+            Err(AddressError::ReservedNamespace)
+        );
+    }
+    for token in ["GestaApp.Task", "OtherApp.Storage", "App.Other.Storage"] {
+        token.parse::<TypeToken>().unwrap().check_component(["Other"]).unwrap();
+    }
+}
+
+#[test]
+fn shorthand_decodes_once_and_checks_each_name_part() {
+    let part = "x".repeat(64);
+    let stage = StageAddress::in_project(&part, &part, &part).unwrap();
+    let select = |name: &str| format!("{stage}::api%2F{name}").parse::<ResourceSelector>();
+    let root = format!("{stage}::Fake.Bucket=api%2F{part}").parse::<ResourceAddress>().unwrap();
+    assert_eq!(select(&part).unwrap().resolve([&root]), Ok(&root));
+    for (name, error) in [
+        (format!("{part}x"), AddressError::InvalidName),
+        ("a%2".into(), AddressError::InvalidEscape),
+        ("a%252Fb".into(), AddressError::InvalidName),
+        ("a%FF".into(), AddressError::InvalidUtf8),
+        ("a%2fb".into(), AddressError::Noncanonical),
+    ] {
+        assert_eq!(select(&name), Err(error));
+    }
+}
+
+#[test]
 fn constructors_check_decoded_names_and_encoded_address_size() {
     for part in ["", "a/b", "..", "a.b", &"x".repeat(65)] {
         assert!(format!("project/{part}/stage").parse::<StageAddress>().is_err());
