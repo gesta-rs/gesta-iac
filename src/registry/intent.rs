@@ -31,6 +31,14 @@ pub enum Reply {
 pub struct Intent(Request);
 
 impl Intent {
+    pub(super) fn store(&self) -> super::StoreId {
+        match &self.0 {
+            Request::Initialize(req) => req.store,
+            Request::CreateProject(req) => req.store,
+            Request::Register(req) => req.store,
+        }
+    }
+
     /// Start an approved operation, or check an exact retry. The parent must already exist.
     /// Choose a fresh directory for new candidates only after a definitive refusal.
     pub fn prepare(directory: impl AsRef<Path>, request: Request) -> Result<Self, Error> {

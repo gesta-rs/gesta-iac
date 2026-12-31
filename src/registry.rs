@@ -3,6 +3,7 @@
 //! the current binding and membership again before acquiring writer authority.
 
 mod capacity;
+pub mod catalog;
 mod grant;
 pub mod intent;
 mod local;

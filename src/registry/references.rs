@@ -1,3 +1,4 @@
+use super::catalog::Catalog;
 use super::{Error, Grant, Lease, Lookup, Registry, StageAddress, StageBinding, State, StoreId};
 use crate::{Reference, Stack, outputs};
 use std::collections::BTreeMap;
@@ -23,6 +24,62 @@ pub struct ReferenceBindings {
     pub producers: Vec<Producer>,
 }
 
+fn producer(lookup: Lookup, references: Vec<Reference>) -> Result<Producer, Error> {
+    if lookup.project.is_none() {
+        return Err(Error::MissingProject);
+    }
+    let binding = lookup.binding.ok_or(Error::UnknownStage)?;
+    Ok(Producer { binding, references })
+}
+
+impl ReferenceBindings {
+    /// Read through a pinned catalog. Remote lookups are independent transactions:
+    /// never mix membership generations, even for unchanged producer names.
+    pub async fn preview<C: Catalog>(catalog: &C, stack: &Stack) -> Result<Self, C::Failure> {
+        let targets = Targets::collect(stack)?;
+        let consumer = catalog.lookup(targets.address).await?;
+        if consumer.project.is_none() {
+            return Err(Error::MissingProject.into());
+        }
+        let mut producers = Vec::with_capacity(targets.groups.len());
+        for (target, references) in targets.groups {
+            let lookup = catalog.lookup(&target).await?;
+            if lookup.metadata != consumer.metadata {
+                return Err(Error::StaleMembership.into());
+            }
+            producers.push(producer(lookup, references)?);
+        }
+        Ok(Self { address: targets.address.clone(), consumer, producers })
+    }
+
+    /// Compare the evaluated references again before sending the lease. The
+    /// registry compares these generations atomically when fencing the writer.
+    pub async fn admit<C: Catalog>(
+        &self,
+        catalog: &C,
+        stack: &Stack,
+        lease: &Lease,
+    ) -> Result<Grant, C::Failure> {
+        let current = Self::preview(catalog, stack).await?;
+        if current.consumer.metadata.store != self.consumer.metadata.store
+            || lease.store != self.consumer.metadata.store
+        {
+            return Err(Error::PinMismatch.into());
+        }
+        if current.consumer.metadata.membership_generation
+            != self.consumer.metadata.membership_generation
+            || lease.membership_generation != self.consumer.metadata.membership_generation
+        {
+            return Err(Error::StaleMembership.into());
+        }
+        let binding = self.consumer.binding.as_ref().ok_or(Error::UnknownStage)?;
+        if current != *self || lease.binding_generation != binding.generation() {
+            return Err(Error::StaleBinding.into());
+        }
+        catalog.acquire(binding.stage(), lease).await
+    }
+}
+
 struct Targets<'a> {
     address: &'a StageAddress,
     groups: BTreeMap<StageAddress, Vec<Reference>>,
@@ -46,12 +103,7 @@ impl<'a> Targets<'a> {
         let consumer = state.lookup(store, self.address)?;
         let mut producers = Vec::with_capacity(self.groups.len());
         for (target, references) in self.groups {
-            let lookup = state.lookup(store, &target)?;
-            if lookup.project.is_none() {
-                return Err(Error::MissingProject);
-            }
-            let binding = lookup.binding.ok_or(Error::UnknownStage)?;
-            producers.push(Producer { binding, references });
+            producers.push(producer(state.lookup(store, &target)?, references)?);
         }
         Ok(ReferenceBindings { address: self.address.clone(), consumer, producers })
     }

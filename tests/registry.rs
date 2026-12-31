@@ -324,6 +324,42 @@ fn preview_of_a_new_stage_observes_its_stack_without_registering_it() {
 }
 
 #[test]
+fn catalog_preview_cannot_lease_a_later_registration() {
+    use gesta_iac::registry::{
+        Lease, ReferenceBindings,
+        catalog::Catalog,
+        intent::{Intent, Reply, Request},
+    };
+    both(|reg, other| {
+        pollster::block_on(async {
+            with_bank(reg);
+            let prod = reg.register(request("register-first")).unwrap();
+            let catalog = other.catalog(prod.store(), || 1000);
+            let mut stack = gesta_iac::Stack::new("bank/backend/test".parse().unwrap());
+            let source = stack.reference("backend", "prod");
+            stack.output("region", source.output::<String>("region"));
+            let old = ReferenceBindings::preview(&catalog, &stack).await.unwrap();
+            assert!(old.consumer.binding.is_none());
+            let dir = TempDir::new("catalog-intent");
+            fs::create_dir(&*dir).unwrap();
+            let stage = request::<Register>("second-stage");
+            let intent = Intent::prepare(dir.join("register"), Request::Register(stage)).unwrap();
+            let Reply::Registered(binding) = catalog.send(intent).await.unwrap() else { panic!() };
+            let mut lease: Lease =
+                from_value(wire("initial-lease")["input"]["request"]["body"].clone()).unwrap();
+            assert_eq!(old.admit(&catalog, &stack, &lease).await, Err(Error::StaleMembership));
+            lease.membership_generation = binding.registered_at();
+            let fresh = ReferenceBindings::preview(&catalog, &stack).await.unwrap();
+            assert_eq!(fresh.producers[0].binding, prod);
+            let grant = fresh.admit(&catalog, &stack, &lease).await.unwrap();
+            assert_eq!(grant.stage, binding.stage());
+            assert_eq!(grant.writer_generation, 1);
+            catalog.release(&grant, lease.nonce).await.unwrap();
+        })
+    });
+}
+
+#[test]
 fn binding_references_never_registers_missing_producers_or_trusts_old_membership() {
     both(|reg, other| {
         with_bank(reg);
