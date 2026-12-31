@@ -31,16 +31,33 @@ pub(in crate::registry::capacity) struct Published {
 }
 
 impl Ledger {
-    pub(in crate::registry) fn objects(&self, stage: StageId) -> Option<&Objects> {
-        self.published.get(&stage).map(|p| &p.objects)
+    pub(in crate::registry) fn files(&self, stage: StageId) -> impl Iterator<Item = &Objects> {
+        let journal = self.operations.get(&stage).map(|w| &w.journal);
+        [
+            self.published.get(&stage).map(|p| &p.objects),
+            journal.map(|j| &j.inventory.files),
+            journal.and_then(|j| j.prepared.as_ref()).map(|p| &p.pins),
+        ]
+        .into_iter()
+        .flatten()
     }
     pub(in crate::registry) fn object_sets(&self) -> impl Iterator<Item = (StageId, &Objects)> {
-        self.published.iter().map(|(&id, p)| (id, &p.objects))
+        self.published
+            .keys()
+            .chain(self.operations.keys().filter(|s| !self.published.contains_key(s)))
+            .flat_map(|&stage| self.files(stage).map(move |objects| (stage, objects)))
     }
-    pub(in crate::registry) fn attach_files(&mut self, dir: &std::path::Path) {
+    pub(in crate::registry) fn attach_files(&mut self, dir: &std::path::Path) -> Result<(), Error> {
         for (&stage, p) in &mut self.published {
             p.objects.attach(dir, stage);
         }
+        for (&stage, w) in &mut self.operations {
+            w.journal.inventory.attach(dir, stage)?;
+            if let Some(p) = &mut w.journal.prepared {
+                p.pins.attach(dir, stage);
+            }
+        }
+        Ok(())
     }
     pub(in crate::registry) fn terminal(&self, stage: StageId) -> Option<Value> {
         let p = self.operations.get(&stage)?.journal.prepared.as_ref()?;
@@ -189,11 +206,8 @@ impl Ledger {
         let operation = w.open.operation;
         let capacity = w.open.requested_capacity;
         let added = super::retention::Additions::plan(self.published.get(&stage), p)?;
-        let mut p = self
-            .operations
-            .remove(&stage)
-            .and_then(|w| w.journal.prepared)
-            .ok_or(Error::Recovery)?;
+        let journal = self.operations.remove(&stage).ok_or(Error::Recovery)?.journal;
+        let mut p = journal.prepared.ok_or(Error::Recovery)?;
         let prior = self.published.remove(&stage);
         let (mut objects, mut declarations, mut owners, mut completed, mut retention) = prior
             .map(|mut p| {
@@ -203,6 +217,7 @@ impl Ledger {
             .unwrap_or_default();
         retention.accept(p.readers);
         added.install(&mut retention, &mut objects, p.pins);
+        objects.discard(journal.inventory.files);
         owners.append(&mut p.prior_owners);
         if let Some(rows) = changes {
             for (&id, owner) in rows {

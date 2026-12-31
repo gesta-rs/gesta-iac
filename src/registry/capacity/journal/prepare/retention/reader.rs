@@ -171,8 +171,10 @@ impl<'a> Snapshot<'a> {
         self.head.get("roots").and_then(|v| v.get("resources")).ok_or(Error::Recovery)
     }
     fn object(&self, id: &str) -> Result<Vec<u8>, Denied> {
-        if let Some(bytes) = self.pending.and_then(|p| p.pins.get(id)) {
-            return Ok(transport::decode(bytes)?);
+        if let Some(p) = self.pending
+            && p.pins.contains_key(id)
+        {
+            return p.pins.read(id);
         }
         self.published.ok_or(Denied::MissingObject)?.object(id)
     }

@@ -43,11 +43,11 @@ impl Tree {
         if !transport::valid_hash(id) || !self.pages.insert(id.to_owned()) {
             return Err(Denied::InvalidIndex);
         }
-        let Some(pin) = p.pins.get(id) else {
+        if !p.pins.contains_key(id) {
             self.opaque.insert((id.to_owned(), min, end));
             return Ok(());
-        };
-        let bytes = transport::decode(pin)?;
+        }
+        let bytes = p.pins.read(id)?;
         if bytes.len() > 65536 {
             return Err(Denied::TooLarge);
         }

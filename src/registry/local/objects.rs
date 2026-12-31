@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const JOURNAL: &str = "object-changes";
+#[cfg(test)]
+mod writes;
 
 // The committed record authenticates membership and the edges needed to reclaim a
 // page. Its bytes live in memory or in a stage file, never in both on reopen.
@@ -43,6 +45,33 @@ impl Objects {
     ) {
         self.inline.insert(id.clone(), encoded);
         self.edges.insert(id, edges);
+    }
+    pub(in crate::registry) fn promote(
+        &mut self,
+        mut staged: Self,
+        edges: BTreeMap<String, Vec<(String, bool)>>,
+    ) {
+        for (id, links) in edges {
+            staged.edges.remove(&id);
+            if let Some(bytes) = staged.inline.remove(&id) {
+                self.inline.insert(id.clone(), bytes);
+            }
+            self.edges.insert(id, links);
+        }
+        self.discard(staged);
+    }
+    pub(in crate::registry) fn discard(&mut self, staged: Self) {
+        if staged.directory.is_some() {
+            self.removed.extend(staged.edges.into_keys().filter(|id| !self.edges.contains_key(id)));
+        }
+    }
+    pub(in crate::registry) fn checked(&self, id: &str) -> Result<Vec<u8>, Denied> {
+        use sha2::{Digest, Sha256};
+        let bytes = self.read(id)?;
+        if !transport::matches_digest(id, &Sha256::digest(&bytes)) {
+            return Err(Denied::InvalidIndex);
+        }
+        Ok(bytes)
     }
     pub(in crate::registry) fn remove(&mut self, id: &str) -> Vec<(String, bool)> {
         let Some((key, edges)) = self.edges.remove_entry(id) else { return Vec::new() };
@@ -93,7 +122,7 @@ fn read_file(dir: &Path, id: &str) -> Result<Vec<u8>, Error> {
     fs::read(path).map_err(|_| Error::Io)
 }
 fn sync(path: &Path) -> Result<(), Error> {
-    File::open(path).and_then(|d| d.sync_all()).map_err(|_| Error::Io)
+    super::sync_file(&File::open(path).map_err(|_| Error::Io)?)
 }
 
 // The same list handles rollback of newly created files and roll-forward of
@@ -102,7 +131,10 @@ pub(super) type Changes = BTreeMap<StageId, Vec<String>>;
 
 pub(super) fn open(dir: &Path, state: &mut State) -> Result<(), Error> {
     if let Some(book) = &mut state.ledger {
-        book.attach_files(dir);
+        book.attach_files(dir)?;
+    }
+    if let Some(book) = &state.ledger {
+        book.validate(state, state.discover(None)?.store).map_err(|_| Error::Recovery)?;
     }
     let journal = dir.join(JOURNAL);
     if entry(&journal)?.is_some() {
@@ -117,8 +149,19 @@ pub(super) fn open(dir: &Path, state: &mut State) -> Result<(), Error> {
 
 pub(super) fn prepare(dir: &Path, state: &State) -> Result<Option<Changes>, Error> {
     let Some(book) = &state.ledger else { return Ok(None) };
+    prepare_sets(dir, book.object_sets(), |stage, id| {
+        book.files(stage).any(|set| set.contains_key(id) && !set.inline.contains_key(id))
+    })
+}
+
+fn prepare_sets<'a>(
+    dir: &Path,
+    sets: impl Iterator<Item = (StageId, &'a Objects)>,
+    live: impl Fn(StageId, &str) -> bool,
+) -> Result<Option<Changes>, Error> {
     let mut changes = Changes::new();
-    for (stage, objects) in book.object_sets() {
+    let mut writes = Vec::new();
+    for (stage, objects) in sets {
         if objects.inline.is_empty() && objects.removed.is_empty() {
             continue;
         }
@@ -129,12 +172,25 @@ pub(super) fn prepare(dir: &Path, state: &State) -> Result<Option<Changes>, Erro
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
             builder.create(&path).map_err(|_| Error::Io)?;
         }
-        for id in objects.inline.keys() {
-            if !transport::valid_hash(id) || entry(&path.join(id))?.is_some() {
+        for (id, encoded) in &objects.inline {
+            if !transport::valid_hash(id) {
                 return Err(Error::Recovery);
             }
+            if entry(&path.join(id))?.is_some() {
+                if !live(stage, id)
+                    || read_file(&path, id)?
+                        != transport::decode(encoded).map_err(|_| Error::Recovery)?
+                {
+                    return Err(Error::Recovery);
+                }
+                continue;
+            }
+            changes.entry(stage).or_default().push(id.clone());
+            writes.push((stage, id, encoded));
         }
-        changes.insert(stage, objects.inline.keys().chain(&objects.removed).cloned().collect());
+        if !objects.removed.is_empty() {
+            changes.entry(stage).or_default().extend(objects.removed.iter().cloned());
+        }
     }
     if changes.is_empty() {
         return Ok(None);
@@ -143,13 +199,10 @@ pub(super) fn prepare(dir: &Path, state: &State) -> Result<Option<Changes>, Erro
     write_new(&pending, &serde_json::to_vec(&changes).map_err(|_| Error::Io)?)?;
     fs::rename(pending, dir.join(JOURNAL)).map_err(|_| Error::Io)?;
     sync(dir)?;
-    for stage in changes.keys() {
-        let objects = book.objects(*stage).ok_or(Error::Recovery)?;
-        if objects.inline.is_empty() {
-            continue;
-        }
+    for group in writes.chunk_by(|a, b| a.0 == b.0) {
+        let Some((stage, _, _)) = group.first() else { continue };
         let path = directory(dir, *stage);
-        for (id, encoded) in &objects.inline {
+        for (_, id, encoded) in group {
             let bytes = transport::decode(encoded).map_err(|_| Error::Recovery)?;
             write_new(&path.join(id), &bytes)?;
         }
@@ -164,13 +217,16 @@ pub(super) fn finish(dir: &Path, state: &State, changes: &Changes) -> Result<(),
         if !state.stages.contains_key(&stage) || !private_dir(&path)? {
             return Err(Error::Recovery);
         }
-        let live = state.ledger.as_ref().and_then(|book| book.objects(stage));
         let mut removing = false;
         for id in ids {
             if !transport::valid_hash(id) {
                 return Err(Error::Recovery);
             }
-            if live.is_some_and(|set| set.contains_key(id)) {
+            if state
+                .ledger
+                .as_ref()
+                .is_some_and(|book| book.files(stage).any(|set| set.contains_key(id)))
+            {
                 continue;
             }
             removing = true;

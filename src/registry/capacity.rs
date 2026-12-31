@@ -308,6 +308,7 @@ impl Work {
                 if ack != self.release(stage, Phase::IndexReleased) {
                     return Err(Refusal::AckMismatch);
                 }
+                self.journal.release_inventory();
                 self.phase = Phase::Released;
                 Receipt::Release(self.release(stage, Phase::Released))
             }

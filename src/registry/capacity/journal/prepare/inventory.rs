@@ -36,10 +36,28 @@ impl Page {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::registry::capacity::journal) struct Inventory {
+    pub(in crate::registry::capacity::journal) files: crate::registry::local::Objects,
+    #[serde(skip)]
     pages: BTreeMap<String, Page>,
     bytes: u64,
 }
 impl Inventory {
+    pub(super) fn attach(
+        &mut self,
+        dir: &std::path::Path,
+        stage: crate::identity::StageId,
+    ) -> Result<(), Error> {
+        self.files.attach(dir, stage);
+        for id in self.files.keys() {
+            let bytes = self.files.read(id).map_err(|_| Error::Recovery)?;
+            if bytes.len() > 65536 || self.pages.len() >= 4096 || version(&bytes) != *id {
+                return Err(Error::Recovery);
+            }
+            self.pages
+                .insert(id.clone(), serde_json::from_slice(&bytes).map_err(|_| Error::Recovery)?);
+        }
+        Ok(())
+    }
     pub(in crate::registry::capacity::journal) fn validate(&self) -> Result<(), Denied> {
         let mut total = 0;
         for (id, page) in &self.pages {
@@ -249,6 +267,11 @@ impl Registry {
             }
             let inv =
                 &mut book.operations.get_mut(&g.stage).ok_or(Error::Recovery)?.journal.inventory;
+            inv.files.insert(
+                id.clone(),
+                transport::encode(bytes).map_err(Denied::from)?,
+                Vec::new(),
+            );
             inv.bytes += bytes.len() as u64;
             inv.pages.insert(id.clone(), page);
             s.writer_changed = true;
@@ -284,6 +307,24 @@ impl Registry {
                 return Err(Denied::StaleCursor.into());
             }
             let pos = p.walk.advance(&w.journal.inventory, request.limit.min(4) as usize)?;
+            let prior = &p.walk.position;
+            for id in p
+                .walk
+                .reachable
+                .pages
+                .get(prior.visited..pos.visited)
+                .ok_or(Error::Recovery)?
+                .iter()
+                .chain(
+                    p.walk
+                        .reachable
+                        .versions
+                        .get(prior.versions..pos.versions)
+                        .ok_or(Error::Recovery)?,
+                )
+            {
+                p.pins.checked(id)?;
+            }
             let receipt = p.receipt(w, &pos)?;
             let prepared = w.journal.prepared.as_mut().ok_or(Error::Recovery)?;
             if pos.next.is_none() {

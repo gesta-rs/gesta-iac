@@ -110,12 +110,25 @@ fn load(root: &Path, dir: &Path) -> Result<(State, Option<PathBuf>), Error> {
     Ok((state, Some(path)))
 }
 
+#[cfg(test)]
+mod interruptions;
+
+fn sync_file(file: &File) -> Result<(), Error> {
+    #[cfg(test)]
+    interruptions::boundary()?;
+    file.sync_all().map_err(|_| Error::Io)?;
+    #[cfg(test)]
+    interruptions::boundary()?;
+    Ok(())
+}
+
 fn write_new(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let mut file = LocalFileStore::create_private(path).map_err(|e| match e.kind() {
         ErrorKind::AlreadyExists => Error::Recovery,
         _ => Error::Io,
     })?;
-    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|_| Error::Io)
+    file.write_all(bytes).map_err(|_| Error::Io)?;
+    sync_file(&file)
 }
 
 // A write can stop between syncing a new record and publishing its pointer. The current
@@ -158,10 +171,10 @@ fn publish(dir: &Path, state: &State, previous: Option<PathBuf>) -> Result<(), E
     getrandom::fill(&mut record).map_err(|_| Error::Io)?;
     let pointer = Pointer { record, sha256: Sha256::digest(&bytes).into() };
     write_new(&pointer.path(dir), &bytes)?;
-    directory.sync_all().map_err(|_| Error::Io)?;
+    sync_file(&directory)?;
     write_new(&pending, &serde_json::to_vec(&pointer).map_err(|_| Error::Io)?)?;
     fs::rename(pending, dir.join(CURRENT)).map_err(|_| Error::Io)?;
-    directory.sync_all().map_err(|_| Error::Io)?;
+    sync_file(&directory)?;
     if let Some(changes) = changes {
         objects::finish(dir, state, &changes)?;
     }
@@ -198,9 +211,9 @@ pub(super) fn update<T>(
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
             builder.create(&dir).map_err(|_| Error::Io)?;
-            lock.sync_all().map_err(|_| Error::Io)?;
+            sync_file(&lock)?;
             if let Some(parent) = root.parent() {
-                File::open(parent).and_then(|file| file.sync_all()).map_err(|_| Error::Io)?;
+                sync_file(&File::open(parent).map_err(|_| Error::Io)?)?;
             }
         }
         publish(&dir, &state, previous)?;
@@ -213,10 +226,10 @@ mod tests {
     use super::*;
     use crate::registry::{Initialize, Registry};
 
-    struct Root(PathBuf);
+    pub(super) struct Root(pub(super) PathBuf);
 
     impl Root {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let name = crate::names::new_instance_id("local-registry");
             let root = std::env::temp_dir().join(format!("gesta-registry-{name}"));
             fs::create_dir(&root).unwrap();

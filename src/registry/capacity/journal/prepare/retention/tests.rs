@@ -18,7 +18,7 @@ fn case(rows: &str, name: &str) -> Value {
         .unwrap()
 }
 fn publish(r: &mut Retention, objects: &mut Objects, head: &Value) {
-    let mut pins = BTreeMap::new();
+    let mut pins = Objects::default();
     let mut stack: Vec<_> = roots(head).map(|s| (s.to_owned(), true)).collect();
     while let Some((id, page)) = stack.pop() {
         let bytes = if page {
@@ -26,8 +26,10 @@ fn publish(r: &mut Retention, objects: &mut Objects, head: &Value) {
         } else {
             VERSIONS[&id].as_str().unwrap().to_owned()
         };
-        stack.extend(children(&Node { page, references: 1 }, Some(&bytes)).unwrap());
-        pins.insert(id, bytes);
+        stack.extend(
+            children(&Node { page, references: 1 }, &transport::decode(&bytes).unwrap()).unwrap(),
+        );
+        pins.insert(id, bytes, Vec::new());
     }
     Additions::build(Some((r, objects)), head, &pins).unwrap().install(r, objects, pins);
 }

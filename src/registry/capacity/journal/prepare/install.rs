@@ -25,8 +25,7 @@ impl Prepared {
     // the transferred branch against the root committed by the decision.
     fn root_branch(&self) -> Result<Option<Value>, Error> {
         let root = digest(&self.manifest, "delta_root")?;
-        let pin = self.pins.get(root).ok_or(Denied::MissingObject)?;
-        let bytes = transport::decode(pin).map_err(Denied::from)?;
+        let bytes = self.pins.checked(root)?;
         let page = transport::parse(&bytes).map_err(Denied::from)?;
         match page.get("kind").and_then(Value::as_str) {
             Some("branch") => Ok(Some(page)),

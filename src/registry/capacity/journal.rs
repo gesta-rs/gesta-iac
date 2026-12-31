@@ -56,6 +56,10 @@ fn version(bytes: &[u8]) -> String {
 }
 
 impl Journal {
+    pub(super) fn release_inventory(&mut self) {
+        let prior = std::mem::take(&mut self.inventory);
+        self.inventory.files.discard(prior.files);
+    }
     pub(super) fn is_dirty(&self) -> bool {
         self.dirty.is_some() || self.existing.values().any(|b| b.replacement.is_some())
     }

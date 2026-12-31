@@ -98,9 +98,7 @@ impl<'de> Deserialize<'de> for State {
         }
         state.pending = pending;
         state.writers = writers;
-        if let Some(book) = &ledger {
-            book.validate(&state, store).map_err(D::Error::custom)?;
-        }
+        // Local loading attaches the immutable files before validating the ledger.
         state.ledger = ledger;
         Ok(state)
     }

@@ -39,11 +39,11 @@ fn roots(head: &Value) -> impl Iterator<Item = &str> {
         .filter_map(move |k| head.get("roots")?.get(k)?.as_str())
 }
 
-fn children(node: &Node, encoded: Option<&String>) -> Result<Vec<(String, bool)>, Error> {
-    // An unchanged subtree of an externally supplied predecessor may still be opaque.
-    let Some(encoded) = encoded.filter(|_| node.page) else { return Ok(Vec::new()) };
-    let page = transport::parse(&transport::decode(encoded).map_err(Denied::from)?)
-        .map_err(Denied::from)?;
+fn children(node: &Node, bytes: &[u8]) -> Result<Vec<(String, bool)>, Error> {
+    if !node.page {
+        return Ok(Vec::new());
+    }
+    let page = transport::parse(bytes).map_err(Denied::from)?;
     let mut result = Vec::new();
     match page.get("kind").and_then(Value::as_str) {
         Some("branch") => {
@@ -76,7 +76,7 @@ impl Additions {
     fn build(
         prior: Option<(&Retention, &Objects)>,
         head: &Value,
-        pins: &BTreeMap<String, String>,
+        pins: &Objects,
     ) -> Result<Self, Error> {
         let mut added = BTreeMap::<String, Node>::new();
         let mut edges = BTreeMap::new();
@@ -97,25 +97,16 @@ impl Additions {
             if !first || prior.is_some_and(|(_, objects)| objects.contains_key(&id)) {
                 continue;
             }
-            if let Some(bytes) = pins.get(&id) {
-                let outgoing = children(node, Some(bytes))?;
+            if pins.contains_key(&id) {
+                let outgoing = children(node, &pins.checked(&id)?)?;
                 pending.extend(outgoing.iter().cloned());
                 edges.insert(id, outgoing);
             }
         }
         Ok(Self { nodes: added, edges })
     }
-    pub(super) fn install(
-        self,
-        r: &mut Retention,
-        objects: &mut Objects,
-        mut pins: BTreeMap<String, String>,
-    ) {
-        for (id, edges) in self.edges {
-            if let Some(bytes) = pins.remove(&id) {
-                objects.insert(id, bytes, edges);
-            }
-        }
+    pub(super) fn install(self, r: &mut Retention, objects: &mut Objects, pins: Objects) {
+        objects.promote(pins, self.edges);
         for (id, node) in self.nodes {
             r.nodes.insert(id, node);
         }
