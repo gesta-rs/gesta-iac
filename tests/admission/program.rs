@@ -86,8 +86,10 @@ impl ExistingProvider<Queue> for Account {
         assert_eq!(self.live.borrow().get(&r.instance).map(String::as_str), Some(cx.fqn()));
         Ok((Owner::Ours, format!("queue-{}", r.instance)))
     }
-    async fn update_copy(&self, _: &Cx, _: &Request<'_>) -> Result<Value, ProviderError> {
-        panic!("unexpected update")
+    async fn update_copy(&self, cx: &Cx, r: &Request<'_>) -> Result<Value, ProviderError> {
+        assert_eq!(self.live.borrow().get(&r.instance).map(String::as_str), Some(cx.fqn()));
+        self.sends.set(self.sends.get() + 1);
+        Ok(serde_json::json!({"delay":r.props.delay}))
     }
     async fn delete_copy(&self, _: &Cx, _: &Request<'_>) -> Result<(), ProviderError> {
         panic!("unexpected delete")
@@ -95,7 +97,9 @@ impl ExistingProvider<Queue> for Account {
 }
 fn quote(d: Destination<'_>) -> Result<Quote, gesta_iac::registered::Error> {
     assert_eq!(d.scope, b"test-account");
-    assert!(d.pinned.is_none());
+    if let Some(pinned) = d.pinned {
+        assert_eq!(pinned, d.instance.to_string().as_bytes());
+    }
     Ok(Quote {
         lookup: d.instance.to_string().into_bytes(),
         locator_bytes: 256,
@@ -177,7 +181,7 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
             a.read_dispatch(&g, plan, dispatch, writer.clock).unwrap().entry.outcome,
             "observed"
         );
-        let checkpoint = deployment.initial_checkpoint(&writer).block_on().unwrap();
+        let checkpoint = deployment.checkpoint(&writer).block_on().unwrap();
         let staged = checkpoint.stage(&writer).unwrap();
         assert_eq!(checkpoint.stage(&Writer { registry: b, ..writer }).unwrap(), staged);
         let op = plan.operation();
@@ -194,6 +198,31 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
         assert_eq!(next.steps()[0].existing, Some(id));
         assert_eq!(next.steps()[0].action, gesta_iac::Action::Noop);
         assert_eq!(sends.get(), 1);
+        let mut updated = Stack::new(binding.address().clone());
+        updated.add("mail", Queue { delay: 8 });
+        let current = a.deployment_snapshot(&binding, &key).unwrap();
+        let owner = current.owner(id).unwrap().clone();
+        let (change, _) = current.plan(&updated, &providers, BTreeMap::new()).unwrap();
+        assert_eq!(change.steps()[0].action, gesta_iac::Action::Update);
+        let operation = gesta_iac::identity::OperationId::candidate().unwrap();
+        let batch = change.compile(&writer, operation, quote).unwrap();
+        let run = batch
+            .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+            .unwrap();
+        run.admit(&writer).unwrap();
+        let id2 = run.batch().approvals().order()[0];
+        assert_eq!(
+            run.dispatch(&writer, id2).block_on().unwrap(),
+            gesta_iac::registered::Outcome::Observed
+        );
+        let cp = run.checkpoint(&writer).block_on().unwrap();
+        cp.stage(&writer).unwrap();
+        b.finish_deployment(&active, operation, writer.clock).unwrap();
+        let result = a.deployment_snapshot(&binding, &key).unwrap();
+        assert_eq!(result.owner(id), Some(&owner));
+        let (next, _) = result.plan(&updated, &providers, BTreeMap::new()).unwrap();
+        assert_eq!(next.steps()[0].action, gesta_iac::Action::Noop);
+        assert_eq!(sends.get(), 2);
     });
 }
 
@@ -321,8 +350,7 @@ fn fresh_approvals_bind_typed_children_without_changing_the_store() {
         for &id in deployment.batch().approvals().order() {
             assert_eq!(deployment.dispatch(&writer, id).block_on().unwrap(), Outcome::Observed);
         }
-        let cursor =
-            deployment.initial_checkpoint(&writer).block_on().unwrap().stage(&writer).unwrap();
+        let cursor = deployment.checkpoint(&writer).block_on().unwrap().stage(&writer).unwrap();
         assert_eq!(cursor["phase"], "inventory");
         drop(deployment);
         drop(preview);

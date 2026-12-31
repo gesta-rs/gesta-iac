@@ -8,6 +8,7 @@ use crate::{
 };
 pub use checkpoint::{CheckpointProof, CopyObservation};
 pub use resources::ResourceIndexPlan;
+pub(crate) use resources::{evidence_index, ownership_index};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::str::FromStr;
@@ -313,6 +314,27 @@ pub(crate) fn read_path<K: Copy + Ord + FromStr>(
         1,
     )?;
     selected.ok_or(Error::MissingObject)
+}
+
+pub(crate) fn proof_path<'a, K: Copy + Ord + FromStr>(
+    root: &Value,
+    key: K,
+    pages: &'a std::collections::BTreeMap<String, Vec<u8>>,
+    out: &mut Vec<&'a [u8]>,
+) -> Result<(), Error> {
+    walk(
+        &mut |id| {
+            let bytes = pages.get(id).ok_or(Error::MissingObject)?;
+            out.push(bytes);
+            checked_page(id, bytes)
+        },
+        root,
+        key,
+        &mut |_, _| Ok(()),
+        None,
+        None,
+        1,
+    )
 }
 
 fn walk<K: Copy + Ord + FromStr>(

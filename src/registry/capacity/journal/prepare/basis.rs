@@ -27,6 +27,10 @@ struct EvidenceProof {
 }
 
 impl DispatchBasis {
+    pub(crate) fn frames(&self, id: ResourceId, evidence: EvidenceId) -> Option<(&[u8], &[u8])> {
+        let proof = self.resources.get(&id)?;
+        Some((&proof.resource, &proof.copies.get(&evidence)?.evidence))
+    }
     pub fn head(&self) -> &[u8] {
         &self.head
     }
@@ -55,6 +59,25 @@ impl DispatchBasis {
 }
 
 impl Registry {
+    pub(crate) fn with_predecessor<T>(
+        &self,
+        g: &super::Grant,
+        plan: &crate::capacity::FrozenPlan,
+        clock: impl FnOnce() -> u64,
+        build: impl FnOnce(&dyn Fn(&str) -> Result<Vec<u8>, Denied>) -> Result<T, Denied>,
+    ) -> Result<T, Error> {
+        self.read(|s| {
+            s.check_writer(g, clock())?;
+            let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+            let work = book.checked(g, plan)?;
+            let prior = book.published.get(&g.stage);
+            if prior.is_some_and(|p| p.base != work.base) {
+                return Err(Refusal::StalePlan.into());
+            }
+            Ok(build(&|id| prior.ok_or(Denied::MissingObject)?.object(id))?)
+        })
+    }
+
     /// Read only the requested held copies, sharing resource and ownership paths
     /// across copies of the same resource. No reader pin survives this read.
     pub fn dispatch_basis(

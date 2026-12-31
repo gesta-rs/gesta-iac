@@ -1,17 +1,26 @@
 use super::{
-    Error, MAX_DEPTH, MAX_FRAME, MAX_PAGE, ResourceId, Value, checked_page, digest, fields, rows,
-    transport,
+    Error, EvidenceId, MAX_DEPTH, MAX_FRAME, MAX_PAGE, ResourceId, Value, checked_page, digest,
+    fields, rows, transport,
 };
 use crate::dispatch::index::finish;
+use serde::Serialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::str::FromStr;
 
 #[cfg(test)]
 mod tests;
 const FANOUT: usize = 256;
 type Change<'a> = (ResourceId, Option<&'a [u8]>);
-type Row = (ResourceId, Value);
+type Row<K> = (K, Value);
+
+#[derive(Default, Debug)]
+pub(crate) struct IndexPlan {
+    pub root: Option<String>,
+    pub pages: BTreeMap<String, Vec<u8>>,
+    pub predecessor: BTreeMap<String, Vec<u8>>,
+}
 
 /// The resource part of a candidate head. Pages and versions contain only new
 /// content. Predecessor pages are proof inputs, not new inventory entries.
@@ -25,23 +34,23 @@ pub struct ResourceIndexPlan<'a> {
     pub removed: BTreeSet<ResourceId>,
 }
 
-#[derive(Default)]
-struct Block {
+struct Block<K> {
     branch: bool,
-    entries: Vec<Row>,
+    entries: Vec<Row<K>>,
 }
 
-struct Child {
-    first: ResourceId,
-    end: Option<ResourceId>,
+struct Child<K> {
+    first: K,
+    end: Option<K>,
     hash: String,
-    edited: Option<Block>,
+    edited: Option<Block<K>>,
     sparse: bool,
 }
 
-struct Planner<'a, R> {
-    plan: ResourceIndexPlan<'a>,
+struct Planner<R> {
+    plan: IndexPlan,
     read: R,
+    validate: fn(&Value) -> Result<(), Error>,
     deepest: usize,
 }
 
@@ -54,6 +63,99 @@ impl<'a> ResourceIndexPlan<'a> {
         changes: &[Change<'a>],
         read: impl FnMut(&str) -> Result<Vec<u8>, Error>,
     ) -> Result<Self, Error> {
+        let mut versions = BTreeMap::new();
+        let mut removed = BTreeSet::new();
+        let plan = IndexPlan::build(root, changes, read, validate_frame, |entries, id, frame| {
+            if let Some(bytes) = frame {
+                return put_frame(entries, id, bytes, Some(&mut versions));
+            }
+            Ok(entries.remove(&id).is_some() && removed.insert(id))
+        })?;
+        Ok(Self {
+            root: plan.root,
+            pages: plan.pages,
+            predecessor: plan.predecessor,
+            versions,
+            removed,
+        })
+    }
+}
+
+fn validate_owner(value: &Value) -> Result<(), Error> {
+    if transport::counter(value)? == 0 {
+        return Err(Error::InvalidIndex);
+    }
+    Ok(())
+}
+
+pub(crate) fn ownership_index(
+    root: Option<&str>,
+    changes: &[(ResourceId, Option<u64>)],
+    read: impl FnMut(&str) -> Result<Vec<u8>, Error>,
+) -> Result<IndexPlan, Error> {
+    IndexPlan::build(root, changes, read, validate_owner, |entries, id, generation| {
+        let Some(generation) = generation else {
+            return Ok(entries.remove(&id).is_some());
+        };
+        let value = Value::from(generation);
+        validate_owner(&value)?;
+        Ok(entries.insert(id, value).is_none_or(|old| old != generation))
+    })
+}
+
+fn validate_frame(value: &Value) -> Result<(), Error> {
+    let [length, version] = fields(value, ["length", "version"])?;
+    digest(version)?;
+    if !(1..=MAX_FRAME as u64).contains(&transport::counter(length)?) {
+        return Err(Error::InvalidIndex);
+    }
+    Ok(())
+}
+
+fn put_frame<'a, K: Ord>(
+    entries: &mut BTreeMap<K, Value>,
+    id: K,
+    bytes: &'a [u8],
+    versions: Option<&mut BTreeMap<String, &'a [u8]>>,
+) -> Result<bool, Error> {
+    if bytes.is_empty() || bytes.len() > MAX_FRAME {
+        return Err(Error::TooLarge);
+    }
+    let hash = finish(Sha256::new(), bytes);
+    if let Some(v) = entries.get(&id)
+        && v.get("version").and_then(Value::as_str) == Some(&hash)
+    {
+        if v.get("length").and_then(Value::as_u64) != Some(bytes.len() as u64) {
+            return Err(Error::InvalidIndex);
+        }
+        return Ok(false);
+    }
+    if let Some(versions) = versions {
+        versions.insert(hash.clone(), bytes);
+    }
+    entries.insert(id, json!({"length":bytes.len(),"version":hash}));
+    Ok(true)
+}
+
+pub(crate) fn evidence_index(
+    root: Option<&str>,
+    changes: &[(EvidenceId, Option<&[u8]>)],
+    read: impl FnMut(&str) -> Result<Vec<u8>, Error>,
+) -> Result<IndexPlan, Error> {
+    IndexPlan::build(root, changes, read, validate_frame, |entries, id, frame| match frame {
+        Some(bytes) => put_frame(entries, id, bytes, None),
+        None => Ok(entries.remove(&id).is_some()),
+    })
+}
+
+impl IndexPlan {
+    fn build<K: Copy + Ord + FromStr + Serialize, V: Copy>(
+        root: Option<&str>,
+        changes: &[(K, Option<V>)],
+        read: impl FnMut(&str) -> Result<Vec<u8>, Error>,
+        validate: fn(&Value) -> Result<(), Error>,
+        mut update: impl FnMut(&mut BTreeMap<K, Value>, K, Option<V>) -> Result<bool, Error>,
+    ) -> Result<Self, Error> {
         if root.is_some_and(|id| !transport::valid_hash(id))
             || changes.windows(2).any(|pair| matches!(pair,[a,b] if a.0>=b.0))
         {
@@ -62,12 +164,12 @@ impl<'a> ResourceIndexPlan<'a> {
         if changes.is_empty() {
             return Ok(Self { root: root.map(str::to_owned), ..Self::default() });
         }
-        let mut planner = Planner { plan: Self::default(), read, deepest: 1 };
+        let mut planner = Planner { plan: Self::default(), read, validate, deepest: 1 };
         let mut block = match root {
             Some(id) => planner.load(id, None, None, 1)?,
-            None => Block::default(),
+            None => Block { branch: false, entries: Vec::new() },
         };
-        if !planner.edit(&mut block, changes, None, 1)? {
+        if !planner.edit(&mut block, changes, None, 1, &mut update)? {
             planner.plan.root = root.map(str::to_owned);
             return Ok(planner.plan);
         }
@@ -93,77 +195,54 @@ impl<'a> ResourceIndexPlan<'a> {
     }
 }
 
-impl<'a, R: FnMut(&str) -> Result<Vec<u8>, Error>> Planner<'a, R> {
-    fn load(
+impl<R: FnMut(&str) -> Result<Vec<u8>, Error>> Planner<R> {
+    fn load<K: Copy + Ord + FromStr>(
         &mut self,
         id: &str,
-        first: Option<ResourceId>,
-        end: Option<ResourceId>,
+        first: Option<K>,
+        end: Option<K>,
         depth: usize,
-    ) -> Result<Block, Error> {
+    ) -> Result<Block<K>, Error> {
         if depth > MAX_DEPTH {
             return Err(Error::TooLarge);
         }
         self.deepest = self.deepest.max(depth);
-        let bytes = (self.read)(id)?;
-        let page = checked_page(id, &bytes)?;
-        let mut block = Block::default();
+        let page = if let Some(bytes) = self.plan.predecessor.get(id) {
+            transport::parse(bytes)?
+        } else {
+            let bytes = (self.read)(id)?;
+            let page = checked_page(id, &bytes)?;
+            self.plan.predecessor.insert(id.to_owned(), bytes);
+            page
+        };
+        let mut block = Block { branch: false, entries: Vec::new() };
         rows(&page, first, end, |branch, key, value, _| {
             if !branch {
-                let [length, version] = fields(value, ["length", "version"])?;
-                digest(version)?;
-                if !(1..=MAX_FRAME as u64).contains(&transport::counter(length)?) {
-                    return Err(Error::InvalidIndex);
-                }
+                (self.validate)(value)?;
             }
             block.branch = branch;
             block.entries.push((key, value.clone()));
             Ok(())
         })?;
-        self.plan.predecessor.insert(id.to_owned(), bytes);
         Ok(block)
     }
 
-    fn leaf(&mut self, block: &mut Block, changes: &[Change<'a>]) -> Result<bool, Error> {
-        let mut changed = false;
-        let mut entries: BTreeMap<_, _> = std::mem::take(&mut block.entries).into_iter().collect();
-        for &(id, frame) in changes {
-            let Some(bytes) = frame else {
-                if entries.remove(&id).is_some() {
-                    self.plan.removed.insert(id);
-                    changed = true;
-                }
-                continue;
-            };
-            if bytes.is_empty() || bytes.len() > MAX_FRAME {
-                return Err(Error::TooLarge);
-            }
-            let hash = finish(Sha256::new(), bytes);
-            if let Some(v) = entries.get(&id)
-                && v.get("version").and_then(Value::as_str) == Some(&hash)
-            {
-                if v.get("length").and_then(Value::as_u64) != Some(bytes.len() as u64) {
-                    return Err(Error::InvalidIndex);
-                }
-                continue;
-            }
-            entries.insert(id, json!({"length":bytes.len(),"version":hash}));
-            self.plan.versions.insert(hash, bytes);
-            changed = true;
-        }
-        block.entries = entries.into_iter().collect();
-        Ok(changed)
-    }
-
-    fn edit(
+    fn edit<K: Copy + Ord + FromStr + Serialize, V: Copy>(
         &mut self,
-        block: &mut Block,
-        mut changes: &[Change<'a>],
-        end: Option<ResourceId>,
+        block: &mut Block<K>,
+        mut changes: &[(K, Option<V>)],
+        end: Option<K>,
         depth: usize,
+        update: &mut impl FnMut(&mut BTreeMap<K, Value>, K, Option<V>) -> Result<bool, Error>,
     ) -> Result<bool, Error> {
         if !block.branch {
-            return self.leaf(block, changes);
+            let mut changed = false;
+            let mut entries = std::mem::take(&mut block.entries).into_iter().collect();
+            for &(id, value) in changes {
+                changed |= update(&mut entries, id, value)?;
+            }
+            block.entries = entries.into_iter().collect();
+            return Ok(changed);
         }
         let mut changed = false;
         let mut children = VecDeque::new();
@@ -179,7 +258,7 @@ impl<'a, R: FnMut(&str) -> Result<Vec<u8>, Error>> Planner<'a, R> {
             if !batch.is_empty() {
                 let mut page = self.load(&child.hash, Some(first), upper, depth + 1)?;
                 let before = page.entries.len();
-                if self.edit(&mut page, batch, upper, depth + 1)? {
+                if self.edit(&mut page, batch, upper, depth + 1, update)? {
                     changed = true;
                     if page.entries.is_empty() {
                         continue;
@@ -204,32 +283,12 @@ impl<'a, R: FnMut(&str) -> Result<Vec<u8>, Error>> Planner<'a, R> {
                 let mut level = depth;
                 while let Some((first, id)) = link {
                     level += 1;
-                    if level > MAX_DEPTH {
-                        return Err(Error::TooLarge);
-                    }
-                    let page = if let Some(bytes) = self.plan.predecessor.get(&id) {
-                        transport::parse(bytes)?
+                    let mut page = self.load(&id, Some(first), child.end, level)?;
+                    link = if page.branch {
+                        let (key, value) = page.entries.pop().ok_or(Error::InvalidIndex)?;
+                        Some((key, digest(&value)?.to_owned()))
                     } else {
-                        self.load(&id, Some(first), child.end, level)?;
-                        transport::parse(
-                            self.plan.predecessor.get(&id).ok_or(Error::InvalidIndex)?,
-                        )?
-                    };
-                    link = match page
-                        .get("children")
-                        .and_then(Value::as_array)
-                        .and_then(|rows| rows.last())
-                    {
-                        None => None,
-                        Some(row) => {
-                            let [key, value] = fields(row, ["first", "page"])?;
-                            Some((
-                                key.as_str()
-                                    .and_then(|s| s.parse().ok())
-                                    .ok_or(Error::InvalidIndex)?,
-                                digest(value)?.to_owned(),
-                            ))
-                        }
+                        None
                     };
                 }
             }
@@ -261,13 +320,17 @@ impl<'a, R: FnMut(&str) -> Result<Vec<u8>, Error>> Planner<'a, R> {
         }
         Ok(true)
     }
-    fn materialize(&mut self, child: Child, depth: usize) -> Result<Block, Error> {
+    fn materialize<K: Copy + Ord + FromStr>(
+        &mut self,
+        child: Child<K>,
+        depth: usize,
+    ) -> Result<Block<K>, Error> {
         match child.edited {
             Some(page) => Ok(page),
             None => self.load(&child.hash, Some(child.first), child.end, depth),
         }
     }
-    fn pack(&mut self, block: Block) -> Result<Vec<Row>, Error> {
+    fn pack<K: Copy + Serialize>(&mut self, block: Block<K>) -> Result<Vec<Row<K>>, Error> {
         if block.entries.is_empty() {
             return Ok(Vec::new());
         }

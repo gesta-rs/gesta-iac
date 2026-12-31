@@ -47,6 +47,7 @@ pub struct Batch<'a> {
     pub(super) approvals: Approvals,
     pub(super) basis: DispatchBasis,
     pub(super) copies: BTreeMap<DispatchId, EvidenceId>,
+    pub(super) owners: BTreeMap<ResourceId, crate::ownership::Owner>,
 }
 impl<'a> Batch<'a> {
     pub fn approvals(&self) -> &Approvals {
@@ -176,14 +177,10 @@ impl<'a> Plan<'a> {
             return Err(Error::Stale);
         }
         let mut targets = Vec::new();
-        let mut held = BTreeMap::new();
+        let mut owners = BTreeMap::new();
         for (&id, old) in &self.previous {
             if snapshot.resource(id).ok_or(Error::Stale)?.payload()? != old.record.payload()? {
                 return Err(Error::Stale);
-            }
-            let owner = snapshot.owner(id).ok_or(Error::Inventory)?;
-            for copy in owner.instances() {
-                held.insert((id, copy.id), copy.evidence);
             }
         }
         let mut declarations = Vec::new();
@@ -206,12 +203,24 @@ impl<'a> Plan<'a> {
             let old =
                 step.existing.map(|id| self.previous(id).ok_or(Error::Inventory)).transpose()?;
             let mut push = |action, prior: Option<&'p Value>| -> Result<(), Error> {
-                let evidence = prior
-                    .map(|copy| held.get(&(id, instance(copy)?)).copied().ok_or(Error::Inventory))
-                    .transpose()?;
-                if let Some(e) = evidence {
-                    targets.push((id, e))
-                }
+                let evidence = if let Some(copy) = prior {
+                    let target = instance(copy)?;
+                    let owner = snapshot.owner(id).ok_or(Error::Inventory)?;
+                    if let std::collections::btree_map::Entry::Vacant(entry) = owners.entry(id) {
+                        targets.extend(owner.instances().iter().map(|c| (id, c.evidence)));
+                        entry.insert(owner.clone());
+                    }
+                    Some(
+                        owner
+                            .instances()
+                            .iter()
+                            .find(|c| c.id == target)
+                            .ok_or(Error::Inventory)?
+                            .evidence,
+                    )
+                } else {
+                    None
+                };
                 work.push((step, entry, id, action, prior, evidence));
                 Ok(())
             };
@@ -382,6 +391,7 @@ impl<'a> Plan<'a> {
         Ok(Batch {
             base,
             pin: self.pin.clone(),
+            owners,
             providers: self.providers,
             declarations,
             bound,
