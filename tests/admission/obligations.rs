@@ -1,0 +1,146 @@
+use super::*;
+use gesta_iac::dispatch::ObligationUpdate;
+use serde_json::json;
+
+fn update(name: &str) -> ObligationUpdate {
+    let mut v = body(name);
+    v.as_object_mut().unwrap().remove("grant");
+    from_value(v).unwrap()
+}
+
+#[test]
+fn only_observed_work_leaves_the_outstanding_set() {
+    both(QUOTA, |a, b, g| {
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        charge(a, b, &g, "reserve-capacity");
+        let plan = plan(&g, "partial-freeze");
+        call(a, &g, Step::Freeze(&plan)).unwrap();
+        let Receipt::Admitted(ack) = call(b, &g, Step::Admit).unwrap() else { panic!() };
+        call(a, &g, Step::ConfirmBounds(&ack)).unwrap();
+        let now = || 3000;
+        let steps = OBJECTS[plan.root().unwrap()]["entries"].as_array().unwrap();
+        for (i, step) in steps.iter().enumerate() {
+            let mut declaration = to_value(row()).unwrap();
+            declaration["key"]["name"] = json!(format!("queue-{i}"));
+            declaration["resource"] = step["value"]["resource"].clone();
+            declaration["instance"] = step["value"]["instance"].clone();
+            let r: Row = from_value(declaration).unwrap();
+            a.reserve_declaration(&g, r.clone(), now).unwrap();
+            b.reserve_owner(&g, &r, &plan, now).unwrap();
+        }
+        let mark = body("partial-mark");
+        let members: Vec<_> = from_value(mark["members"].clone()).unwrap();
+        a.mark_dirty(&g, &plan, 0, &members, mark["root"].as_str().unwrap(), now).unwrap();
+        let secret = Key::parse("ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8").unwrap();
+        let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+        let versions: Value =
+            serde_json::from_str(include_str!("../fixtures/m32-1/v9/versions.json")).unwrap();
+        let predecessor = canonical(&OBJECTS[&base().head]).unwrap();
+        let write = |writer: &Grant, i: usize, name: &str, time| {
+            let step = &steps[i];
+            let intent = decode(
+                versions[step["value"]["intent"]["version"].as_str().unwrap()].as_str().unwrap(),
+            )
+            .unwrap();
+            let dispatch = from_value(step["key"].clone()).unwrap();
+            let c = Create {
+                binding: &binding,
+                plan: &plan,
+                key: &key,
+                dispatch,
+                predecessor: &predecessor,
+                intent: &intent,
+            };
+            let v = body(name);
+            let frame = decode(v["record"].as_str().unwrap()).unwrap();
+            let request = JournalWrite {
+                frame: &frame,
+                expected: v["expected"].as_str(),
+                dirty_generation: v["dirty_generation"].as_u64(),
+            };
+            let entry = a.record_create(writer, &c, request, || time).unwrap();
+            assert_eq!(entry.version, ok(name)["version"]);
+            if entry.outcome == "pending" {
+                let approval = plan.open_intent(&binding, &key, dispatch, &intent).unwrap();
+                b.admit_create(writer, &c, approval.payload().unwrap(), &entry.version, 1, || time)
+                    .unwrap();
+            }
+        };
+        for i in 0..3 {
+            write(&g, i, &format!("record-multi-start-{i}"), now());
+            write(&g, i, &format!("record-multi-end-{i}"), now());
+        }
+        let later = || g.expires_ms;
+        let next = b.acquire(g.stage, from_value(body("takeover")).unwrap(), later).unwrap();
+        let recovered = b.recover_plan(&next, later).unwrap();
+        let initial = update("recovery-obligations");
+        let before = a.dispatch_roots(&next, &recovered, later).unwrap();
+        assert_eq!(before.journal_root, initial.expected_journal);
+        assert_eq!(json!(before.resolution_root), ok("recover-pre-obligations")["resolution_root"]);
+        assert!(a.record_obligations(&g, &plan, &initial, later).is_err());
+        for i in 0..3 {
+            let mut bad = update("recovery-obligations");
+            bad.entries.remove(i);
+            assert_eq!(
+                a.record_obligations(&next, &recovered, &bad, later),
+                Err(D::InvalidObligations.into())
+            );
+        }
+        let mut bad = update("recovery-obligations");
+        bad.entries.swap(0, 1);
+        assert_eq!(
+            b.record_obligations(&next, &plan, &bad, later),
+            Err(D::InvalidObligations.into())
+        );
+        assert_eq!(a.dispatch_roots(&next, &plan, later).unwrap(), before);
+        let root = b.record_obligations(&next, &recovered, &initial, later).unwrap();
+        assert_eq!(json!(root), ok("recovery-obligations")["root"]);
+        assert_eq!(
+            a.record_obligations(&next, &plan, &initial, later),
+            Err(D::StaleObligations.into())
+        );
+        let page = |name: &str| {
+            let req = body(name);
+            a.obligations(
+                &next,
+                &plan,
+                req["root"].as_str(),
+                from_value(req["after"].clone()).unwrap(),
+                2,
+                later,
+            )
+        };
+        for name in ["recover-obligations-0", "recover-obligations-1"] {
+            assert_eq!(page(name).unwrap(), *ok(name));
+        }
+        let resolution = body("partial-checkpoint")["checkpoint"]["resolution_root"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let resolved = b.resolutions(&next, &plan, Some(&resolution), None, 4, later).unwrap();
+        assert_eq!(resolved["entries"], OBJECTS[&resolution]["entries"]);
+        write(&next, 1, "record-multi-resolved", later());
+        assert_eq!(page("recover-obligations-0").unwrap(), *ok("recover-obligations-0"));
+        for name in ["stale-phase", "stale-expected_root", "stale-expected_journal"] {
+            assert_eq!(
+                a.record_obligations(&next, &plan, &update(name), later),
+                Err(D::StaleObligations.into())
+            );
+        }
+        let settled =
+            a.record_obligations(&next, &plan, &update("settle-obligations"), later).unwrap();
+        assert_eq!(json!(settled), ok("settle-obligations")["root"]);
+        assert_eq!(page("recover-obligations-1"), Err(D::StaleCursor.into()));
+        let roots = b.dispatch_roots(&next, &plan, later).unwrap();
+        assert_eq!(roots.obligations_root, settled);
+        assert_eq!(roots.resolution_root, Some(resolution));
+        assert_eq!(
+            json!(roots.journal_root),
+            body("partial-checkpoint")["checkpoint"]["journal_root"]
+        );
+        assert_eq!(
+            b.obligations(&next, &plan, settled.as_deref(), None, 256, later).unwrap(),
+            json!({"entries":body("settle-obligations")["entries"],"next":null})
+        );
+    });
+}

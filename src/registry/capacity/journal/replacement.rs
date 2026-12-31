@@ -169,7 +169,7 @@ impl Binding {
         };
         match slot.resolution.action.as_str() {
             "update" => {
-                slot.resolution.mode == "reduced"
+                matches!(slot.resolution.mode.as_str(), "reduced" | "refused")
                     && hold.successor.is_none()
                     && id == self.first
                     && self.copies.first() == Some(&instance)

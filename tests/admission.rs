@@ -1,5 +1,7 @@
 #[path = "admission/existing.rs"]
 mod existing;
+#[path = "admission/obligations.rs"]
+mod obligations;
 #[path = "admission/prepare.rs"]
 mod prepare;
 #[path = "admission/provider.rs"]

@@ -91,6 +91,7 @@ impl Work {
             dirty: dirty.unwrap_or(&self.base.dirty).clone(),
             journal_root: dispatch::journal_root(slots.values().map(|s| &s.entry))?,
             resolution_root: dispatch::resolution_root(self.journal.resolutions())?,
+            obligations_root: self.journal.obligations.root()?,
         })
     }
     fn maintenance(&self) -> bool {
@@ -437,6 +438,7 @@ impl Registry {
             if version(predecessor)!=w.base.head || reader.predecessor!=counter(&base,"revision")? || reader.reservation!=w.reservation()?{return Err(Refusal::StalePlan.into());}
             let j=&w.journal;
             j.require_releases()?;
+            if !j.obligations.is_empty(){return Err(Denied::Blocked.into());}
             let maintenance=w.maintenance();
             if maintenance && inputs.deleted.is_some(){return Err(Denied::Blocked.into());}
             let mut members=std::borrow::Cow::Borrowed(&j.members);

@@ -1,0 +1,215 @@
+use super::{
+    Denied, Error, FrozenPlan, Grant, Journal, Mode, Refusal, Registry, Resolution, Work, dispatch,
+};
+use crate::{
+    dispatch::{Obligation, ObligationEntry, ObligationReason as Reason, ObligationUpdate},
+    identity::{DispatchId, ResourceId, StageId},
+    registry::Action,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    ops::Bound::{Excluded, Unbounded},
+};
+
+#[derive(Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Index {
+    rows: BTreeMap<ResourceId, Obligation>,
+    pub(super) blocked: BTreeMap<DispatchId, Resolution>,
+}
+
+impl Index {
+    pub(super) fn root(&self) -> Result<Option<String>, Denied> {
+        dispatch::ordered_root(self.rows.iter().map(|(&id, row)| (id, row)))
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    fn derive(j: &Journal, plan: &FrozenPlan) -> Result<Self, Denied> {
+        let mut index = Self::default();
+        for id in plan.dispatch_ids() {
+            let step = plan.dispatch(id).ok_or(Denied::MissingObject)?;
+            let value = if let Some(slot) = j.slots.get(&id) {
+                j.check_slot(plan, slot)?;
+                let reason = match slot.entry.outcome.as_str() {
+                    "observed" | "deleted" | "deleted_prior" => continue,
+                    "unknown" => Reason::Unknown,
+                    "failed" => Reason::Failed,
+                    _ => return Err(Denied::Blocked),
+                };
+                Obligation { dispatch: Some(id), reason }
+            } else if j.reductions.get(&id).is_some_and(|r| r.resolution.mode == "satisfied") {
+                continue;
+            } else {
+                // Frozen prerequisites can point forward. Stop at the first journal
+                // record or a chain already proven to end in a definitive refusal.
+                let mut next = id;
+                while !index.blocked.contains_key(&next) {
+                    if let Some(slot) = j.slots.get(&next) {
+                        if slot.entry.outcome != "failed" {
+                            return Err(Denied::Blocked);
+                        }
+                        break;
+                    }
+                    let missing = plan.dispatch(next).ok_or(Denied::MissingObject)?;
+                    if j.reductions.contains_key(&next) {
+                        return Err(Denied::Blocked);
+                    }
+                    index.blocked.insert(
+                        next,
+                        Resolution {
+                            action: missing.action().into(),
+                            instance: missing.instance,
+                            intent: missing.version.clone(),
+                            mode: "blocked".into(),
+                        },
+                    );
+                    next = missing.requires.ok_or(Denied::Blocked)?;
+                }
+                Obligation { dispatch: None, reason: Reason::Blocked }
+            };
+            if index.rows.insert(step.resource, value).is_some() {
+                return Err(Denied::InvalidObligations);
+            }
+        }
+        Ok(index)
+    }
+
+    pub(super) fn validate(&self, j: &Journal, w: &Work, stage: StageId) -> Result<(), Error> {
+        if self.rows.is_empty() && self.blocked.is_empty() {
+            return Ok(());
+        }
+        let root = w.frozen.as_ref().and_then(|f| f.plan_root.as_deref()).ok_or(Error::Recovery)?;
+        let plan = FrozenPlan::restore(stage, w.open.operation, root, &w.plan_pages)?;
+        for (&id, row) in &self.rows {
+            match row.dispatch {
+                Some(d) => {
+                    let slot = j.slots.get(&d).ok_or(Error::Recovery)?;
+                    // A settlement can precede the next obligations CAS.
+                    if slot.entry.resource != id
+                        || row.reason == Reason::Blocked
+                        || (row.reason == Reason::Failed && slot.entry.outcome != "failed")
+                    {
+                        return Err(Error::Recovery);
+                    }
+                }
+                None if row.reason == Reason::Blocked => {}
+                None => return Err(Error::Recovery),
+            }
+        }
+        let mut blocked = 0;
+        for (&id, r) in &self.blocked {
+            let step = plan.dispatch(id).ok_or(Error::Recovery)?;
+            let dep = step.requires.ok_or(Error::Recovery)?;
+            if j.slots.contains_key(&id)
+                || j.reductions.contains_key(&id)
+                || r.mode != "blocked"
+                || r.intent != step.version
+                || r.action != step.action()
+                || r.instance != step.instance
+                || self.rows.get(&step.resource).is_none_or(|row| row.reason != Reason::Blocked)
+                || !(self.blocked.contains_key(&dep)
+                    || j.slots.get(&dep).is_some_and(|s| s.entry.outcome == "failed"))
+            {
+                return Err(Error::Recovery);
+            }
+            blocked += 1;
+        }
+        if blocked != self.rows.values().filter(|row| row.reason == Reason::Blocked).count() {
+            return Err(Error::Recovery);
+        }
+        Ok(())
+    }
+}
+
+impl Registry {
+    /// Replace the complete outstanding set at one phase, journal root and prior
+    /// obligations root. Re-read the roots after a stale comparison or lost answer.
+    pub fn record_obligations(
+        &self,
+        g: &Grant,
+        plan: &FrozenPlan,
+        update: &ObligationUpdate,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Option<String>, Error> {
+        self.update(false, |s| {
+            s.check_writer(g, clock())?;
+            g.authorize(Action::Record, update.operation, None, None)?;
+            if update.operation != plan.operation() {
+                return Err(Error::WrongOperation);
+            }
+            let book = s.ledger.as_mut().ok_or(Refusal::BoundsPending)?;
+            let w = book.checked(g, plan)?;
+            let j = &w.journal;
+            let phase = if g.mode == Mode::RecoveryOnly { "recovering" } else { "reserved" };
+            if j.prepared()
+                || update.phase != phase
+                || j.obligations.root()? != update.expected_root
+                || dispatch::journal_root(j.slots.values().map(|s| &s.entry))?
+                    != update.expected_journal
+            {
+                return Err(Denied::StaleObligations.into());
+            }
+            j.require_releases()?;
+            if update.entries.len() as u64 > plan.resources() {
+                return Err(Denied::InvalidObligations.into());
+            }
+            let index = Index::derive(j, plan)?;
+            if !index
+                .rows
+                .iter()
+                .map(|(&key, &value)| ObligationEntry { key, value })
+                .eq(update.entries.iter().copied())
+            {
+                return Err(Denied::InvalidObligations.into());
+            }
+            let root = index.root()?;
+            if index != j.obligations {
+                book.operations.get_mut(&g.stage).ok_or(Error::Recovery)?.journal.obligations =
+                    index;
+                s.writer_changed = true;
+            }
+            Ok(root)
+        })
+    }
+
+    /// Read at most 256 outstanding resources after an exclusive key at the given root.
+    pub fn obligations(
+        &self,
+        g: &Grant,
+        plan: &FrozenPlan,
+        root: Option<&str>,
+        after: Option<ResourceId>,
+        limit: usize,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Value, Error> {
+        if !(1..=256).contains(&limit) {
+            return Err(Error::InvalidLimit);
+        }
+        self.read(|s| {
+            s.check_writer(g, clock())?;
+            g.authorize(Action::Observe, plan.operation(), None, None)?;
+            let index = &s
+                .ledger
+                .as_ref()
+                .ok_or(Refusal::BoundsPending)?
+                .checked(g, plan)?
+                .journal
+                .obligations;
+            if index.root()?.as_deref() != root {
+                return Err(Denied::StaleCursor.into());
+            }
+            let mut rows = index.rows.range((after.map_or(Unbounded, Excluded), Unbounded));
+            let entries: Vec<_> = rows
+                .by_ref()
+                .take(limit)
+                .map(|(&key, &value)| ObligationEntry { key, value })
+                .collect();
+            let next = entries.last().filter(|_| rows.next().is_some()).map(|e| e.key);
+            Ok(json!({"entries":entries,"next":next}))
+        })
+    }
+}

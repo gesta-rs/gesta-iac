@@ -12,15 +12,32 @@ use crate::{
 use serde_json::{Value, json};
 use std::ops::Bound::{Excluded, Unbounded};
 
+impl Reduction {
+    pub(in crate::registry::capacity::journal) fn matches(&self, slot: &super::Stored) -> bool {
+        let actual = &slot.resolution;
+        let expected = &self.resolution;
+        actual.intent == expected.intent
+            && actual.instance == expected.instance
+            && actual.action == expected.action
+            && actual.mode
+                == if slot.entry.outcome == "failed" { "refused" } else { &expected.mode }
+    }
+}
+
 impl Journal {
     pub(in crate::registry::capacity::journal) fn resolutions(
         &self,
     ) -> impl Iterator<Item = (DispatchId, &Resolution)> {
         self.slots
             .iter()
-            .filter(|(_, s)| s.resolution.mode == "approved")
             .map(|(&id, s)| (id, &s.resolution))
-            .chain(self.reductions.iter().map(|(&id, r)| (id, &r.resolution)))
+            .chain(
+                self.reductions
+                    .iter()
+                    .filter(|(id, _)| !self.slots.contains_key(id))
+                    .map(|(&id, r)| (id, &r.resolution)),
+            )
+            .chain(self.obligations.blocked.iter().map(|(&id, r)| (id, r)))
     }
     pub(in crate::registry::capacity::journal) fn require_releases(&self) -> Result<(), Denied> {
         if self.reductions.values().any(|r| r.release.state != ReleaseState::Confirmed) {
@@ -42,9 +59,7 @@ impl Journal {
                 || hold.instance != release.instance
                 || binding.copies.first() != Some(&r.resolution.instance)
                 || match (self.slots.get(&id), &r.intent) {
-                    (Some(s), None) => {
-                        s.resolution != r.resolution || s.entry.resource != release.resource
-                    }
+                    (Some(s), None) => !r.matches(s) || s.entry.resource != release.resource,
                     (None, Some(intent)) => {
                         version(&transport::decode(intent).map_err(|_| Error::Recovery)?)
                             != release.intent
@@ -211,29 +226,39 @@ impl Registry {
                 return Err(Denied::StaleCursor.into());
             }
             let range = (after.map_or(Unbounded, Excluded), Unbounded);
-            let mut slots =
-                j.slots.range(range).filter(|(_, s)| s.resolution.mode == "approved").peekable();
+            let mut slots = j.slots.range(range).peekable();
             let mut reductions = j.reductions.range(range).peekable();
+            let mut blocked = j.obligations.blocked.range(range).peekable();
             let mut entries = Vec::new();
             let mut releases = Vec::new();
             let mut last = None;
-            while entries.len() < limit {
-                let (id, value) = if reductions
-                    .peek()
-                    .is_some_and(|(id, _)| slots.peek().is_none_or(|(other, _)| id < other))
-                {
-                    let (id, r) = reductions.next().ok_or(Error::Recovery)?;
-                    releases.push(&r.release);
-                    (id, &r.resolution)
-                } else if let Some((id, slot)) = slots.next() {
-                    (id, &slot.resolution)
-                } else {
+            let mut next = None;
+            while let Some(id) = [
+                slots.peek().map(|s| s.0),
+                reductions.peek().map(|r| r.0),
+                blocked.peek().map(|b| b.0),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            {
+                if entries.len() == limit {
+                    next = last;
                     break;
-                };
+                }
+                let reduction = reductions.next_if(|r| r.0 == id).map(|r| r.1);
+                if let Some(r) = reduction {
+                    releases.push(&r.release);
+                }
+                let value = slots
+                    .next_if(|s| s.0 == id)
+                    .map(|s| &s.1.resolution)
+                    .or_else(|| reduction.map(|r| &r.resolution))
+                    .or_else(|| blocked.next_if(|b| b.0 == id).map(|b| b.1))
+                    .ok_or(Error::Recovery)?;
                 entries.push(json!({"key":id,"value":value}));
                 last = Some(id);
             }
-            let next = last.filter(|_| slots.peek().is_some() || reductions.peek().is_some());
             Ok(json!({"entries":entries,"releases":releases,"next":next}))
         })
     }

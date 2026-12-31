@@ -35,6 +35,9 @@ fn checked<'a>(s: &'a State, g: &Grant, c: &Existing<'_>) -> Result<&'a Work, Er
     let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
     let w = book.checked(g, c.plan)?;
     let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
+    if w.journal.obligations.blocked.contains_key(&c.dispatch) {
+        return Err(Denied::Blocked.into());
+    }
     if !matches!(
         step.action(),
         "update"
@@ -371,7 +374,7 @@ impl Registry {
                 w.reservation()?,
                 slot.outcome_limit.min(MAX_FRAME as u64) as usize,
                 Deletion::load(w, c)?,
-                slot.resolution.mode == "reduced",
+                w.journal.reductions.contains_key(&c.dispatch),
             ))
         })?;
         let reader = JournalReader {
@@ -608,6 +611,9 @@ impl Registry {
             if let Some((new, encoded)) = next {
                 slot.entry = new;
                 slot.frame = encoded;
+                if slot.entry.outcome == "failed" {
+                    slot.resolution.mode = "refused".into();
+                }
             }
             slot.not_applied_final = negative;
             let outcome = match slot.entry.outcome.as_str() {

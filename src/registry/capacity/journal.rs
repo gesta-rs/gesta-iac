@@ -1,5 +1,6 @@
 mod execution;
 mod existing;
+mod obligations;
 mod prepare;
 pub(super) use prepare::Published;
 mod replacement;
@@ -29,6 +30,8 @@ pub(super) struct Journal {
     slots: BTreeMap<DispatchId, Stored>,
     #[serde(default)]
     reductions: BTreeMap<DispatchId, Reduction>,
+    #[serde(default)]
+    obligations: obligations::Index,
     existing: BTreeMap<ResourceId, Binding>,
     #[serde(default)]
     inventory: prepare::Inventory,
@@ -73,7 +76,7 @@ impl Journal {
             Some(r) => {
                 step.action() == "replace_create_first"
                     && step.instance == r.release.instance
-                    && slot.resolution == r.resolution
+                    && r.matches(slot)
                     && r.release.state == dispatch::ReleaseState::Confirmed
             }
             None => {
@@ -105,6 +108,7 @@ impl Journal {
     ) -> Result<(), Error> {
         self.inventory.validate().map_err(|_| Error::Recovery)?;
         self.validate_reductions(w)?;
+        self.obligations.validate(self, w, stage)?;
         if let Some(dirty) = &self.dirty {
             if self.members.is_empty()
                 || dirty.generation <= w.base.dirty.generation
@@ -159,7 +163,12 @@ impl Journal {
                 || e.operation != w.open.operation
                 || !self.members.contains(&e.resource)
                 || !owned
-                || (slot.resolution.mode != "approved" && !self.reductions.contains_key(id))
+                || match slot.resolution.mode.as_str() {
+                    "refused" => e.outcome != "failed",
+                    "approved" => e.outcome == "failed",
+                    "reduced" => e.outcome == "failed" || !self.reductions.contains_key(id),
+                    _ => true,
+                }
                 || slot.admitted_by.is_some() != (slot.attempt != 0)
                 || slot.attempt > MAX_COUNTER
                 || (slot.not_applied_final && e.outcome != "unknown")
@@ -415,6 +424,9 @@ impl Registry {
             }
             let old = w.journal.slots.get(&c.dispatch);
             if old.is_none() {
+                if w.journal.obligations.blocked.contains_key(&c.dispatch) {
+                    return Err(Denied::Blocked.into());
+                }
                 w.journal
                     .covers(step.resource, write.dirty_generation.ok_or(Denied::MissingDirty)?)?;
             }
@@ -510,7 +522,7 @@ impl Registry {
                 action: "create".into(),
                 instance: step.instance,
                 intent: step.version.clone(),
-                mode: "approved".into(),
+                mode: if entry.outcome == "failed" { "refused" } else { "approved" }.into(),
             };
             let stored = Stored {
                 entry: entry.clone(),

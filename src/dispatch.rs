@@ -68,6 +68,10 @@ pub enum Error {
     IntentMismatch,
     #[error("missing_object")]
     MissingObject,
+    #[error("stale_obligations")]
+    StaleObligations,
+    #[error("invalid_obligations")]
+    InvalidObligations,
     #[error("stale_journal")]
     StaleJournal,
     #[error("journal_identity")]
@@ -194,6 +198,7 @@ pub struct Roots {
     pub dirty: crate::capacity::Dirty,
     pub journal_root: Option<String>,
     pub resolution_root: Option<String>,
+    pub obligations_root: Option<String>,
 }
 
 /// Pinned inputs for an update, delete or cleanup. The driver supplies authenticated

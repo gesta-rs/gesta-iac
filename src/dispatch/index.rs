@@ -56,6 +56,40 @@ pub struct InstanceRelease {
     pub state: ReleaseState,
 }
 
+/// A blocked resource never started. Unknown and failed calls name their journal dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObligationReason {
+    Unknown,
+    Failed,
+    Blocked,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Obligation {
+    pub dispatch: Option<DispatchId>,
+    pub reason: ObligationReason,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObligationEntry {
+    pub key: ResourceId,
+    pub value: Obligation,
+}
+
+/// Complete ordered proposal, not a patch. Both expected roots compare even when null.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObligationUpdate {
+    pub operation: OperationId,
+    pub phase: String,
+    pub expected_journal: Option<String>,
+    pub expected_root: Option<String>,
+    pub entries: Vec<ObligationEntry>,
+}
+
 /// Each resource points to its own ordered dispatch index. A dispatch belongs to one resource.
 pub fn journal_root<'a>(
     rows: impl IntoIterator<Item = &'a JournalEntry>,
