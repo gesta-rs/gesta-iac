@@ -4,7 +4,7 @@
 mod checkpoint;
 pub use checkpoint::Checkpoint;
 mod compile;
-pub use compile::{Batch, Destination, Quote, Writer};
+pub use compile::{Batch, Destination, PinnedWriter, Quote, Writer};
 mod deployment;
 pub use deployment::{Budget, Deployment};
 mod dispatcher;
@@ -256,6 +256,19 @@ impl<'a> Plan<'a> {
         operation: OperationId,
         clock: impl FnOnce() -> u64,
     ) -> Result<(), Error> {
+        let bindings = registry.bind_references(grant.store, self.stack)?;
+        self.check_sample(grant, current, &bindings)?;
+        registry.check_writer(grant, clock)?;
+        grant.authorize(registry::Action::Deploy, operation, None, None)?;
+        Ok(())
+    }
+
+    fn check_sample(
+        &self,
+        grant: &Grant,
+        current: &Pin,
+        bindings: &registry::ReferenceBindings,
+    ) -> Result<(), Error> {
         let binding = &self.pin.binding;
         if current != &self.pin
             || grant.store != binding.store()
@@ -265,7 +278,6 @@ impl<'a> Plan<'a> {
         {
             return Err(Error::Stale);
         }
-        let bindings = registry.bind_references(grant.store, self.stack)?;
         if bindings.consumer.binding.as_ref() != Some(binding)
             || bindings.consumer.metadata.membership_generation != self.pin.membership_generation
             || bindings.producers.iter().map(|p| p.references.len()).sum::<usize>()
@@ -273,8 +285,6 @@ impl<'a> Plan<'a> {
         {
             return Err(Error::Stale);
         }
-        registry.check_writer(grant, clock)?;
-        grant.authorize(registry::Action::Deploy, operation, None, None)?;
         Ok(())
     }
 

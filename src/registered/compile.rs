@@ -20,6 +20,17 @@ pub struct Writer<'a> {
     pub clock: &'a dyn Fn() -> u64,
 }
 
+/// Authenticated inputs collected under a remote lease. `read` returns bytes
+/// from the pinned predecessor only. Nothing here authorizes a provider call.
+pub struct PinnedWriter<'a> {
+    pub grant: &'a Grant,
+    pub key: &'a RecordKey<'a>,
+    pub bindings: &'a crate::registry::ReferenceBindings,
+    pub pin: &'a crate::registry::ReadPin,
+    pub head: &'a Json,
+    pub read: &'a dyn Fn(&str) -> Result<Vec<u8>, crate::dispatch::Error>,
+}
+
 /// Input to a pure provider quote. A pinned lookup cannot be changed in place.
 pub struct Destination<'a> {
     pub path: &'a ResourcePath,
@@ -174,17 +185,65 @@ impl<'a> Plan<'a> {
     /// Only literal inputs can be frozen. A dependency on a future value needs a later plan.
     /// When old copies remain, first compile one maintenance layer in reverse dependency
     /// order. A disposition describes one copy per owner and cannot also delete its successor.
-    pub fn compile<'p>(
-        &'p self,
+    pub fn compile(
+        &self,
         writer: &Writer<'_>,
         operation: OperationId,
-        mut quote: impl FnMut(Destination<'_>) -> Result<Quote, Error>,
+        quote: impl FnMut(Destination<'_>) -> Result<Quote, Error>,
     ) -> Result<Batch<'a>, Error> {
         let binding = &self.pin.binding;
         let registry = writer.registry;
-        let mut snapshot = registry.deployment_snapshot(binding, writer.key)?;
+        let snapshot = registry.deployment_snapshot(binding, writer.key)?;
         self.check_scope(registry, writer.grant, &snapshot.pin, operation, writer.clock)?;
         let base = registry.current_base(binding)?;
+        self.compile_from(snapshot, base, writer.key, operation, quote, |_, base, targets| {
+            registry.dispatch_basis(binding, base, targets)
+        })
+    }
+
+    /// Compile from a fresh snapshot acquired after the lease. Recheck the
+    /// approved inventory and evidence, then seal the same requests as `compile`.
+    pub fn compile_pinned(
+        &self,
+        writer: &PinnedWriter<'_>,
+        snapshot: super::Snapshot,
+        operation: OperationId,
+        quote: impl FnMut(Destination<'_>) -> Result<Quote, Error>,
+    ) -> Result<Batch<'a>, Error> {
+        self.check_sample(writer.grant, &snapshot.pin, writer.bindings)?;
+        let binding = &self.pin.binding;
+        if writer.pin.stage != binding.stage()
+            || !writer.key.bound_to(binding.stack(), binding.stage())
+        {
+            return Err(Error::Stale);
+        }
+        writer.grant.authorize(crate::registry::Action::Deploy, operation, None, None)?;
+        self.compile_from(
+            snapshot,
+            writer.pin.base(),
+            writer.key,
+            operation,
+            quote,
+            |s, base, targets| {
+                DispatchBasis::from_pinned(writer.head, base, s, targets, writer.read)
+            },
+        )
+    }
+
+    fn compile_from<'p>(
+        &'p self,
+        mut snapshot: super::Snapshot,
+        base: Base,
+        key: &RecordKey<'_>,
+        operation: OperationId,
+        mut quote: impl FnMut(Destination<'_>) -> Result<Quote, Error>,
+        load: impl FnOnce(
+            &super::Snapshot,
+            &Base,
+            &[(ResourceId, EvidenceId)],
+        ) -> Result<DispatchBasis, crate::registry::Error>,
+    ) -> Result<Batch<'a>, Error> {
+        let binding = &self.pin.binding;
         if !transport::matches_digest(&base.head, &self.pin.head) {
             return Err(Error::Stale);
         }
@@ -286,7 +345,7 @@ impl<'a> Plan<'a> {
         if maintenance && work.is_empty() {
             return Err(Error::Inventory);
         }
-        let basis = registry.dispatch_basis(binding, &base, &targets)?;
+        let basis = load(&snapshot, &base, &targets)?;
         let mut records = Vec::with_capacity(work.len());
         let mut copies = BTreeMap::new();
         let mut last = BTreeMap::new();
@@ -355,9 +414,7 @@ impl<'a> Plan<'a> {
             };
             let physical = if let Some(e) = evidence {
                 let observation = basis
-                    .prior(id, e, |p| {
-                        writer.key.open(p.evidence, &Slot::new("evidence", id, None)?)
-                    })
+                    .prior(id, e, |p| key.open(p.evidence, &Slot::new("evidence", id, None)?))
                     .ok_or(Error::Inventory)??;
                 let data = observation.payload()?;
                 if field(data, "scope")?.bytes()? != scope
@@ -402,7 +459,7 @@ impl<'a> Plan<'a> {
                     call.record(operation, binding.stage(), &base.head, kind, deps)?;
                 if let Some(e) = call.evidence {
                     basis
-                        .prior(id, e, |p| p.verify(writer.key, &base, record.payload()?))
+                        .prior(id, e, |p| p.verify(key, &base, record.payload()?))
                         .ok_or(Error::Inventory)??;
                     copies.insert(dispatch, e);
                 }
@@ -420,7 +477,7 @@ impl<'a> Plan<'a> {
                 }
             }
         }
-        let approvals = Approvals::seal(binding, writer.key, operation, records)?;
+        let approvals = Approvals::seal(binding, key, operation, records)?;
         Ok(Batch {
             base,
             pin: self.pin.clone(),

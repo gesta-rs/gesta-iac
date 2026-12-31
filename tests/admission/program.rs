@@ -297,7 +297,32 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
             .plan(&stack, &providers, BTreeMap::new())
             .unwrap();
         let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
-        let compile = || preview.compile(&writer, open().operation, quote).unwrap();
+        let pin = b.pin_resources(&binding, &base(), writer.clock).unwrap();
+        let head = serde_json::from_slice(b.dispatch_basis(&binding, &base(), &[]).unwrap().head())
+            .unwrap();
+        let bindings = b.bind_references(g.store, &stack).unwrap();
+        let read = |_: &str| Err(gesta_iac::dispatch::Error::MissingObject);
+        let remote = gesta_iac::registered::PinnedWriter {
+            grant: &g,
+            key: &key,
+            bindings: &bindings,
+            pin: &pin,
+            head: &head,
+            read: &read,
+        };
+        let compile = || {
+            let current = gesta_iac::registered::Snapshot::from_pinned(
+                &binding,
+                g.membership_generation,
+                &pin,
+                &head,
+                [],
+                &key,
+                read,
+            )
+            .unwrap();
+            preview.compile_pinned(&remote, current, open().operation, quote).unwrap()
+        };
         let mut stale = g.clone();
         stale.membership_generation += 1;
         assert!(matches!(
@@ -322,6 +347,7 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
                 COSTS,
             )
             .unwrap();
+        b.unpin_resources(&binding, pin.id, writer.clock).unwrap();
         assert_eq!(free(b, &g), QUOTA);
         let batch = deployment.batch();
         let approvals = batch.approvals();

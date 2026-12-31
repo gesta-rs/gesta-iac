@@ -111,22 +111,12 @@ impl Registry {
             if base.dirty.root.is_some() {
                 return Err(Error::Recovery);
             }
-            let mut resources = BTreeMap::new();
-            for &(id, evidence) in targets {
-                let generation =
-                    held_generation(book.ok_or(Denied::StaleOwner)?, stage, id, evidence)?;
-                let proof = match resources.entry(id) {
-                    Entry::Occupied(entry) => entry.into_mut(),
-                    Entry::Vacant(entry) => entry.insert(prior.resource_proof(id, generation)?),
-                };
-                if let Entry::Vacant(entry) = proof.copies.entry(evidence) {
-                    entry.insert(prior.evidence_proof(evidence)?);
-                }
-            }
-            Ok(DispatchBasis {
-                head: transport::canonical(&prior.head).map_err(Denied::from)?,
-                resources,
-            })
+            Source { head: &prior.head, read: &|id| prior.object(id) }.collect(
+                targets,
+                |id, evidence| {
+                    held_generation(book.ok_or(Denied::StaleOwner)?, stage, id, evidence)
+                },
+            )
         })
     }
 }
@@ -150,14 +140,64 @@ pub(super) struct PriorFrames {
     pub(super) evidence: Vec<u8>,
 }
 
-impl Published {
+struct Source<'a> {
+    head: &'a super::Value,
+    read: &'a dyn Fn(&str) -> Result<Vec<u8>, Denied>,
+}
+
+impl DispatchBasis {
+    pub(crate) fn from_pinned(
+        head: &super::Value,
+        base: &Base,
+        snapshot: &crate::registered::Snapshot,
+        targets: &[(ResourceId, EvidenceId)],
+        read: &dyn Fn(&str) -> Result<Vec<u8>, Denied>,
+    ) -> Result<Self, Error> {
+        if super::hash(head)? != base.head
+            || base.dirty.root.is_some()
+            || base.ownership_epoch != snapshot.pin().ownership_epoch
+        {
+            return Err(Refusal::StalePlan.into());
+        }
+        Source { head, read }.collect(targets, |id, e| {
+            let owner = snapshot.owner(id).ok_or(Denied::StaleOwner)?;
+            if !owner.instances().iter().any(|c| c.evidence == e) {
+                return Err(Denied::StaleOwner);
+            }
+            Ok(owner.generation())
+        })
+    }
+}
+
+impl Source<'_> {
+    fn collect(
+        &self,
+        targets: &[(ResourceId, EvidenceId)],
+        generation: impl Fn(ResourceId, EvidenceId) -> Result<u64, Denied>,
+    ) -> Result<DispatchBasis, Error> {
+        let mut resources = BTreeMap::new();
+        for &(id, evidence) in targets {
+            let expected = generation(id, evidence)?;
+            let proof = match resources.entry(id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(self.resource_proof(id, expected)?),
+            };
+            if let Entry::Vacant(entry) = proof.copies.entry(evidence) {
+                entry.insert(self.evidence_proof(evidence)?);
+            }
+        }
+        Ok(DispatchBasis {
+            head: transport::canonical(self.head).map_err(Denied::from)?,
+            resources,
+        })
+    }
     fn root(&self, name: &str) -> Result<&super::Value, Denied> {
         self.head.get("roots").and_then(|roots| roots.get(name)).ok_or(Denied::InvalidIndex)
     }
 
     fn resource_proof(&self, id: ResourceId, expected: u64) -> Result<ResourceProof, Denied> {
         let mut pages = Vec::new();
-        let read = |hash: &str| self.object(hash);
+        let read = self.read;
         let entry = dispatch::read_path(self.root("resources")?, id, read, Some(&mut pages))?;
         let generation = dispatch::read_path(self.root("ownership")?, id, read, Some(&mut pages))?;
         if generation.as_u64() != Some(expected) {
@@ -173,11 +213,12 @@ impl Published {
 
     fn evidence_proof(&self, evidence: EvidenceId) -> Result<EvidenceProof, Denied> {
         let mut pages = Vec::new();
-        let read = |hash: &str| self.object(hash);
+        let read = self.read;
         let entry = dispatch::read_path(self.root("evidence")?, evidence, read, Some(&mut pages))?;
         Ok(EvidenceProof { evidence: recovery::frame(&entry, read)?, pages })
     }
-
+}
+impl Published {
     pub(super) fn prior_frames(
         &self,
         book: &Ledger,
@@ -186,8 +227,9 @@ impl Published {
         evidence: EvidenceId,
     ) -> Result<PriorFrames, Denied> {
         let generation = held_generation(book, stage, id, evidence)?;
-        let ResourceProof { mut pages, resource, .. } = self.resource_proof(id, generation)?;
-        let copy = self.evidence_proof(evidence)?;
+        let source = Source { head: &self.head, read: &|id| self.object(id) };
+        let ResourceProof { mut pages, resource, .. } = source.resource_proof(id, generation)?;
+        let copy = source.evidence_proof(evidence)?;
         pages.extend(copy.pages);
         Ok(PriorFrames { pages, resource, evidence: copy.evidence })
     }
