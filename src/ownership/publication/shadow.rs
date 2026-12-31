@@ -108,9 +108,10 @@ impl Change {
         if let Some(after) = &self.after
             && (after.operation() != operation
                 || after.generation() != self.before.as_ref().map_or(1, Owner::generation)
-                || self.before.as_ref().is_some_and(|old| {
-                    old.kind() != after.kind() || old.token() != after.token()
-                }))
+                || self
+                    .before
+                    .as_ref()
+                    .is_some_and(|old| old.kind() != after.kind() || old.token() != after.token()))
         {
             return Err(Error::InvalidOwner);
         }
@@ -229,6 +230,28 @@ impl Shadow {
     }
     pub fn progress(&self) -> &Progress {
         &self.cursor
+    }
+
+    /// Next authenticated branch or leaf, including a partially consumed leaf.
+    pub(super) fn next_page(&self) -> Option<&str> {
+        self.frontier.last().map(|page| page.hash.as_str())
+    }
+
+    /// Longest prefix that fits the v9 count and canonical array byte limits.
+    pub(crate) fn batch_len(remaining: &[Value], limit: usize) -> Result<usize, Error> {
+        let mut size = 2;
+        let mut allowed = 0;
+        for entry in remaining.iter().take(limit.min(64)) {
+            size += canonical(entry)?.len() + usize::from(allowed > 0);
+            if size > 32768 {
+                break;
+            }
+            allowed += 1;
+        }
+        if allowed == 0 {
+            return Err(Error::TooLarge);
+        }
+        Ok(allowed)
     }
 
     pub(super) fn valid(&self, d: &super::Decision, root: &str) -> bool {
@@ -390,19 +413,7 @@ impl Shadow {
             self.cached.as_slice()
         };
         let remaining = full.get(p.offset..).ok_or(Error::StaleBatch)?;
-        let mut size = 2;
-        let mut allowed = 0;
-        for entry in remaining.iter().take(batch.limit.min(64)) {
-            size += canonical(entry)?.len() + usize::from(allowed > 0);
-            if size > 32768 {
-                break;
-            }
-            allowed += 1;
-        }
-        if allowed == 0 {
-            return Err(Error::TooLarge);
-        }
-        if allowed != count {
+        if Self::batch_len(remaining, batch.limit)? != count {
             return Err(Error::BatchConflict);
         }
         // Validate the entire slice before advancing any durable state.

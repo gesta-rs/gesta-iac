@@ -20,6 +20,7 @@ mod decision;
 mod deletion;
 mod install;
 mod inventory;
+mod publish;
 mod reach;
 mod recovery;
 mod retention;

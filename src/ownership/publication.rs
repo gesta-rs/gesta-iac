@@ -10,8 +10,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-pub use shadow::{CopyDisposition, OwnerChanges, Progress, Shadow};
 pub(crate) use shadow::Change;
+pub use shadow::{CopyDisposition, OwnerChanges, Progress, Shadow};
 
 fn canonical(v: &Value) -> Result<Vec<u8>, Error> {
     transport::canonical(v).map_err(|_| Error::TooLarge)
@@ -218,6 +218,11 @@ impl Publication {
 
     pub fn progress(&self) -> &Progress {
         self.shadow.progress()
+    }
+
+    /// Read the pending digest without exposing or reconstructing the shadow frontier.
+    pub(crate) fn next_page(&self) -> Option<&str> {
+        self.shadow.next_page()
     }
 
     /// Only the staging phase accepts new batches. Persist the shadow and cursor together.

@@ -342,11 +342,15 @@ pub(super) fn check(
     let id = &request.manifest;
     if name == "prior" {
         assert_eq!(a.decide_publication(g, op, id, now).unwrap(), *ok("prior-decide"));
+        assert_eq!(b.publish_prepared(g, op, now).unwrap(), P["prior-terminal"]["expect"]["ok"]);
         let ack = b.install_publication(g, op, id, now).unwrap();
         a.begin_ownership(g, op, id, now).unwrap();
         let mut batch = P["prior-batch-0"]["input"]["message"].clone();
         batch["grant"] = json!(g);
-        assert!(b.stage_owners(g, op, id, &canonical(&batch).unwrap(), now).unwrap().complete);
+        assert_eq!(
+            b.stage_owners(g, op, id, &canonical(&batch).unwrap(), now),
+            Err(Error::SupersededOperation)
+        );
         let flipped = a.publish_owners(g, op, id, 1, now).unwrap();
         let stage = b
             .publish_stage(g, op, id, &flipped, ack["gate_sequence"].as_u64().unwrap(), now)
@@ -426,6 +430,7 @@ pub(super) fn check(
     assert_eq!(publish(b, &next, id, later()), Ok(result.clone()));
     assert_eq!(a.current_base(binding), current);
     if local {
+        assert_eq!(b.publish_prepared(&next, op, later), Ok(result.clone()));
         assert_eq!(a.publish_owners(&next, op, id, 0, later), Err(D::Blocked.into()));
         let base = current.unwrap();
         assert_eq!(b.dispatch_roots(&next, plan, later).unwrap().dirty, base.dirty);
@@ -594,6 +599,7 @@ pub(super) fn check(
     assert!(a.publish_stage(&successor, op, id, &flipped, seq, last).is_err());
     assert!(a.open_gate(&successor, op, id, &stage, last).is_err());
     assert!(a.finish_publication(&successor, op, id, &gate, last).is_err());
+    assert_eq!(a.publish_prepared(&writer, op, last), Ok(terminal.clone()));
     for r in [a, b] {
         assert_eq!(r.publish_stage(&writer, op, id, &flipped, seq, last), Ok(stage.clone()));
         assert_eq!(r.open_gate(&writer, op, id, &stage, last), Ok(gate.clone()));
