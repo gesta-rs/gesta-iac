@@ -180,7 +180,15 @@ pub(super) fn publish(
     assert_eq!(free(b, &active), QUOTA);
     let pin = b.pin_resources(reader.binding, &base, now).unwrap();
     assert_eq!(json!(pin.availability), cp["availability"]);
-    assert_eq!(a.pinned_resources(reader.binding, &pin, None, 256, now).unwrap().entries.len(), 2);
+    assert!(b.pinned_dirty(reader.binding, &pin, None, 256, now).unwrap().is_empty());
+    let mut cursor = None;
+    for owner in &owners {
+        let page = a.pinned_resources(reader.binding, &pin, cursor, 1, now).unwrap();
+        assert_eq!(page.entries[0].0, owner.resource());
+        assert_eq!(page.unavailable, [owner.resource()].into());
+        cursor = page.next;
+    }
+    assert_eq!(cursor, None);
     for (owner, frame) in owners.iter().zip(resources) {
         assert_eq!(b.pinned_resource(reader.binding, &pin, owner.resource(), now).unwrap(), frame);
     }

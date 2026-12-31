@@ -383,6 +383,59 @@ fn rows<'a, K: Copy + Ord + FromStr>(
     visit(branch, key, value, end)
 }
 
+// Follow just the paths for this page of sorted resource ids. The availability
+// tree can also contain producers with no resource frame, even between two hits.
+pub(crate) fn visit_unavailable<T>(
+    root: &Value,
+    entries: &[(ResourceId, T)],
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, Error>,
+    mut emit: impl FnMut(ResourceId),
+) -> Result<(), Error> {
+    fn visit<T>(
+        root: &Value,
+        entries: &[(ResourceId, T)],
+        first: Option<ResourceId>,
+        end: Option<ResourceId>,
+        depth: usize,
+        read: &mut impl FnMut(&str) -> Result<Vec<u8>, Error>,
+        emit: &mut impl FnMut(ResourceId),
+    ) -> Result<(), Error> {
+        if depth > MAX_DEPTH {
+            return Err(Error::TooLarge);
+        }
+        let hash = digest(root)?;
+        let page = checked_page(hash, &read(hash)?)?;
+        let mut remaining = entries;
+        rows(&page, first, end, |branch, key, value, upper| {
+            if !branch && value.as_bool() != Some(true) {
+                return Err(Error::InvalidIndex);
+            }
+            while let Some(((id, _), tail)) = remaining.split_first() {
+                if *id >= key {
+                    break;
+                }
+                remaining = tail;
+            }
+            let Some((id, _)) = remaining.first() else { return Ok(()) };
+            if branch && upper.is_none_or(|bound| *id < bound) {
+                let n = upper.map_or(remaining.len(), |bound| {
+                    remaining.partition_point(|(id, _)| *id < bound)
+                });
+                let (child, tail) = remaining.split_at(n);
+                visit(value, child, Some(key), upper, depth + 1, read, emit)?;
+                remaining = tail;
+            } else if !branch && key == *id {
+                emit(key);
+            }
+            Ok(())
+        })
+    }
+    if root.is_null() || entries.is_empty() {
+        return Ok(());
+    }
+    visit(root, entries, None, None, 1, &mut read, &mut emit)
+}
+
 // A cursor can land at the end of a leaf. Allow a second descent to its
 // successor even when the caller requests only one entry.
 pub(crate) fn visit_range(

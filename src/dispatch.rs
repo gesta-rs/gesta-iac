@@ -15,7 +15,7 @@ pub(crate) enum CheckpointBasis<'a> {
 pub use prior::{
     CheckpointProof, CopyObservation, PriorProof, RecoveredExisting, ResourceIndexPlan,
 };
-pub(crate) use prior::{read_path, replacement_pair, visit_range};
+pub(crate) use prior::{read_path, replacement_pair, visit_range, visit_unavailable};
 mod provider;
 use crate::{
     capacity::FrozenPlan,

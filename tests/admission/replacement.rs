@@ -539,6 +539,16 @@ fn replacement(
             let new = a.pinned_resource(&binding, &live, row().resource(), before).unwrap();
             assert_ne!(new, old);
             assert_eq!(
+                a.pinned_resources(&binding, &pin, None, 1, before).unwrap().unavailable,
+                [row().resource()].into()
+            );
+            assert!(
+                b.pinned_resources(&binding, &live, None, 1, before)
+                    .unwrap()
+                    .unavailable
+                    .is_empty()
+            );
+            assert_eq!(
                 b.pinned_resource(&binding, &pin, row().resource(), expired),
                 Err(Error::Restart)
             );

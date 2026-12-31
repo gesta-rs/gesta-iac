@@ -31,6 +31,9 @@ pub struct ResourceCursor {
 #[derive(Debug, Eq, PartialEq)]
 pub struct ResourcePage {
     pub entries: Vec<(ResourceId, Vec<u8>)>,
+    /// Ids on this page marked by either the pinned head or the in-flight dirty set.
+    /// Their frames are historical and cannot supply fresh outputs.
+    pub unavailable: std::collections::BTreeSet<ResourceId>,
     pub next: Option<ResourceCursor>,
 }
 

@@ -60,6 +60,48 @@ fn seeks_across_leaf_boundaries_without_reading_the_prefix() {
 }
 
 #[test]
+fn sparse_availability_skips_unrelated_subtrees_and_requires_authentic_marks() {
+    let mut objects = BTreeMap::new();
+    let leaf = |n| json!({"kind":"leaf","entries":[{"key":id(n),"value":true}]});
+    let first = put(&mut objects, leaf(2));
+    let last = put(&mut objects, leaf(8));
+    let omitted = version(b"unrelated");
+    let root = put(
+        &mut objects,
+        json!({"kind":"branch","children":[
+            {"first":id(2),"page":first},{"first":id(5),"page":omitted},{"first":id(8),"page":last}
+        ]}),
+    );
+    let entries = [1, 2, 3, 8, 9].map(|n| (id(n), ()));
+    let mut reads = 0;
+    let mut marks = Vec::new();
+    dispatch::visit_unavailable(
+        &root,
+        &entries,
+        |hash| {
+            reads += 1;
+            Ok(objects[hash].clone())
+        },
+        |id| marks.push(id),
+    )
+    .unwrap();
+    assert_eq!(marks, [id(2), id(8)]);
+    assert_eq!(reads, 3);
+    let invalid = put(&mut objects, json!({"kind":"leaf","entries":[{"key":id(2),"value":false}]}));
+    for bad in [&invalid, &first] {
+        assert_eq!(
+            dispatch::visit_unavailable(
+                bad,
+                &entries,
+                |_| Ok(objects[invalid.as_str().unwrap()].clone()),
+                |_| panic!()
+            ),
+            Err(Denied::InvalidIndex)
+        );
+    }
+}
+
+#[test]
 fn byte_limit_defers_the_next_frame_without_fetching_it() {
     let mut objects = BTreeMap::new();
     let large = vec![7; MAX_FRAME - 1];

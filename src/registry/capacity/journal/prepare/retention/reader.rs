@@ -36,7 +36,7 @@ fn resource_page(
     } else {
         None
     };
-    Ok(ResourcePage { entries, next })
+    Ok(ResourcePage { entries, next, unavailable: Default::default() })
 }
 
 fn binding_matches(s: &State, binding: &StageBinding) -> Result<(), Error> {
@@ -166,6 +166,18 @@ impl<'a> Snapshot<'a> {
             .filter(|p| p.readers.get(&pin.id) == Some(pin))
             .ok_or(Error::Restart)?;
         Ok(Self { head: &candidate.head, published, pending: Some(candidate) })
+    }
+    fn dirty(
+        &self,
+        pin: &ReadPin,
+    ) -> Result<Option<&std::collections::BTreeSet<ResourceId>>, Error> {
+        pin.dirty
+            .root
+            .as_ref()
+            .map(|root| {
+                self.published.and_then(|p| p.retention.dirty.get(root)).ok_or(Error::Recovery)
+            })
+            .transpose()
     }
     fn resources(&self) -> Result<&Value, Error> {
         self.head.get("roots").and_then(|v| v.get("resources")).ok_or(Error::Recovery)
@@ -306,6 +318,8 @@ impl Registry {
     /// Seek past the last returned resource on this pin. Each reply contains at
     /// most `limit` records (1–256) and 4 MiB of sealed frames. Follow `next`
     /// even after a short page. An expired or mismatched pin returns `Restart`.
+    /// `unavailable` combines the published and in-flight marks at pin time.
+    /// It does not reflect later writes or authorize a new plan.
     pub fn pinned_resources(
         &self,
         binding: &StageBinding,
@@ -322,13 +336,33 @@ impl Registry {
         }
         self.read(|s| {
             let snapshot = Snapshot::open(s, binding, pin, clock)?;
-            Ok(resource_page(
+            let mut page = resource_page(
                 snapshot.resources()?,
                 pin.id,
                 cursor.map(|c| c.after),
                 limit,
                 |id| snapshot.object(id),
-            )?)
+            )?;
+            if let Some(dirty) = snapshot.dirty(pin)? {
+                page.unavailable
+                    .extend(page.entries.iter().map(|(id, _)| *id).filter(|id| dirty.contains(id)));
+            }
+            if pin.availability.is_some() && page.unavailable.len() != page.entries.len() {
+                let root = snapshot
+                    .head
+                    .get("roots")
+                    .and_then(|r| r.get("availability"))
+                    .ok_or(Error::Recovery)?;
+                dispatch::visit_unavailable(
+                    root,
+                    &page.entries,
+                    |id| snapshot.object(id),
+                    |id| {
+                        page.unavailable.insert(id);
+                    },
+                )?;
+            }
+            Ok(page)
         })
     }
 
@@ -347,11 +381,7 @@ impl Registry {
         }
         self.read(|s| {
             let snapshot = Snapshot::open(s, binding, pin, clock)?;
-            let Some(root) = &pin.dirty.root else { return Ok(Vec::new()) };
-            let members = snapshot
-                .published
-                .and_then(|p| p.retention.dirty.get(root))
-                .ok_or(Error::Recovery)?;
+            let Some(members) = snapshot.dirty(pin)? else { return Ok(Vec::new()) };
             Ok(members
                 .range((after.map_or(Unbounded, Excluded), Unbounded))
                 .take(limit)
