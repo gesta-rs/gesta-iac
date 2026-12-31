@@ -277,6 +277,11 @@ pub struct Checkpoint<'a> {
     affected: Option<BTreeMap<String, String>>,
 }
 impl Checkpoint<'_> {
+    /// New resource versions and changed index pages committed by the manifest.
+    /// Reused subtrees and predecessor proofs are not publication writes.
+    pub fn inventory(&self) -> &InventoryPlan {
+        &self.inventory
+    }
     pub fn manifest(&self) -> &[u8] {
         &self.manifest
     }

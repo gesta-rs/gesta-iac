@@ -157,7 +157,7 @@ fn deployment_scale() {
     let sends = Rc::new(Cell::new(0));
     let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
     let writer = Writer { registry: &registry, grant: &grant, key: &key, clock: &|| 2000 };
-    let deploy = |update: bool| {
+    let deploy = |update: bool, expected_versions: usize| {
         let start = Instant::now();
         let mut stack = Stack::new(binding.address().clone());
         for i in 0..count {
@@ -181,19 +181,42 @@ fn deployment_scale() {
             .unwrap();
         let prepared = start.elapsed();
         let reservation = run.reservation();
+        run.admit(&writer).unwrap();
+        for &id in run.batch().approvals().order() {
+            assert_eq!(
+                run.dispatch(&writer, id).block_on().unwrap(),
+                gesta_iac::registered::Outcome::Observed
+            );
+        }
+        let ck = run.checkpoint(&writer).block_on().unwrap();
+        let (mut versions, mut pages) = (0, 0);
+        for bytes in &ck.inventory().pages {
+            let page = gesta_iac::record::transport::parse(bytes).unwrap();
+            versions += page["versions"].as_array().unwrap().len();
+            pages += page["pages"].as_array().unwrap().len();
+        }
+        assert_eq!(versions, expected_versions);
+        if update {
+            // One fixed-size entry changes. No split or ownership change.
+            if versions == 0 { assert_eq!(pages, 0) } else { assert!((1..=16).contains(&pages)) }
+        }
+        ck.stage(&writer).unwrap();
         assert!(matches!(run.execute(&writer).block_on().unwrap(), Execution::Published(_)));
         let elapsed = start.elapsed();
         assert_eq!(free(&registry, &grant), quota);
         assert_eq!(sends.get(), count + usize::from(update));
         eprintln!(
-            "resources={count} update={update} stage_quote={} index_quote={} prepare={prepared:?} total={elapsed:?}",
+            "resources={count} versions={versions} pages={pages} stage_quote={} index_quote={} prepare={prepared:?} total={elapsed:?}",
             reservation.stage_bytes, reservation.index_bytes
         );
         registry.current_base(&binding).unwrap()
     };
-    let first = deploy(false);
+    let first = deploy(false, count);
     let pin = registry.pin_resources(&binding, &first, writer.clock).unwrap();
-    let second = deploy(true);
+    let second = deploy(true, 1);
+    let third = deploy(true, 0);
+    assert_eq!(second.ownership_epoch, third.ownership_epoch);
+    assert_eq!(second.gate_sequence, third.gate_sequence);
     assert_eq!(first.ownership_epoch, second.ownership_epoch);
     assert_eq!(first.gate_sequence, second.gate_sequence);
     let start = Instant::now();
