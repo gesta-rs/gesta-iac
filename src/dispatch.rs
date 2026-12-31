@@ -12,7 +12,7 @@ mod inventory;
 pub use inventory::{InventoryBuilder, InventoryPlan};
 mod index;
 mod journal;
-pub use journal::{JournalReader, VerifiedJournal, check_transition};
+pub use journal::{JournalReader, Settlement, VerifiedJournal, check_transition};
 pub(crate) use journal::{check_payload, seal_outcome};
 mod pending;
 mod prior;

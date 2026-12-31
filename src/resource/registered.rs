@@ -14,6 +14,12 @@ type Dispatch<'a, T> = LocalBoxFuture<'a, Result<T, Error>>;
 /// The same provider used for planning, with the resource type retained for registry calls.
 pub(crate) trait Registered: Erased {
     fn scope(&self) -> &[u8];
+    fn remote_create<'a>(
+        &'a self,
+        journal: &'a crate::dispatch::VerifiedJournal<'_>,
+        cx: &'a Cx,
+        permit: Option<LocalBoxFuture<'a, bool>>,
+    ) -> Dispatch<'a, crate::dispatch::Settlement>;
     fn resolve(
         &self,
         registry: &Registry,
@@ -81,6 +87,16 @@ pub(crate) trait Registered: Erased {
 }
 
 impl<R: Resource, P: ExistingProvider<R>> Registered for Typed<R, P> {
+    fn remote_create<'a>(
+        &'a self,
+        journal: &'a crate::dispatch::VerifiedJournal<'_>,
+        cx: &'a Cx,
+        permit: Option<LocalBoxFuture<'a, bool>>,
+    ) -> Dispatch<'a, crate::dispatch::Settlement> {
+        Box::pin(async move {
+            journal.call_create::<R>(&self.provider, cx, permit).await.map_err(Error::from)
+        })
+    }
     fn resolve(
         &self,
         registry: &Registry,

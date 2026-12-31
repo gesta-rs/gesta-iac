@@ -1,6 +1,7 @@
 use super::{Denied, Error, Grant, Mode, Refusal, Registry, check_binding, check_payload};
+use crate::dispatch::encode_attrs;
 use crate::{
-    Action, Cx, Preflight, Resource,
+    Cx, Resource,
     dispatch::{
         Correlation, Create, CreateProvider, CreateResult, JournalWrite, Recovery, RecoveryRequest,
         Retry, Snapshot, field,
@@ -9,34 +10,6 @@ use crate::{
     resource::Adopt,
 };
 use sha2::{Digest, Sha256};
-use std::io::{self, Write};
-
-// Do not buffer an unbounded result before discovering that it cannot be journaled.
-struct Bounded {
-    bytes: Vec<u8>,
-    limit: usize,
-}
-impl Write for Bounded {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.limit - self.bytes.len() {
-            return Err(io::ErrorKind::FileTooLarge.into());
-        }
-        self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-pub(super) fn encode_attrs<A: serde::Serialize>(
-    attrs: &A,
-    limit: usize,
-) -> Result<Vec<u8>, Denied> {
-    let mut out = Bounded { bytes: Vec::new(), limit };
-    serde_json::to_writer(&mut out, attrs).map_err(|_| Denied::Capacity)?;
-    Ok(out.bytes)
-}
 
 struct Attempt {
     generation: u64,
@@ -313,25 +286,7 @@ impl Registry {
                 return Err(Denied::StaleDirty.into());
             }
             crate::dispatch::check_intent(&approval, proposed)?;
-            let view = Preflight {
-                operation: Action::Create,
-                desired: Some(&props),
-                row: None,
-                resolved: true,
-                listed: None,
-            };
-            if provider.preflight(&view).is_some() {
-                return Err(Denied::Preflight.into());
-            }
-            if provider.details(&props, None, None).iter().any(|d| d.destroys) {
-                return Err(Denied::DestructiveDetail.into());
-            }
-            if !provider.absent(cx, &request).await.map_err(|_| Denied::Preflight)? {
-                return Err(Denied::ForeignOwner.into());
-            }
-            if provider.scope() != scope {
-                return Err(Denied::ScopeChanged.into());
-            }
+            crate::dispatch::preflight_create(provider, cx, &request).await?;
             if previous == 0 {
                 self.admit_create(g, c, proposed, &entry.version, generation, &clock)?;
             } else {

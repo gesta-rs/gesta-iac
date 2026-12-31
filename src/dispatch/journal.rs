@@ -5,6 +5,8 @@ use crate::{
     record::{JournalIndex, MAX_FRAME, Map, Record, RecordKey, Slot, Value, transport},
 };
 use sha2::{Digest, Sha256};
+mod remote;
+pub use remote::Settlement;
 
 /// Validate a change of outcome, after checking for an exact replay by version.
 pub fn check_transition(action: &str, previous: &str, next: &str) -> Result<(), Error> {

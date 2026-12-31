@@ -1,6 +1,5 @@
 use super::{
     Denied, Error, Grant, Ledger, Mode, Refusal, Registry, State, Stored, Work,
-    execution::encode_attrs,
     replacement::{self, Binding},
     version,
 };
@@ -9,7 +8,7 @@ use crate::{
     Status,
     dispatch::{
         self, Existing, ExistingProvider, ExistingResult as Outcome, JournalEntry, JournalReader,
-        Recovery, RecoveryRequest, Resolution, field,
+        Recovery, RecoveryRequest, Resolution, encode_attrs, field,
     },
     identity::ResourceId,
     record::{JournalIndex, MAX_FRAME, Map, Slot, Value, transport},

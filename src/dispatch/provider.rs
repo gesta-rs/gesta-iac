@@ -92,6 +92,60 @@ pub trait CreateProvider<R: Resource>: Provider<R> {
     ) -> impl Future<Output = Result<R::Attrs, ProviderError>>;
 }
 
+pub(crate) async fn preflight_create<R: Resource>(
+    provider: &impl CreateProvider<R>,
+    cx: &Cx,
+    request: &RecoveryRequest<'_, R, R::Attrs>,
+) -> Result<(), super::Error> {
+    use super::Error;
+    let view = crate::Preflight {
+        operation: crate::Action::Create,
+        desired: Some(request.props),
+        row: None,
+        resolved: true,
+        listed: None,
+    };
+    if provider.preflight(&view).is_some() {
+        return Err(Error::Preflight);
+    }
+    if provider.details(request.props, None, None).iter().any(|d| d.destroys) {
+        return Err(Error::DestructiveDetail);
+    }
+    if !provider.absent(cx, request).await.map_err(|_| Error::Preflight)? {
+        return Err(Error::ForeignOwner);
+    }
+    if provider.scope() != request.scope {
+        return Err(Error::ScopeChanged);
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_attrs<A: serde::Serialize>(
+    attrs: &A,
+    limit: usize,
+) -> Result<Vec<u8>, super::Error> {
+    use std::io::{self, Write};
+    struct Bounded {
+        bytes: Vec<u8>,
+        limit: usize,
+    }
+    impl Write for Bounded {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.limit - self.bytes.len() {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut out = Bounded { bytes: Vec::new(), limit };
+    serde_json::to_writer(&mut out, attrs).map_err(|_| super::Error::Capacity)?;
+    Ok(out.bytes)
+}
+
 /// An explicit retry of the given attempt, not of whichever attempt is current
 /// when the request arrives. A repeated request cannot consume a later proof.
 pub struct Retry<'a> {
