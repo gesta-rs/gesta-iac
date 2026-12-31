@@ -202,6 +202,72 @@ fn a_reference_reads_another_stages_outputs_and_the_plan_names_what_it_read() {
 }
 
 #[test]
+fn relative_and_qualified_reads_share_only_the_same_producer() {
+    let world = World::default();
+    deploy_at(&world, &bank(), &|stack| stack.output("url", "default-url"));
+    let platform: StageAddress = "platform/bank/prod".parse().unwrap();
+    let mut record = record(&world, &bank()).unwrap();
+    record["outputs"]["url"] = json!("platform-url");
+    world.store.put_outputs(&platform, &serde_json::to_vec(&record).unwrap()).block_on().unwrap();
+
+    let mut dev = Stack::for_dev("platform/ops/prod".parse().unwrap());
+    let local = dev.reference("bank", "prod");
+    let explicit = dev.project("platform").reference("bank", "prod");
+    let other = dev.project("default").reference("bank", "prod");
+    assert_eq!(local.stage(), "bank/prod");
+    assert_eq!(explicit.stage(), "platform/bank/prod");
+    for (name, target) in [("local", local), ("explicit", explicit), ("other", other)] {
+        dev.add(name, Note { text: target.output("url") });
+    }
+    let reads = dev.read_references(&world.store, &[]).block_on().unwrap();
+    assert_eq!(
+        reads.iter().map(|r| r.stage.as_str()).collect::<Vec<_>>(),
+        ["default/bank/prod", "platform/bank/prod"]
+    );
+    assert_eq!(
+        dev.resources().iter().map(|d| d.props["text"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["platform-url", "platform-url", "default-url"]
+    );
+
+    let program = |stack: &mut Stack| {
+        let source = stack.project("platform").reference("bank", "prod");
+        stack.output("url", source.output::<String>("url"));
+    };
+    let (plan, report) = run_at(&engine(&world), &ops(), Some(&program)).unwrap();
+    assert_eq!(plan.reads()[0].stage, "platform/bank/prod");
+    assert_eq!(report.outputs["url"], "platform-url");
+    let engine = engine(&world);
+    let session = engine.open(&ops()).block_on().unwrap();
+    let mut stack = session.stack().block_on();
+    program(&mut stack);
+    assert_eq!(session.outputs(&stack).block_on().unwrap()["url"], "platform-url");
+}
+
+#[test]
+fn missing_or_malformed_projects_never_fall_back_to_default() {
+    let world = World::default();
+    deploy_at(&world, &bank(), &|stack| stack.output("url", "default-url"));
+    let mut dev = Stack::for_dev("missing/ops/prod".parse().unwrap());
+    let local = dev.reference("bank", "prod");
+    dev.output("url", local.output::<String>("url"));
+    assert_eq!(
+        dev.read_references(&world.store, &[]).block_on().unwrap_err(),
+        ["missing/bank/prod has no outputs: has it been deployed?"]
+    );
+    for (project, stack) in [(None, "default/bank"), (Some("@default"), "bank"), (Some(""), "bank")]
+    {
+        let mut dev = Stack::for_dev(ops());
+        let invalid = match project {
+            Some(name) => dev.project(name).reference(stack, "prod"),
+            None => dev.reference(stack, "prod"),
+        };
+        dev.output("url", invalid.output::<String>("url"));
+        assert!(!dev.errors().is_empty());
+        assert!(dev.read_references(&world.store, &[]).block_on().is_err());
+    }
+}
+
+#[test]
 fn every_reference_problem_is_reported_with_the_stacks_own() {
     let world = World::default();
     deploy_at(&world, &bank(), &bank_v1);
@@ -221,7 +287,7 @@ fn every_reference_problem_is_reported_with_the_stacks_own() {
         [
             "cannot reference bank/no prod: invalid_name",
             "the build failed",
-            "\"bank/no prod\" is not a stage (write it as stack/stage)",
+            "\"bank/no prod\" is not a stage (write it as stack/stage or project/stack/stage)",
             "default/bank/prod has no output \"missing\"",
             "default/bank/prod has no output \"url.deeper\"",
             "output \"url\" of default/bank/prod is not secret",

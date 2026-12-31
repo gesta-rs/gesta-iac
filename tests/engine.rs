@@ -31,6 +31,11 @@ fn legacy_stores_never_alias_another_project_or_invent_a_binding() {
         assert!(matches!(refusal, StoreError::UnsupportedProject { .. }));
     }
     assert!(store.list(&default).block_on().unwrap().is_empty());
+    let mut dev = Stack::for_dev(default.clone());
+    let other = dev.project("other").reference("app", "test");
+    dev.output("url", other.output::<String>("url"));
+    let errors = dev.read_references(&store, &[]).block_on().unwrap_err();
+    assert!(errors[0].contains("cannot address other/app/test outside the default project"));
     assert!(matches!(engine.open(&default).block_on(), Err(StoreError::Locked { .. })));
 }
 

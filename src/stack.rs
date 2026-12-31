@@ -61,6 +61,20 @@ pub struct Stack {
     declarations: Declarations,
 }
 
+/// A project selected for output reads in the same store. See [`Stack::project`].
+pub struct ProjectRef<'a> {
+    project: &'a str,
+    errors: &'a mut Vec<String>,
+}
+
+impl ProjectRef<'_> {
+    /// Reference a stage in the selected project, even when its name matches
+    /// a stage in the caller's project.
+    pub fn reference(&mut self, stack: &str, stage: &str) -> StackRef {
+        StackRef::new(Some(self.project), stack, stage, self.errors)
+    }
+}
+
 impl Stack {
     /// An empty stack for `stage`, whose secrets come from the process environment.
     pub fn new(stage: StageAddress) -> Self {
@@ -290,15 +304,20 @@ impl Stack {
         }
     }
 
+    /// Select another project for a reference, as in
+    /// `stack.project("platform").reference("storage", "prod")`.
+    /// This neither creates a project nor changes the declaring stack's project.
+    pub fn project<'a>(&'a mut self, project: &'a str) -> ProjectRef<'a> {
+        ProjectRef { project, errors: &mut self.errors }
+    }
+
     /// Another stage's outputs: `stack.reference("bank", "prod").output::<String>("url")` is an
     /// [`Input`] that plans resolve from that stage's outputs record, which its last fully
     /// successful deploy wrote. The record is opened with this run's keys, so one of them must
-    /// be in the other stage's keyring. A bad stack or stage name is a stack error.
+    /// be in the other stage's keyring. The stage belongs to this stack's project.
+    /// Use [`Self::project`] to qualify it. Invalid names are stack errors.
     pub fn reference(&mut self, stack: &str, stage: &str) -> StackRef {
-        if let Err(e) = StageAddress::in_default(stack, stage) {
-            self.errors.push(format!("cannot reference {stack}/{stage}: {e}"));
-        }
-        StackRef { fqn: format!("@{stack}/{stage}") }
+        StackRef::new(None, stack, stage, &mut self.errors)
     }
 
     /// Publish a value after deploying, e.g. a URL. It may contain [`Handle::output`] references,
@@ -395,7 +414,7 @@ impl Stack {
         keys: &[&dyn KeyWrapper],
     ) -> Result<Vec<Read>, Vec<String>> {
         let json = self.resources.iter().map(|d| &d.props).chain(self.outputs.values());
-        let (externals, errors) = outputs::read(store, json, keys).await;
+        let (externals, errors) = outputs::read(store, self.stage.project(), json, keys).await;
         if !errors.is_empty() {
             return Err(errors);
         }

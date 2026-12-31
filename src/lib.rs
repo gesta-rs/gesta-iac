@@ -120,7 +120,7 @@ pub use secret::{SECRET_KEY, Secret, SecretError};
 pub use select::{
     BoxFuture, DynStore, STATE_CHOICE, SelectedStore, StoreBackend, StoreChoice, StoreOpener,
 };
-pub use stack::{DeclarationMatch, Declared, Handle, Scope, Stack};
+pub use stack::{DeclarationMatch, Declared, Handle, ProjectRef, Scope, Stack};
 pub use state::{
     Applied, Close, Entry, Generation, History, KEYRING_NAME, KeyringSummary, LocalFileStore, Lock,
     MOVED_NAME, MemoryStore, OUTPUTS_NAME, Op, Removal, ResourceState, STATE_FORMAT, StateStore,

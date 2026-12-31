@@ -468,7 +468,8 @@ impl<S: StateStore> Session<'_, S> {
         stack.check_legacy_layout().map_err(|e| Error::Invalid(vec![e]))?;
         let json = stack.resources().iter().map(|d| &d.props).chain(stack.outputs().values());
         let wrappers = self.engine.wrappers(keys);
-        let (externals, mut read_errors) = outputs::read(&self.engine.store, json, &wrappers).await;
+        let (externals, mut read_errors) =
+            outputs::read(&self.engine.store, self.stage.project(), json, &wrappers).await;
         let rows = self.rows().await?;
         let observations = self.observe(stack, &rows, options, &mut read_errors).await;
         let (providers, new_id) = (&self.engine.providers, &*self.engine.new_id);
@@ -694,8 +695,13 @@ impl<S: StateStore> Session<'_, S> {
         let rows: BTreeMap<String, ResourceState> =
             self.rows().await?.into_iter().map(|r| (r.fqn.clone(), r)).collect();
         let wrappers = self.engine.wrappers(keys);
-        let (externals, _) =
-            outputs::read(&self.engine.store, stack.outputs().values(), &wrappers).await;
+        let (externals, _) = outputs::read(
+            &self.engine.store,
+            self.stage.project(),
+            stack.outputs().values(),
+            &wrappers,
+        )
+        .await;
         let lookup = |r: &crate::Reference| match externals.get(r) {
             Some(value) => Some(value),
             None => pick(rows.get(&r.fqn)?.attrs.as_ref()?, &r.path).cloned(),

@@ -93,11 +93,33 @@ impl Record {
 /// record, which its last fully successful deploy wrote.
 #[derive(Clone, Debug)]
 pub struct StackRef {
-    pub(crate) fqn: String,
+    fqn: String,
 }
 
 impl StackRef {
-    /// The stage, as `stack/stage`.
+    pub(crate) fn new(
+        project: Option<&str>,
+        stack: &str,
+        stage: &str,
+        errors: &mut Vec<String>,
+    ) -> Self {
+        let mut fqn = match project {
+            Some(project) => format!("@{project}/{stack}/{stage}"),
+            None => format!("@{stack}/{stage}"),
+        };
+        if let Err(e) =
+            project.into_iter().chain([stack, stage]).try_for_each(crate::identity::check_name)
+        {
+            errors.push(format!("cannot reference {}: {e}", fqn.strip_prefix('@').unwrap_or(&fqn)));
+            // A slash inside a relative name must not turn it into a valid qualified read.
+            if stack.contains('/') || stage.contains('/') {
+                fqn = fqn.replace('/', "%2F");
+            }
+        }
+        Self { fqn }
+    }
+
+    /// The supplied spelling: `stack/stage` or `project/stack/stage`.
     pub fn stage(&self) -> &str {
         self.fqn.strip_prefix('@').unwrap_or(&self.fqn)
     }
@@ -151,20 +173,34 @@ impl Externals {
 /// `wrappers`. Every problem is returned, so a plan reports them together.
 pub(crate) async fn read<'j, S: StateStore>(
     store: &S,
+    project: &str,
     json: impl Iterator<Item = &'j Json>,
     wrappers: &[&dyn KeyWrapper],
 ) -> (Externals, Vec<String>) {
-    let mut by_stage: BTreeMap<String, Vec<Reference>> = BTreeMap::new();
+    let mut by_stage: BTreeMap<StageAddress, Vec<Reference>> = BTreeMap::new();
+    let mut errors = Vec::new();
     for reference in json.flat_map(references).filter(is_external) {
-        let refs = by_stage.entry(reference.fqn.clone()).or_default();
+        let name = reference.fqn.strip_prefix('@').unwrap_or(&reference.fqn);
+        let address = match name.split_once('/') {
+            Some((stack, stage)) if !stage.contains('/') => {
+                crate::StackAddress::new(project, stack).and_then(|s| StageAddress::new(s, stage))
+            }
+            _ => name.parse(),
+        };
+        let Ok(address) = address else {
+            errors.push(format!(
+                "{name:?} is not a stage (write it as stack/stage or project/stack/stage)"
+            ));
+            continue;
+        };
+        let refs = by_stage.entry(address).or_default();
         if !refs.contains(&reference) {
             refs.push(reference);
         }
     }
     let mut externals = Externals::default();
-    let mut errors = Vec::new();
-    for (fqn, refs) in by_stage {
-        match read_stage(store, &fqn, &refs, wrappers).await {
+    for (stage, refs) in by_stage {
+        match read_stage(store, stage, &refs, wrappers).await {
             Ok((values, read)) => {
                 externals.values.extend(values);
                 externals.reads.push(read);
@@ -177,15 +213,10 @@ pub(crate) async fn read<'j, S: StateStore>(
 
 async fn read_stage<S: StateStore>(
     store: &S,
-    fqn: &str,
+    stage: StageAddress,
     refs: &[Reference],
     wrappers: &[&dyn KeyWrapper],
 ) -> Result<(BTreeMap<Reference, Json>, Read), Vec<String>> {
-    let name = fqn.strip_prefix('@').unwrap_or(fqn);
-    let stage = name
-        .split_once('/')
-        .and_then(|(stack, stage)| StageAddress::in_default(stack, stage).ok())
-        .ok_or_else(|| vec![format!("{name:?} is not a stage (write it as stack/stage)")])?;
     let one = |message: String| vec![message];
     // A stage marked as moved is read where it went, never here.
     match store.moved(&stage).await {

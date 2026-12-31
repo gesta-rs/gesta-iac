@@ -35,10 +35,15 @@ pub enum AddressError {
     Duplicate,
 }
 
-pub(crate) fn name(s: &str) -> Result<Box<str>, AddressError> {
+pub(crate) fn check_name(s: &str) -> Result<(), AddressError> {
     if s.len() > MAX_NAME_LEN || s.contains('/') || check_id(s).is_err() {
         return Err(AddressError::InvalidName);
     }
+    Ok(())
+}
+
+pub(crate) fn name(s: &str) -> Result<Box<str>, AddressError> {
+    check_name(s)?;
     Ok(s.into())
 }
 
