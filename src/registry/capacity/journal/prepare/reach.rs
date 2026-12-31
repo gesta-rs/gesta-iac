@@ -167,6 +167,20 @@ fn subtract<K: Copy + Ord + std::str::FromStr>(
     Ok(())
 }
 
+pub(super) fn cleanup(
+    base: &Value,
+    p: &Prepared,
+    ids: impl Iterator<Item = crate::identity::EvidenceId>,
+) -> Result<(), Denied> {
+    if roots(base, "ownership")? != roots(&p.head, "ownership")?
+        || roots(base, "availability")? != roots(&p.head, "availability")?
+    {
+        return Err(Denied::InventoryMismatch);
+    }
+    // Evidence paths are checkpoint proofs, not resource inventory uploads.
+    subtract(base, p, "evidence", ids, &mut BTreeSet::new())
+}
+
 pub(super) fn deleted(
     base: &Value,
     p: &Prepared,

@@ -84,8 +84,7 @@ impl PriorProof<'_> {
         let action = field(approved, "action")?.text()?;
         let matches_copy = match action {
             "update" | "delete" => field(payload, "current")? == prior,
-            "cleanup" => field(payload, "old")?.array()?.contains(prior),
-            "replace_create_first" | "replace_delete_first" | "create_replacement" => {
+            "cleanup" | "replace_create_first" | "replace_delete_first" | "create_replacement" => {
                 if field(approved, "recorded_basis")?.text()? != base.head {
                     return Err(Error::IntentMismatch);
                 }
@@ -102,17 +101,20 @@ impl PriorProof<'_> {
                     }
                 }
                 let old = field(payload, "old")?.array()?;
-                if action == "replace_create_first" {
-                    preflight_count("old_copies", old.len() + 1)?;
-                }
-                // The intent decoder already requires a proposal distinct from prior.
-                let proposed = field(field(approved, "proposal")?.map()?, "instance")?;
-                for copy in old {
-                    if field(copy.map()?, "instance")? == proposed {
-                        return Err(Error::ProposalChanged);
+                if action == "cleanup" {
+                    old.contains(prior)
+                } else {
+                    if action == "replace_create_first" {
+                        preflight_count("old_copies", old.len() + 1)?;
                     }
+                    let proposed = field(field(approved, "proposal")?.map()?, "instance")?;
+                    for copy in old {
+                        if field(copy.map()?, "instance")? == proposed {
+                            return Err(Error::ProposalChanged);
+                        }
+                    }
+                    field(payload, "current")? == prior
                 }
-                field(payload, "current")? == prior
             }
             _ => return Err(Error::PlanCeiling),
         };

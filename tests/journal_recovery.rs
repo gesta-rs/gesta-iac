@@ -251,6 +251,7 @@ fn observed_copies_require_both_checkpoint_and_head_evidence() {
                         head,
                         pages,
                         resource: &resource,
+                        cleanup_prior: None,
                         observations,
                     },
                 )

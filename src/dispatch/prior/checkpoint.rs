@@ -21,6 +21,9 @@ pub struct CheckpointProof<'a> {
     pub head: &'a [u8],
     pub pages: &'a [&'a [u8]],
     pub resource: &'a [u8],
+    /// For cleanup only, the predecessor head and its sealed resource frame.
+    /// Include the predecessor resource path in `pages`.
+    pub cleanup_prior: Option<(&'a [u8], &'a [u8])>,
     pub observations: &'a [CopyObservation<'a>],
 }
 
@@ -55,8 +58,14 @@ impl CheckpointProof<'_> {
         {
             return Err(Error::EvidenceMismatch);
         }
+        if (action == "cleanup") != self.cleanup_prior.is_some() {
+            return Err(Error::IntentMismatch);
+        }
         if self.resource.len() > MAX_FRAME
-            || self.pages.len() > (5 + 2 * self.observations.len()) * MAX_DEPTH
+            || self.cleanup_prior.is_some_and(|(_, frame)| frame.len() > MAX_FRAME)
+            || self.pages.len()
+                > (5 + usize::from(self.cleanup_prior.is_some()) + 2 * self.observations.len())
+                    * MAX_DEPTH
             || self.observations.iter().any(|o| o.evidence.len() > MAX_FRAME)
         {
             return Err(Error::TooLarge);
@@ -158,8 +167,37 @@ impl CheckpointProof<'_> {
         let resource = record.payload()?;
         let current = field(resource, "current")?;
         let old = field(resource, "old")?.array()?;
+        if let Some((head, frame)) = self.cleanup_prior {
+            let prior = pinned(head, super::digest(predecessor)?)?;
+            let roots = prior.get("roots").ok_or(Error::InvalidIndex)?;
+            if roots.get("evidence") != Some(evidence_root) {
+                return Err(Error::EvidenceMismatch);
+            }
+            prove(
+                &pages,
+                roots.get("resources").ok_or(Error::InvalidIndex)?,
+                entry.resource,
+                Expected::Frame(frame),
+                None,
+                None,
+                1,
+            )?;
+            let previous = reader.key.open(frame, &Slot::new("resource", entry.resource, None)?)?;
+            let previous = previous.payload()?;
+            let target = field(approved, "prior")?;
+            let copies = field(previous, "old")?.array()?;
+            if copies.len() != old.len() + 1
+                || !copies.iter().filter(|copy| *copy != target).eq(old)
+                || previous
+                    .iter()
+                    .any(|(name, value)| name != "old" && resource.get(name) != Some(value))
+            {
+                return Err(Error::EvidenceMismatch);
+            }
+        } else if current != field(journal, "observed")? {
+            return Err(Error::EvidenceMismatch);
+        }
         if field(resource, "type")? != field(approved, "type")?
-            || current != field(journal, "observed")?
             || old.len() + 1 != owner.instances().len()
             || (action == "replace_create_first" && !old.contains(field(journal, "prior")?))
             || (action == "create_replacement"

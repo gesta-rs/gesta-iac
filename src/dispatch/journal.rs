@@ -190,8 +190,9 @@ impl VerifiedJournal<'_> {
         &self.approval
     }
 
-    /// Check one observed resource before publication. Supply both digests from the
-    /// pinned manifest and the corresponding candidate owner (unchanged for an update).
+    /// Check an observed resource or confirmed old-copy cleanup before publication.
+    /// Supply both digests from the pinned manifest and the candidate owner.
+    /// An update keeps the owner unchanged.
     /// This does not validate unrelated claims or authorize a head swap.
     pub fn verify_checkpoint(
         &self,
@@ -200,7 +201,8 @@ impl VerifiedJournal<'_> {
         owner: &crate::ownership::Owner,
         proof: &super::CheckpointProof<'_>,
     ) -> Result<(), Error> {
-        if self.entry.outcome != "observed" {
+        let action = field(self.approval.payload()?, "action")?.text()?;
+        if self.entry.outcome != if action == "cleanup" { "deleted" } else { "observed" } {
             return Err(Error::InvalidTransition);
         }
         proof.verify(

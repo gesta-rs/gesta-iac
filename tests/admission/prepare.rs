@@ -78,6 +78,7 @@ pub(super) fn check(
         decode(versions[row["value"]["version"].as_str().unwrap()].as_str().unwrap()).unwrap()
     };
     let resource = bytes(&page(&roots["resources"])["entries"][0]);
+    let prior_resource = (name == "cleanup").then(|| bytes(&page(&old["resources"])["entries"][0]));
     let candidate = gesta_iac::dispatch::ResourceIndexPlan::build(
         old["resources"].as_str(),
         &[(after.resource(), Some(&resource))],
@@ -111,6 +112,7 @@ pub(super) fn check(
             head: &head,
             pages: &pages,
             resource: &resource,
+            cleanup_prior: prior_resource.as_deref().map(|frame| (prior.as_slice(), frame)),
             observations,
         };
         r.prepare_observed(
@@ -149,6 +151,39 @@ pub(super) fn check(
         let mut wrong = cp.clone();
         wrong[field] = json!("0".repeat(64));
         assert!(prepare(a, &wrong, &observations, now()).is_err(), "accepted {field}");
+    }
+    if name == "cleanup" {
+        let mut wrong = cp.clone();
+        wrong["result"] = json!("success");
+        assert_eq!(prepare(a, &wrong, &observations, now()), Err(D::StaleJournal.into()));
+        let mut advanced = page(&manifest["candidate_head"]).clone();
+        advanced["deployment"] = json!(6);
+        let mut m = manifest.clone();
+        m["candidate_head"] = json!(digest(&advanced));
+        let try_cleanup = |head: &[u8], manifest: &Value, previous: Option<&[u8]>| {
+            let proof = CheckpointProof {
+                checkpoint: &canonical(&cp).unwrap(),
+                head,
+                pages: &pages,
+                resource: &resource,
+                observations: &observations,
+                cleanup_prior: previous.map(|bytes| (prior.as_slice(), bytes)),
+            };
+            a.prepare_observed(
+                g,
+                &reader,
+                &prior,
+                &canonical(manifest).unwrap(),
+                &[ObservedCandidate { before: before.as_ref(), after: &after, proof }],
+                now,
+            )
+        };
+        assert_eq!(
+            try_cleanup(&canonical(&advanced).unwrap(), &m, prior_resource.as_deref()),
+            Err(D::IntentMismatch.into())
+        );
+        assert_eq!(try_cleanup(&head, &manifest, None), Err(D::IntentMismatch.into()));
+        assert_eq!(try_cleanup(&head, &manifest, Some(&resource)), Err(D::InvalidIndex.into()));
     }
     assert!(prepare(a, &cp, &[], now()).is_err());
     assert!(prepare(a, &cp, &observations, g.expires_ms).is_err());
@@ -478,7 +513,7 @@ pub(super) fn check(
         assert_eq!(r.current_base(binding), Ok(published.clone()));
         assert_eq!(r.dispatch_roots(&writer, plan, last).unwrap().dirty, published.dirty);
     }
-    let read = if name == "first" || name == "create-first" {
+    let read = if matches!(name, "first" | "create-first" | "cleanup") {
         let pin = b.pin_resources(binding, &published, last).unwrap();
         assert_eq!(a.pinned_resource(binding, &pin, after.resource(), last).unwrap(), resource);
         let replay =
@@ -579,6 +614,7 @@ pub(super) fn deletion(
     a.stage_inventory(g, c.plan, &canonical(page(&manifest["inventory"])).unwrap(), now).unwrap();
     if action == "cleanup" {
         assert_eq!(prepare(a, &before, head, &pages), Err(D::Blocked.into()));
+        check(a, b, g, "cleanup", c.binding, c.key, c.plan);
         return;
     }
     let mut wrong = to_value(&before).unwrap();
