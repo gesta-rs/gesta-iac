@@ -72,9 +72,7 @@ impl Work {
         Ok(dispatch::Roots {
             dirty: dirty.unwrap_or(&self.base.dirty).clone(),
             journal_root: dispatch::journal_root(slots.values().map(|s| &s.entry))?,
-            resolution_root: dispatch::resolution_root(
-                slots.iter().map(|(&id, s)| (id, &s.resolution)),
-            )?,
+            resolution_root: dispatch::resolution_root(self.journal.resolutions())?,
         })
     }
     fn maintenance(&self) -> bool {
@@ -361,6 +359,7 @@ impl Registry {
             let base=object(predecessor)?;
             if version(predecessor)!=w.base.head || reader.predecessor!=counter(&base,"revision")? || reader.reservation!=w.reservation()?{return Err(Refusal::StalePlan.into());}
             let j=&w.journal;
+            j.require_releases()?;
             let maintenance=w.maintenance();
             if maintenance && inputs.deleted.is_some(){return Err(Denied::Blocked.into());}
             if j.slots.len()!=reader.plan.dispatch_count() || j.members.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!j.members.contains(&r.resource()))){return Err(Denied::Blocked.into());}

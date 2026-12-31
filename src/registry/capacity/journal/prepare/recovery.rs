@@ -85,7 +85,7 @@ impl Registry {
                     .as_ref()
                     .and_then(|h| h.successor_intent.as_ref())
                     .ok_or(Denied::MissingObject)?,
-                None => return Err(Denied::MissingObject.into()),
+                None => &w.journal.reductions.get(&id).ok_or(Denied::MissingObject)?.intent,
             };
             let intent = transport::decode(encoded).map_err(Denied::from)?;
             if intent.len() != step.length || version(&intent) != step.version {

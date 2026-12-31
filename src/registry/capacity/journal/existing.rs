@@ -16,6 +16,8 @@ use crate::{
     resource::Adopt,
 };
 
+mod reduction;
+
 impl Ledger {
     pub(in crate::registry) fn bound_existing(&self, id: ResourceId) -> bool {
         self.operations
@@ -183,6 +185,13 @@ impl Registry {
         if let Some(current) =
             book.operations.get(&g.stage).and_then(|w| w.journal.existing.get(&id))
         {
+            if book
+                .operations
+                .get(&g.stage)
+                .is_some_and(|w| w.journal.reductions.contains_key(&binding.first))
+            {
+                return Err(Denied::DispatchConflict.into());
+            }
             return if current == &binding { Ok(()) } else { Err(Denied::DispatchConflict.into()) };
         }
         if g.mode != Mode::Active {
@@ -212,6 +221,9 @@ impl Registry {
             let w = bound(s, g, c)?;
             let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
             w.journal.covers(step.resource, dirty_generation)?;
+            if w.journal.reductions.contains_key(&c.dispatch) {
+                return Err(Denied::DispatchConflict.into());
+            }
             let intent = c.plan.open_intent(c.binding, c.key, c.dispatch, c.intent)?;
             let p = intent.payload().map_err(Denied::from)?;
             let (predecessor, _) = c.prior.verify(c.key, &w.base, p)?;

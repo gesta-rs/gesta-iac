@@ -34,6 +34,28 @@ pub struct Resolution {
     pub mode: String,
 }
 
+/// Progress of the unused replacement reservation, independent of provider outcomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseState {
+    Pending,
+    RegistryReleased,
+    Confirmed,
+}
+
+/// The originating resolution root stays fixed even when later calls change the index.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstanceRelease {
+    pub operation: OperationId,
+    pub resource: ResourceId,
+    pub dispatch: DispatchId,
+    pub intent: String,
+    pub resolution_root: String,
+    pub instance: InstanceId,
+    pub state: ReleaseState,
+}
+
 /// Each resource points to its own ordered dispatch index. A dispatch belongs to one resource.
 pub fn journal_root<'a>(
     rows: impl IntoIterator<Item = &'a JournalEntry>,

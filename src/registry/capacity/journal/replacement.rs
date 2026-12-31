@@ -20,7 +20,7 @@ pub(super) struct Binding {
 pub(super) struct Hold {
     successor: Option<DispatchId>,
     pub successor_intent: Option<String>,
-    instance: InstanceId,
+    pub(super) instance: InstanceId,
     pub outcome: u64,
     pub locator: u64,
     pub encoded: u64,
@@ -60,7 +60,17 @@ impl Ledger {
 }
 impl Journal {
     pub(in crate::registry::capacity) fn instances(&self) -> impl Iterator<Item = InstanceId> + '_ {
-        self.existing.values().flat_map(Binding::instances)
+        self.existing.values().flat_map(|binding| {
+            let released = self
+                .reductions
+                .get(&binding.first)
+                .is_some_and(|r| r.release.state == crate::dispatch::ReleaseState::Confirmed);
+            binding
+                .copies
+                .iter()
+                .copied()
+                .chain(binding.replacement.iter().filter(move |_| !released).map(|h| h.instance))
+        })
     }
 }
 fn instance(copy: &Value) -> Result<InstanceId, Denied> {

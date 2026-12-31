@@ -27,10 +27,21 @@ pub(super) struct Journal {
     dirty: Option<Dirty>,
     members: BTreeSet<ResourceId>,
     slots: BTreeMap<DispatchId, Stored>,
+    #[serde(default)]
+    reductions: BTreeMap<DispatchId, Reduction>,
     existing: BTreeMap<ResourceId, Binding>,
     #[serde(default)]
     inventory: prepare::Inventory,
     prepared: Option<prepare::Prepared>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reduction {
+    resolution: Resolution,
+    expected_root: Option<String>,
+    release: dispatch::InstanceRelease,
+    intent: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +82,7 @@ impl Journal {
         claims: &ClaimIndex,
     ) -> Result<(), Error> {
         self.inventory.validate().map_err(|_| Error::Recovery)?;
+        self.validate_reductions(w)?;
         let Some(dirty) = &self.dirty else {
             return if self.members.is_empty() && self.slots.is_empty() && self.prepared.is_none() {
                 Ok(())
@@ -145,6 +157,7 @@ impl Journal {
         self.prepared.is_some()
     }
     fn covers(&self, id: ResourceId, generation: u64) -> Result<(), Denied> {
+        self.require_releases()?;
         let mark = self.dirty.as_ref().ok_or(Denied::MissingDirty)?;
         if mark.generation != generation {
             return Err(Denied::StaleDirty);
@@ -277,6 +290,14 @@ impl Registry {
             let w = book.checked(g, plan)?;
             if w.journal.prepared() {
                 return Err(Error::Reserved);
+            }
+            w.journal.require_releases()?;
+            if w.journal
+                .reductions
+                .values()
+                .any(|r| r.resolution.mode == "satisfied" && add.contains(&r.release.resource))
+            {
+                return Err(Denied::Blocked.into());
             }
             let current = w.journal.dirty.as_ref().unwrap_or(&w.base.dirty);
             if w.base.dirty.root.is_some() {

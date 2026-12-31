@@ -30,7 +30,7 @@ struct Account {
     approval: Record,
     version: &'static str,
     physical: String,
-    delete_first: bool,
+    diff: Diff,
     lose_reply: bool,
     observed: Cell<bool>,
     absent: Cell<bool>,
@@ -67,7 +67,7 @@ impl Account {
 
 impl Provider<Queue> for Account {
     fn diff(&self, _: &Queue, _: &Queue, _: Option<&Value>) -> Diff {
-        Diff::Replace { delete_first: self.delete_first }
+        self.diff
     }
     async fn read(
         &self,
@@ -208,7 +208,15 @@ fn publish_prior(a: &Registry, b: &Registry, g: &Grant, binding: &gesta_iac::Sta
     prepare::check(a, b, g, "prior", binding, &key, &plan);
 }
 
-fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
+#[path = "reduction.rs"]
+mod reduction;
+
+fn replacement(
+    name: &str,
+    lose_reply: bool,
+    short_budget: bool,
+    reduction: Option<(Diff, reduction::Writer)>,
+) {
     both_roots(QUOTA, |a, b, mut g, local| {
         let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
         let fresh = name == "replacement" && lose_reply;
@@ -301,6 +309,10 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
         b.reserve_replacement(&g, &first, successor, || now).unwrap();
         assert_eq!(call(a, &g, Step::BeginRelease), Err(Error::Reserved));
         assert_eq!(b.reserve_declaration(&g, row(), || now), Err(Error::Reserved));
+        if let Some((diff, writer)) = reduction {
+            reduction::check(a, b, &g, &first, diff, writer);
+            return;
+        }
         let dirty = b
             .mark_dirty(
                 &g,
@@ -389,7 +401,7 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
                 approval,
                 version: steps[i]["value"]["intent"]["version"].as_str().unwrap(),
                 physical: physical.into(),
-                delete_first: !delete_first,
+                diff: Diff::Replace { delete_first: !delete_first },
                 lose_reply,
                 observed: Cell::new(false),
                 absent: Cell::new(false),
@@ -403,7 +415,7 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
             assert!(execute(b, &g, &account, now).is_err());
             assert!(!account.sent.get());
             assert!(!a.read_dispatch(&g, &plan, c.dispatch, || now).unwrap().admitted);
-            account.delete_first = delete_first;
+            account.diff = Diff::Replace { delete_first };
             account.observed.set(false);
             account.absent.set(false);
             let result = execute(a, &g, &account, now);
@@ -675,17 +687,17 @@ fn local_ranges_follow_the_committed_catalog_after_a_move_and_interrupted_cleanu
 
 #[test]
 fn create_first_preserves_prior_cleanup_after_success_or_takeover() {
-    replacement("create-first", false, false);
-    replacement("create-first", true, false);
+    replacement("create-first", false, false, None);
+    replacement("create-first", true, false, None);
 }
 
 #[test]
 fn delete_first_requires_deleted_prior_even_after_takeover() {
-    replacement("replacement", false, false);
-    replacement("replacement", true, false);
+    replacement("replacement", false, false, None);
+    replacement("replacement", true, false, None);
 }
 
 #[test]
 fn delete_first_must_cover_both_outcomes_before_reserving() {
-    replacement("replacement", false, true);
+    replacement("replacement", false, true, None);
 }
