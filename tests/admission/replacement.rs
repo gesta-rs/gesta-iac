@@ -398,6 +398,7 @@ fn replacement(
                 _ => panic!("unexpected replacement action"),
             };
             let bytes = decode(body(record)["record"].as_str().unwrap()).unwrap();
+            compare_existing(c, &bytes);
             let pending = a.record_existing(&g, c, &bytes, dirty.generation, || now).unwrap();
             assert_eq!(pending.version, ok(record)["version"]);
             let blocked = |grant: &Grant, time| {

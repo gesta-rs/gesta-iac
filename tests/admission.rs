@@ -208,6 +208,40 @@ use gesta_iac::{
     seal::Key,
 };
 
+fn compare_pending(c: &Create<'_>, expected: &[u8]) {
+    use gesta_iac::record::{JournalIndex, Slot};
+    let Step::Begin { reservation, .. } = reserve("reserve-capacity") else { panic!() };
+    let revision =
+        serde_json::from_slice::<Value>(c.predecessor).unwrap()["revision"].as_u64().unwrap();
+    let generated =
+        c.plan.pending(c.binding, c.key, c.dispatch, c.intent, revision, reservation).unwrap();
+    let id = row().resource();
+    let index = JournalIndex::new(c.plan.stage(), c.plan.operation(), id, c.dispatch, revision);
+    let slot = Slot::new("journal", id, Some(&index)).unwrap();
+    let actual = c.key.open(&generated, &slot).unwrap();
+    let reference = c.key.open(expected, &slot).unwrap();
+    let payload = actual.payload().unwrap();
+    let expected_payload = reference.payload().unwrap();
+    assert_eq!(payload.len(), expected_payload.len());
+    for (name, value) in expected_payload {
+        assert!(payload.get(name) == Some(value), "mismatch in {name}");
+    }
+    assert!(c.plan.pending(c.binding, c.key, c.dispatch, expected, revision, reservation).is_err());
+}
+fn compare_existing(c: &gesta_iac::dispatch::Existing<'_>, expected: &[u8]) {
+    compare_pending(
+        &Create {
+            binding: c.binding,
+            plan: c.plan,
+            key: c.key,
+            dispatch: c.dispatch,
+            predecessor: c.prior.head,
+            intent: c.intent,
+        },
+        expected,
+    );
+}
+
 fn initial_create(test: impl Fn(&Registry, &Registry, Grant, Create<'_>)) {
     both(QUOTA, |a, b, g| {
         let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
@@ -303,6 +337,7 @@ fn create_journal_is_durable_but_not_a_replayable_dispatch_permit() {
         let r = row();
         let bytes = |name| decode(body(name)["record"].as_str().unwrap()).unwrap();
         let pending = bytes("record-create");
+        compare_pending(&c, &pending);
         let start = || JournalWrite { frame: &pending, expected: None, dirty_generation: Some(1) };
         let now = || 3000;
         assert_eq!(a.record_create(&g, &c, start(), now), Err(D::MissingDirty.into()));

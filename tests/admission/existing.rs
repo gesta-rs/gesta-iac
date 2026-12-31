@@ -218,6 +218,7 @@ fn prepared(action: &str, test: impl Fn(&Registry, &Registry, Grant, Existing<'_
         b.mark_dirty(&g, &plan, 0, &[row().resource()], mark["root"].as_str().unwrap(), now)
             .unwrap();
         let bytes = decode(pending["record"].as_str().unwrap()).unwrap();
+        compare_existing(&c, &bytes);
         let first = a.record_existing(&g, &c, &bytes, 1, now).unwrap();
         assert_eq!(first.version, ok(&record)["version"]);
         assert_eq!(b.record_existing(&g, &c, &bytes, 1, now).unwrap(), first);
