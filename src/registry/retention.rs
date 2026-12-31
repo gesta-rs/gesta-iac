@@ -15,6 +15,7 @@ pub struct ReadPin {
     pub expires_ms: u64,
     pub gate_sequence: u64,
     pub ownership_epoch: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub availability: Option<String>,
     pub dirty: Dirty,
 }

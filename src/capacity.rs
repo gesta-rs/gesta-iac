@@ -134,6 +134,7 @@ pub struct Base {
 #[serde(deny_unknown_fields)]
 pub struct Dirty {
     pub generation: u64,
+    #[serde(deserialize_with = "Option::deserialize")]
     pub root: Option<String>,
 }
 

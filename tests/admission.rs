@@ -136,6 +136,12 @@ fn registration_publishes_an_empty_head_before_the_first_lease() {
             )
         };
         assert_eq!(read(&pin).unwrap().pin(), snapshot.pin());
+        for path in ["/dirty", ""] {
+            let mut malformed = to_value(&pin).unwrap();
+            let field = if path.is_empty() { "availability" } else { "root" };
+            malformed.pointer_mut(path).unwrap().as_object_mut().unwrap().remove(field);
+            assert!(from_value::<gesta_iac::registry::ReadPin>(malformed).is_err());
+        }
         let mut changed = pin.clone();
         changed.revision += 1;
         assert!(read(&changed).is_err());
