@@ -172,7 +172,7 @@ fn pages<K: Copy + Ord, V>(
     Ok(pages)
 }
 
-fn finish(mut hash: Sha256, suffix: &[u8]) -> String {
+pub(super) fn finish(mut hash: Sha256, suffix: &[u8]) -> String {
     hash.update(suffix);
     let mut digest = String::with_capacity(64);
     for byte in hash.finalize() {

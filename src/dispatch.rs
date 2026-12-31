@@ -8,7 +8,9 @@ mod journal;
 pub use journal::{JournalReader, VerifiedJournal, check_transition};
 pub(crate) use journal::{check_payload, seal_outcome};
 mod prior;
-pub use prior::{CheckpointProof, CopyObservation, PriorProof, RecoveredExisting};
+pub use prior::{
+    CheckpointProof, CopyObservation, PriorProof, RecoveredExisting, ResourceIndexPlan,
+};
 pub(crate) use prior::{read_path, replacement_pair, visit_range};
 mod provider;
 use crate::{

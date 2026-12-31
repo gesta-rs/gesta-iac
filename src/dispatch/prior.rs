@@ -1,4 +1,5 @@
 mod checkpoint;
+mod resources;
 use super::{Error, field};
 use crate::{
     capacity::Base,
@@ -6,6 +7,7 @@ use crate::{
     record::{MAX_FRAME, Map, Record, RecordKey, Slot, preflight_count, transport},
 };
 pub use checkpoint::{CheckpointProof, CopyObservation};
+pub use resources::ResourceIndexPlan;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::str::FromStr;

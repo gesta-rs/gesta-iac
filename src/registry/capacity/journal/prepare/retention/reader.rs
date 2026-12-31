@@ -265,6 +265,26 @@ impl Registry {
         })
     }
 
+    /// Plan resource index changes against this exact snapshot. Changes must be
+    /// strictly ordered by id. This does not reserve or publish any state.
+    pub fn plan_resources<'a>(
+        &self,
+        binding: &StageBinding,
+        pin: &ReadPin,
+        changes: &[(ResourceId, Option<&'a [u8]>)],
+        clock: impl FnOnce() -> u64,
+    ) -> Result<dispatch::ResourceIndexPlan<'a>, Error> {
+        self.read(|s| {
+            let snapshot = Snapshot::open(s, binding, pin, clock)?;
+            let root = match snapshot.resources()? {
+                Value::Null => None,
+                Value::String(id) => Some(id.as_str()),
+                _ => return Err(Error::Recovery),
+            };
+            Ok(dispatch::ResourceIndexPlan::build(root, changes, |id| snapshot.object(id))?)
+        })
+    }
+
     /// Return a sealed resource only through its pinned index path. Never fall
     /// forward to a newer head, even if the same resource still exists there.
     pub fn pinned_resource(

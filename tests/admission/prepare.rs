@@ -65,25 +65,29 @@ pub(super) fn check(
     manifest["checkpoint"] = json!(digest(&cp));
     let old = &page(&manifest["predecessor_head"])["roots"];
     let mut pages = vec![canonical(&outer).unwrap(), canonical(&inner).unwrap()];
-    for id in [
-        &roots["resources"],
-        &roots["ownership"],
-        &roots["evidence"],
-        &cp["evidence_root"],
-        &old["resources"],
-        &manifest["delta_root"],
-    ] {
+    for id in
+        [&roots["ownership"], &roots["evidence"], &cp["evidence_root"], &manifest["delta_root"]]
+    {
         if !id.is_null() {
             pages.push(canonical(page(id)).unwrap());
         }
     }
-    let pages: Vec<_> = pages.iter().map(Vec::as_slice).collect();
     let versions: Value =
         serde_json::from_str(include_str!("../fixtures/m32-1/v9/versions.json")).unwrap();
     let bytes = |row: &Value| {
         decode(versions[row["value"]["version"].as_str().unwrap()].as_str().unwrap()).unwrap()
     };
     let resource = bytes(&page(&roots["resources"])["entries"][0]);
+    let candidate = gesta_iac::dispatch::ResourceIndexPlan::build(
+        old["resources"].as_str(),
+        &[(after.resource(), Some(&resource))],
+        |id| Ok(canonical(&OBJECTS[id])?),
+    )
+    .unwrap();
+    assert_eq!(candidate.root.as_deref(), roots["resources"].as_str());
+    pages.extend(candidate.predecessor.into_values());
+    pages.extend(candidate.pages.into_values());
+    let pages: Vec<_> = pages.iter().map(Vec::as_slice).collect();
     let evidence: Vec<_> =
         page(&roots["evidence"])["entries"].as_array().unwrap().iter().map(bytes).collect();
     let slot = Slot::new("evidence", after.resource(), None).unwrap();
@@ -477,6 +481,10 @@ pub(super) fn check(
     let read = if name == "first" || name == "create-first" {
         let pin = b.pin_resources(binding, &published, last).unwrap();
         assert_eq!(a.pinned_resource(binding, &pin, after.resource(), last).unwrap(), resource);
+        let replay =
+            b.plan_resources(binding, &pin, &[(after.resource(), Some(&resource))], last).unwrap();
+        assert_eq!(replay.root.as_deref(), roots["resources"].as_str());
+        assert!(replay.pages.is_empty() && replay.versions.is_empty());
         assert!(a.pinned_dirty(binding, &pin, None, 256, last).unwrap().is_empty());
         let page = b.pinned_resources(binding, &pin, None, 1, last).unwrap();
         assert_eq!(page.entries[0].0, after.resource());
@@ -494,6 +502,10 @@ pub(super) fn check(
     };
     cleanup(a, b, binding, &writer, &terminal, name == "first");
     if let Some(pin) = read {
+        assert!(matches!(
+            a.plan_resources(binding, &pin, &[], || pin.expires_ms),
+            Err(Error::Restart)
+        ));
         let page = a.pinned_resources(binding, &pin, None, 256, || pin.expires_ms - 1).unwrap();
         assert_eq!(page.entries[0].1, resource);
         assert_eq!(
