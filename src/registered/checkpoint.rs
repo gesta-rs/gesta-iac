@@ -15,6 +15,8 @@ use crate::{
 use serde_json::json;
 use std::collections::BTreeMap;
 type Pages = BTreeMap<String, Vec<u8>>;
+mod upload;
+pub use upload::Upload;
 fn text(id: impl ToString) -> Value {
     Value::Text(id.to_string())
 }
@@ -272,6 +274,7 @@ pub struct Checkpoint<'a> {
     all_evidence: Json,
     delta: Option<Index<ResourceId>>,
     pages: Pages,
+    affected: Option<BTreeMap<String, String>>,
 }
 impl Checkpoint<'_> {
     pub fn manifest(&self) -> &[u8] {
@@ -397,10 +400,66 @@ impl Checkpoint<'_> {
     }
 }
 
+type ReadPage<'a> = dyn Fn(&str) -> Result<Vec<u8>, crate::dispatch::Error> + 'a;
+
+/// One fenced recovery sample. Obtain the roots and obligations from the
+/// operation header, the frames at that journal root, and pages at the predecessor.
+pub struct RemoteCheckpoint<'a> {
+    pub grant: &'a crate::registry::Grant,
+    pub key: &'a RecordKey<'a>,
+    pub roots: crate::dispatch::Roots,
+    pub obligations: Option<crate::dispatch::ObligationUpdate>,
+    pub journals: BTreeMap<DispatchId, crate::dispatch::Snapshot>,
+    pub read: &'a ReadPage<'a>,
+}
+
+enum Source<'a> {
+    Local(&'a Writer<'a>),
+    Remote { journals: BTreeMap<DispatchId, crate::dispatch::Snapshot>, read: &'a ReadPage<'a> },
+}
+
 impl Deployment<'_> {
     /// Re-observe settled copies and build a success checkpoint at the pinned head.
     /// An update reuses the existing ownership and physical evidence.
     pub async fn checkpoint<'a>(&'a self, w: &'a Writer<'_>) -> Result<Checkpoint<'a>, Error> {
+        let plan = self.batch.approvals.plan();
+        let roots = w.registry.dispatch_roots(w.grant, plan, w.clock)?;
+        let obligations = roots
+            .obligations_root
+            .as_ref()
+            .map(|_| w.registry.outstanding(w.grant, plan, w.clock))
+            .transpose()?;
+        self.assemble(w.grant, w.key, roots, obligations, Source::Local(w)).await
+    }
+
+    /// Authenticate every result, re-observe the physical copies and construct
+    /// the same candidate as a local writer. The store still fences publication.
+    pub async fn checkpoint_remote<'a>(
+        &'a self,
+        input: RemoteCheckpoint<'a>,
+    ) -> Result<Checkpoint<'a>, Error> {
+        let RemoteCheckpoint { grant, key, roots, obligations, journals, read } = input;
+        let binding = &self.batch.pin.binding;
+        if binding.stage() != grant.stage
+            || binding.store() != grant.store
+            || binding.generation() != grant.binding_generation
+            || self.batch.pin.membership_generation != grant.membership_generation
+            || !key.bound_to(binding.stack(), binding.stage())
+        {
+            return Err(Error::Stale);
+        }
+        grant.authorize(crate::registry::Action::Observe, self.opening().operation, None, None)?;
+        self.assemble(grant, key, roots, obligations, Source::Remote { journals, read }).await
+    }
+
+    async fn assemble<'a>(
+        &'a self,
+        g: &crate::registry::Grant,
+        key: &'a RecordKey<'a>,
+        roots: crate::dispatch::Roots,
+        obligations: Option<crate::dispatch::ObligationUpdate>,
+        mut source: Source<'a>,
+    ) -> Result<Checkpoint<'a>, Error> {
         let binding = &self.batch.pin.binding;
         let plan = self.batch.approvals.plan();
         let predecessor = self.batch.basis.head();
@@ -410,18 +469,21 @@ impl Deployment<'_> {
         let epoch = self.batch.base.ownership_epoch;
         let reader = JournalReader {
             binding,
-            key: w.key,
+            key,
             plan,
             predecessor: revision,
             reservation: self.reservation(),
         };
-        let g = w.grant;
-        let roots = w.registry.dispatch_roots(g, plan, w.clock)?;
         let mut outstanding = BTreeMap::new();
         let partial = roots.obligations_root.is_some();
-        if partial {
-            let update = w.registry.outstanding(g, plan, w.clock)?;
-            if update.expected_root != roots.obligations_root
+        if partial != obligations.is_some() {
+            return Err(Error::Stale);
+        }
+        if let Some(update) = obligations {
+            if update.operation != plan.operation()
+                || ordered_root(update.entries.iter().map(|row| (row.key, row.value)))?
+                    != roots.obligations_root
+                || update.expected_root != roots.obligations_root
                 || update.expected_journal != roots.journal_root
             {
                 return Err(Error::Stale);
@@ -444,7 +506,12 @@ impl Deployment<'_> {
                     })
             },
             |id| self.reductions.get(&id) == Some(&crate::dispatch::ResolutionMode::Reduced),
-            |id| w.registry.read_dispatch(g, plan, id, w.clock),
+            |id| match &mut source {
+                Source::Local(w) => w.registry.read_dispatch(g, plan, id, w.clock),
+                Source::Remote { journals, .. } => journals
+                    .remove(&id)
+                    .ok_or(crate::registry::Error::Dispatch(crate::dispatch::Error::MissingObject)),
+            },
         )?;
         let bound: BTreeMap<_, _> = self.batch.bound.entries().map(|d| (d.resource, d)).collect();
         let mut survivors = BTreeMap::new();
@@ -460,7 +527,7 @@ impl Deployment<'_> {
             if self.reductions.get(&dispatch) == Some(&crate::dispatch::ResolutionMode::Satisfied) {
                 let before = self.batch.owners.get(&id).ok_or(Error::Inventory)?;
                 let [current] = before.instances() else { return Err(Error::Inventory) };
-                let observation = existing(&self.batch, w.key, id, current)?;
+                let observation = existing(&self.batch, key, id, current)?;
                 let (frame, _) =
                     self.batch.basis.frames(id, current.evidence).ok_or(Error::Inventory)?;
                 survivors.insert(
@@ -497,9 +564,9 @@ impl Deployment<'_> {
                 removals.insert(id, owner.clone());
             } else {
                 let intent = self.batch.approvals.intent(dispatch).ok_or(Error::Inventory)?;
-                let approval = plan.open_intent(binding, w.key, dispatch, intent)?;
+                let approval = plan.open_intent(binding, key, dispatch, intent)?;
                 survivors
-                    .insert(id, Survivor::cleanup(&self.batch, w.key, dispatch, &approval, None)?);
+                    .insert(id, Survivor::cleanup(&self.batch, key, dispatch, &approval, None)?);
             }
         }
         for &dispatch in graph.order() {
@@ -522,7 +589,7 @@ impl Deployment<'_> {
                             id,
                             Survivor::cleanup(
                                 &self.batch,
-                                w.key,
+                                key,
                                 dispatch,
                                 journal.approval(),
                                 Some(journal.entry()),
@@ -558,13 +625,37 @@ impl Deployment<'_> {
                 continue;
             }
             let row = bound.get(&id).ok_or(Error::Inventory)?;
-            let physical = w.observe(binding, self.batch.providers, plan, dispatch).await?;
+            let physical = match &source {
+                Source::Local(w) => {
+                    w.observe(binding, self.batch.providers, plan, dispatch).await?
+                }
+                Source::Remote { .. } => {
+                    let name = row
+                        .declaration
+                        .path
+                        .segments()
+                        .last()
+                        .ok_or(Error::Inventory)?
+                        .name
+                        .as_str();
+                    super::observe::probe(
+                        binding,
+                        self.batch.providers,
+                        journal.entry(),
+                        journal.approval().payload()?,
+                        journal.payload()?,
+                        name,
+                        (journal.correlation()?.intent, 1),
+                    )
+                    .await?
+                }
+            };
             if survivors
                 .insert(
                     id,
                     Survivor::seal(
                         &self.batch,
-                        w.key,
+                        key,
                         journal,
                         replacements.remove(&id),
                         row,
@@ -635,97 +726,112 @@ impl Deployment<'_> {
                 && plan.dispatch_ids().all(|id| {
                     plan.dispatch(id).is_some_and(|s| matches!(s.action(), "cleanup" | "retain"))
                 });
-        let (resources, ownership, evidence, all_evidence, availability, pages) =
-            w.registry.with_predecessor(g, plan, w.clock, |read| {
-                let rows: Vec<_> = generations
-                    .keys()
-                    .map(|&id| (id, survivors.get(&id).map(|c| c.resource.as_ref())))
-                    .collect();
-                let resources = ResourceIndexPlan::build(root("resources"), &rows, read)?;
-                let owners: Vec<_> = generations
-                    .keys()
-                    .map(|&id| (id, survivors.get(&id).map(|c| c.owner.generation())))
-                    .collect();
-                let ownership = ownership_index(root("ownership"), &owners, read)?;
-                let mut observations: Vec<_> = survivors
-                    .values()
-                    .flat_map(|c| {
-                        std::iter::once((c.evidence_id, Some(c.evidence.as_ref())))
-                            .chain(c.old.iter().map(|o| (o.id, Some(o.evidence))))
-                    })
-                    .collect();
-                observations.sort_unstable_by_key(|v| v.0);
-                let mut pages = Pages::new();
-                let mut all_evidence = None;
-                if !retired.is_empty() {
-                    let checkpoint = evidence_index(root("evidence"), &observations, read)?;
-                    all_evidence = checkpoint.root;
-                    pages.extend(checkpoint.pages);
+        let remote = matches!(source, Source::Remote { .. });
+        let build = |read: &ReadPage<'_>| {
+            let rows: Vec<_> = generations
+                .keys()
+                .map(|&id| (id, survivors.get(&id).map(|c| c.resource.as_ref())))
+                .collect();
+            let resources = ResourceIndexPlan::build(root("resources"), &rows, read)?;
+            let owners: Vec<_> = generations
+                .keys()
+                .map(|&id| (id, survivors.get(&id).map(|c| c.owner.generation())))
+                .collect();
+            let ownership = ownership_index(root("ownership"), &owners, read)?;
+            let mut observations: Vec<_> = survivors
+                .values()
+                .flat_map(|c| {
+                    std::iter::once((c.evidence_id, Some(c.evidence.as_ref())))
+                        .chain(c.old.iter().map(|o| (o.id, Some(o.evidence))))
+                })
+                .collect();
+            observations.sort_unstable_by_key(|v| v.0);
+            let mut pages = Pages::new();
+            let mut all_evidence = None;
+            if !retired.is_empty() {
+                let checkpoint = evidence_index(root("evidence"), &observations, read)?;
+                all_evidence = checkpoint.root;
+                pages.extend(checkpoint.pages);
+                if !remote {
                     pages.extend(checkpoint.predecessor);
-                    observations.extend(retired.into_iter().map(|id| (id, None)));
-                    observations.sort_unstable_by_key(|v| v.0);
                 }
-                let evidence = evidence_index(root("evidence"), &observations, read)?;
-                for (hash, bytes) in resources.versions {
-                    inventory.version(&hash, bytes)?;
-                }
-                let mut tree = |name,
-                                role,
-                                after: Option<String>,
-                                new: Pages,
-                                old: Pages|
-                 -> Result<Json, crate::dispatch::Error> {
-                    if let Some(role) = role {
-                        inventory.index(
+                observations.extend(retired.into_iter().map(|id| (id, None)));
+                observations.sort_unstable_by_key(|v| v.0);
+            }
+            let evidence = evidence_index(root("evidence"), &observations, read)?;
+            for (hash, bytes) in resources.versions {
+                inventory.version(&hash, bytes)?;
+            }
+            let mut tree = |name,
                             role,
-                            root(name),
-                            after.as_deref(),
-                            new.iter().chain(&old).map(|(k, v)| (k.as_str(), v.as_slice())),
-                        )?;
-                    }
+                            after: Option<String>,
+                            new: Pages,
+                            old: Pages|
+             -> Result<Json, crate::dispatch::Error> {
+                if let Some(role) = role {
+                    inventory.index(
+                        role,
+                        root(name),
+                        after.as_deref(),
+                        new.iter().chain(&old).map(|(k, v)| (k.as_str(), v.as_slice())),
+                    )?;
+                }
+                if !remote {
                     pages.extend(old);
-                    pages.extend(new);
-                    Ok(json!(after))
-                };
-                let resources = tree(
-                    "resources",
-                    Some(Role::Resources),
-                    resources.root,
-                    resources.pages,
-                    resources.predecessor,
-                )?;
-                let ownership = tree(
-                    "ownership",
-                    Some(Role::Ownership),
-                    ownership.root,
-                    ownership.pages,
-                    ownership.predecessor,
-                )?;
-                let evidence =
-                    tree("evidence", None, evidence.root, evidence.pages, evidence.predecessor)?;
-                let all_evidence =
-                    all_evidence.map(Json::String).unwrap_or_else(|| evidence.clone());
-                let availability = if partial {
-                    for &id in outstanding.keys() {
-                        if generations
-                            .insert(id, self.batch.owners.get(&id).map_or(1, Owner::generation))
-                            .is_some()
-                        {
-                            return Err(crate::dispatch::Error::InvalidIndex);
-                        }
+                }
+                pages.extend(new);
+                Ok(json!(after))
+            };
+            let resources = tree(
+                "resources",
+                Some(Role::Resources),
+                resources.root,
+                resources.pages,
+                resources.predecessor,
+            )?;
+            let ownership = tree(
+                "ownership",
+                Some(Role::Ownership),
+                ownership.root,
+                ownership.pages,
+                ownership.predecessor,
+            )?;
+            let evidence =
+                tree("evidence", None, evidence.root, evidence.pages, evidence.predecessor)?;
+            let all_evidence = all_evidence.map(Json::String).unwrap_or_else(|| evidence.clone());
+            let availability = if partial {
+                for &id in outstanding.keys() {
+                    if generations
+                        .insert(id, self.batch.owners.get(&id).map_or(1, Owner::generation))
+                        .is_some()
+                    {
+                        return Err(crate::dispatch::Error::InvalidIndex);
                     }
-                    let marks: Vec<_> = generations.keys().map(|&id| (id, Some(()))).collect();
-                    let a =
-                        crate::dispatch::availability_index(root("availability"), &marks, read)?;
-                    tree("availability", Some(Role::Availability), a.root, a.pages, a.predecessor)?
-                } else if maintenance {
-                    json!(root("availability"))
-                } else {
-                    Json::Null
-                };
-                Ok((resources, ownership, evidence, all_evidence, availability, pages))
-            })?;
-        let affected = ordered_root(generations.iter().map(|(&id, &n)| (id, n)))?;
+                }
+                let marks: Vec<_> = generations.keys().map(|&id| (id, Some(()))).collect();
+                let a = crate::dispatch::availability_index(root("availability"), &marks, read)?;
+                tree("availability", Some(Role::Availability), a.root, a.pages, a.predecessor)?
+            } else if maintenance {
+                json!(root("availability"))
+            } else {
+                Json::Null
+            };
+            Ok((resources, ownership, evidence, all_evidence, availability, pages))
+        };
+        let (resources, ownership, evidence, all_evidence, availability, pages) = match source {
+            Source::Local(w) => w.registry.with_predecessor(g, plan, w.clock, build)?,
+            Source::Remote { journals, read } => {
+                if !journals.is_empty() {
+                    return Err(Error::Stale);
+                }
+                build(read)?
+            }
+        };
+        let mut affected_pages = remote.then(BTreeMap::new);
+        let affected = crate::dispatch::ordered_pages(
+            generations.iter().map(|(&id, &n)| (id, n)),
+            affected_pages.as_mut(),
+        )?;
         let inventory = inventory.finish()?;
         let head = transport::canonical(
             &json!({"stage":g.stage,"deployment":deployment+u64::from(!maintenance&&!partial),"revision":revision+1,"ownership_epoch":if delta.is_none(){epoch}else if removals.is_empty(){epoch.max(1)}else{epoch+1},"roots":{"resources":resources,"evidence":evidence,"ownership":ownership,"availability":availability}}),
@@ -747,6 +853,7 @@ impl Deployment<'_> {
             survivors,
             deleted: removals.into_values().collect(),
             pages,
+            affected: affected_pages,
             all_evidence,
             resources,
             ownership,

@@ -68,7 +68,7 @@ impl Writer<'_> {
         let approved = intent.payload()?;
         let mut index =
             JournalIndex::new(entry.stage, entry.operation, entry.resource, id, entry.predecessor);
-        index.outcome = Some(entry.outcome);
+        index.outcome = Some(entry.outcome.clone());
         let slot = Slot::new("journal", entry.resource, Some(&index))?;
         let record = self.key.open(&stored.frame, &slot)?;
         let journal = record.payload()?;
@@ -87,42 +87,74 @@ impl Writer<'_> {
         {
             return Err(Error::Inventory);
         }
-        let provider = providers.registered(token).ok_or_else(|| {
-            Error::Invalid(format!("expected one journaled provider for {token}"))
-        })?;
-        let action = field(journal, "action")?.text()?;
-        let instance = field(current, "instance")?.text()?;
-        let cx = Cx {
-            address: binding.address().clone(),
-            resource: Some(entry.resource),
-            fqn: row.key().segment.name.as_str().into(),
-            instance_id: instance.into(),
-            fresh: false,
-            adopt: Adopt::No,
-        };
-        let request = RecoveryRequest {
-            stage: entry.stage,
-            operation: entry.operation,
-            resource: entry.resource,
-            dispatch: id,
-            attempt: stored.attempt,
-            intent: &step.version,
-            action,
-            instance: instance.parse().map_err(|_| Denied::JournalIdentity)?,
-            scope: field(approved, "scope")?.bytes()?,
-            lookup: field(current, "lookup")?.bytes()?,
-            props: field(current, "props")?,
-            prior: prior.map(|copy| field(copy, "attrs")).transpose()?,
-        };
-        let physical =
-            provider.observe_copy(self.registry, self.grant, &cx, request, self.clock).await?;
-        // An update keeps the old copy. A create-first replacement coexists with it.
-        if matches!(action, "update" | "replace_create_first") {
-            let before = field(field(approved, "preflight")?.map()?, "physical_id")?.text()?;
-            if (physical == before) != (action == "update") {
-                return Err(Denied::StaleOwner.into());
-            }
-        }
-        Ok(physical)
+        self.registry.check_writer(self.grant, self.clock)?;
+        let result = probe(
+            binding,
+            providers,
+            &entry,
+            approved,
+            journal,
+            row.key().segment.name.as_str(),
+            (&step.version, stored.attempt),
+        )
+        .await;
+        self.registry.check_writer(self.grant, self.clock)?;
+        result
     }
+}
+
+pub(super) async fn probe(
+    binding: &StageBinding,
+    providers: &Providers,
+    entry: &crate::dispatch::JournalEntry,
+    approved: &Map,
+    journal: &Map,
+    name: &str,
+    (intent, attempt): (&str, u64),
+) -> Result<String, Error> {
+    if entry.outcome != "observed" {
+        return Err(Denied::Blocked.into());
+    }
+    let token = field(approved, "type")?.text()?;
+    let current = field(journal, "observed")?.map()?;
+    let prior = match field(journal, "prior")? {
+        Value::Null => None,
+        copy => Some(copy.map()?),
+    };
+    let provider = providers
+        .registered(token)
+        .ok_or_else(|| Error::Invalid(format!("expected one journaled provider for {token}")))?;
+    let action = field(journal, "action")?.text()?;
+    let instance = field(current, "instance")?.text()?;
+    let cx = Cx {
+        address: binding.address().clone(),
+        resource: Some(entry.resource),
+        fqn: name.into(),
+        instance_id: instance.into(),
+        fresh: false,
+        adopt: Adopt::No,
+    };
+    let request = RecoveryRequest {
+        stage: entry.stage,
+        operation: entry.operation,
+        resource: entry.resource,
+        dispatch: entry.dispatch,
+        attempt,
+        intent,
+        action,
+        instance: instance.parse().map_err(|_| Denied::JournalIdentity)?,
+        scope: field(approved, "scope")?.bytes()?,
+        lookup: field(current, "lookup")?.bytes()?,
+        props: field(current, "props")?,
+        prior: prior.map(|copy| field(copy, "attrs")).transpose()?,
+    };
+    let physical = provider.observe_copy(&cx, request).await?;
+    // An update keeps the old copy. A create-first replacement coexists with it.
+    if matches!(action, "update" | "replace_create_first") {
+        let before = field(field(approved, "preflight")?.map()?, "physical_id")?.text()?;
+        if (physical == before) != (action == "update") {
+            return Err(Denied::StaleOwner.into());
+        }
+    }
+    Ok(physical)
 }

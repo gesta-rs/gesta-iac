@@ -2,7 +2,7 @@
 //! provider copies. Only the reservation transaction binds new paths to durable ids.
 
 mod checkpoint;
-pub use checkpoint::Checkpoint;
+pub use checkpoint::{Checkpoint, RemoteCheckpoint, Upload};
 mod compile;
 pub use compile::{Batch, Destination, PinnedWriter, Quote, Writer};
 mod deployment;

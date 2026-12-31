@@ -33,11 +33,8 @@ pub(crate) trait Registered: Erased {
     /// Decode the settled copy's props and the original prior attrs for a read-only probe.
     fn observe_copy<'a>(
         &'a self,
-        registry: &'a Registry,
-        grant: &'a Grant,
         cx: &'a Cx,
         request: RecoveryRequest<'a, Value, Value>,
-        clock: &'a dyn Fn() -> u64,
     ) -> Dispatch<'a, String>;
 
     fn execute_create<'a>(
@@ -114,11 +111,8 @@ impl<R: Resource, P: ExistingProvider<R>> Registered for Typed<R, P> {
 
     fn observe_copy<'a>(
         &'a self,
-        registry: &'a Registry,
-        grant: &'a Grant,
         cx: &'a Cx,
         request: RecoveryRequest<'a, Value, Value>,
-        clock: &'a dyn Fn() -> u64,
     ) -> Dispatch<'a, String> {
         fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, Denied> {
             serde_json::from_slice(value.bytes()?).map_err(|_| Denied::InvalidProps)
@@ -144,9 +138,7 @@ impl<R: Resource, P: ExistingProvider<R>> Registered for Typed<R, P> {
             if self.provider.scope() != request.scope {
                 return Err(Denied::ScopeChanged.into());
             }
-            registry.check_writer(grant, clock)?;
             let result = self.provider.observe_copy(cx, &request).await;
-            registry.check_writer(grant, clock)?;
             if self.provider.scope() != request.scope {
                 return Err(Denied::ScopeChanged.into());
             }

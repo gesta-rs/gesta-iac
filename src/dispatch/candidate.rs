@@ -66,6 +66,9 @@ impl<K: Ord + Copy + FromStr + Serialize> Index<K> {
         }
         Ok(Self { root, bytes: pages.into_values().collect(), leaves, parents })
     }
+    pub(crate) fn pages(&self) -> impl Iterator<Item = &[u8]> {
+        self.bytes.iter().map(String::as_bytes)
+    }
     pub fn path<'a>(&'a self, key: K, out: &mut Vec<&'a [u8]>) -> Result<(), Error> {
         let mut cursor = self.leaves.get(&key).copied().ok_or(Error::MissingObject)?;
         loop {
