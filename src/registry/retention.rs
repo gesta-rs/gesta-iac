@@ -1,6 +1,6 @@
 use crate::{
     capacity::Dirty,
-    identity::{PinId, StageId, TicketId},
+    identity::{PinId, ResourceId, StageId, TicketId},
 };
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,21 @@ pub struct ReadPin {
     pub ownership_epoch: u64,
     pub availability: Option<String>,
     pub dirty: Dirty,
+}
+
+/// Resume strictly after this resource on the same read pin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceCursor {
+    pub pin: PinId,
+    pub after: ResourceId,
+}
+
+/// Sealed resource frames from a single snapshot, ordered by resource id.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ResourcePage {
+    pub entries: Vec<(ResourceId, Vec<u8>)>,
+    pub next: Option<ResourceCursor>,
 }
 
 /// One queued edge. Only the store issues tickets. Present the whole ticket on retry.

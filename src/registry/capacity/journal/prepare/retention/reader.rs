@@ -1,9 +1,42 @@
 use super::*;
 use crate::{
     capacity::Base,
-    registry::{Grant, Mode, capacity::Ledger},
+    record::MAX_FRAME,
 };
 use std::ops::Bound::{Excluded, Unbounded};
+#[cfg(test)]
+mod tests;
+
+fn resource_page(
+    root: &Value,
+    pin: PinId,
+    after: Option<ResourceId>,
+    limit: usize,
+    read: impl Fn(&str) -> Result<Vec<u8>, Denied>,
+) -> Result<ResourcePage, Denied> {
+    let mut entries = Vec::new();
+    let mut remaining = MAX_FRAME;
+    let more = dispatch::visit_range(root, after, &read, |key, entry, has_next| {
+        let size = counter(entry, "length")?;
+        if !(1..=MAX_FRAME as u64).contains(&size) {
+            return Err(Denied::InvalidIndex);
+        }
+        if size > remaining as u64 {
+            return Ok(false);
+        }
+        let frame = super::super::recovery::frame(entry, &read)?;
+        remaining -= frame.len();
+        entries.push((key, frame));
+        Ok(!has_next || (entries.len() < limit && remaining > 0))
+    })?;
+    let next = if more {
+        let &(after, _) = entries.last().ok_or(Denied::InvalidIndex)?;
+        Some(ResourceCursor { pin, after })
+    } else {
+        None
+    };
+    Ok(ResourcePage { entries, next })
+}
 
 fn binding_matches(s: &State, binding: &StageBinding) -> Result<(), Error> {
     if s.resolve(binding.store(), binding.address())?.as_ref() != Some(binding) {
@@ -133,6 +166,9 @@ impl<'a> Snapshot<'a> {
             .ok_or(Error::Restart)?;
         Ok(Self { head: &candidate.head, published, pending: Some(candidate) })
     }
+    fn resources(&self) -> Result<&Value, Error> {
+        self.head.get("roots").and_then(|v| v.get("resources")).ok_or(Error::Recovery)
+    }
     fn object(&self, id: &str) -> Result<Vec<u8>, Denied> {
         if let Some(bytes) = self.pending.and_then(|p| p.pins.get(id)) {
             return Ok(transport::decode(bytes)?);
@@ -237,14 +273,39 @@ impl Registry {
     ) -> Result<Vec<u8>, Error> {
         self.read(|s| {
             let snapshot = Snapshot::open(s, binding, pin, clock)?;
-            let root = snapshot
-                .head
-                .get("roots")
-                .and_then(|v| v.get("resources"))
-                .ok_or(Error::Recovery)?;
+            let root = snapshot.resources()?;
             let read = |key: &str| snapshot.object(key);
             let entry = dispatch::read_path(root, id, read, None)?;
             Ok(super::super::recovery::frame(&entry, read)?)
+        })
+    }
+
+    /// Seek past the last returned resource on this pin. Each reply contains at
+    /// most `limit` records (1–256) and 4 MiB of sealed frames. Follow `next`
+    /// even after a short page. An expired or mismatched pin returns `Restart`.
+    pub fn pinned_resources(
+        &self,
+        binding: &StageBinding,
+        pin: &ReadPin,
+        cursor: Option<ResourceCursor>,
+        limit: usize,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<ResourcePage, Error> {
+        if !(1..=256).contains(&limit) {
+            return Err(Error::InvalidLimit);
+        }
+        if cursor.is_some_and(|c| c.pin != pin.id) {
+            return Err(Error::Restart);
+        }
+        self.read(|s| {
+            let snapshot = Snapshot::open(s, binding, pin, clock)?;
+            Ok(resource_page(
+                snapshot.resources()?,
+                pin.id,
+                cursor.map(|c| c.after),
+                limit,
+                |id| snapshot.object(id),
+            )?)
         })
     }
 

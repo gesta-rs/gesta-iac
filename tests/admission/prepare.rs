@@ -478,12 +478,24 @@ pub(super) fn check(
         let pin = b.pin_resources(binding, &published, last).unwrap();
         assert_eq!(a.pinned_resource(binding, &pin, after.resource(), last).unwrap(), resource);
         assert!(a.pinned_dirty(binding, &pin, None, 256, last).unwrap().is_empty());
+        let page = b.pinned_resources(binding, &pin, None, 1, last).unwrap();
+        assert_eq!(page.entries[0].0, after.resource());
+        assert_eq!(page.entries[0].1, resource);
+        assert_eq!(page.next, None);
+        for limit in [0, 257] {
+            assert_eq!(
+                a.pinned_resources(binding, &pin, None, limit, last),
+                Err(Error::InvalidLimit)
+            );
+        }
         Some(pin)
     } else {
         None
     };
     cleanup(a, b, binding, &writer, &terminal, name == "first");
     if let Some(pin) = read {
+        let page = a.pinned_resources(binding, &pin, None, 256, || pin.expires_ms - 1).unwrap();
+        assert_eq!(page.entries[0].1, resource);
         assert_eq!(
             b.pinned_resource(binding, &pin, after.resource(), || pin.expires_ms - 1).unwrap(),
             resource

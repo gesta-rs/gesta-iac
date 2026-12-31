@@ -6,7 +6,7 @@ mod capacity;
 mod grant;
 mod local;
 mod retention;
-pub use retention::{EdgeRelease, ReadPin, ReleaseTicket};
+pub use retention::{EdgeRelease, ReadPin, ReleaseTicket, ResourceCursor, ResourcePage};
 mod stage;
 mod state;
 mod writer;

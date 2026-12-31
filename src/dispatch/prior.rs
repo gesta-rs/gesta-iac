@@ -275,13 +275,7 @@ pub(crate) fn read_path<K: Copy + Ord + FromStr>(
     walk(
         &mut |hash| {
             let bytes = read(hash)?;
-            if bytes.len() > MAX_PAGE {
-                return Err(Error::TooLarge);
-            }
-            if !transport::matches_digest(hash, &Sha256::digest(&bytes)) {
-                return Err(Error::InvalidIndex);
-            }
-            let page = transport::parse(&bytes)?;
+            let page = checked_page(hash, &bytes)?;
             if let Some(pages) = &mut pages {
                 pages.push(bytes);
             }
@@ -315,46 +309,134 @@ fn walk<K: Copy + Ord + FromStr>(
         return Err(Error::TooLarge);
     }
     let page = read(digest(root)?)?;
-    let (list, names, branch) = match page.get("kind").and_then(Value::as_str) {
-        Some("branch") => ("children", ["first", "page"], true),
-        Some("leaf") => ("entries", ["key", "value"], false),
-        _ => return Err(Error::InvalidIndex),
-    };
-    let [_, rows] = fields(&page, ["kind", list])?;
-    let rows = rows.as_array().ok_or(Error::InvalidIndex)?;
-    if rows.len() > 256 {
-        return Err(Error::TooLarge);
-    }
-    let mut previous = None;
     let mut selected = None;
-    let mut upper = end;
-    for row in rows {
-        let [key, value] = fields(row, names)?;
-        let key: K = key.as_str().and_then(|s| s.parse().ok()).ok_or(Error::InvalidIndex)?;
-        if previous.is_none() && first.is_some_and(|min| min != key)
-            || previous.is_some_and(|last| last >= key)
-            || end.is_some_and(|bound| key >= bound)
-        {
-            return Err(Error::InvalidIndex);
-        }
-        previous = Some(key);
-        if branch {
-            digest(value)?;
-        } else {
+    rows(&page, first, end, |branch, key, value, upper| {
+        if !branch {
             check(value, key == target)?;
         }
-        if key <= target {
-            selected = Some((key, value));
-        } else if upper.is_none_or(|bound| key < bound) {
-            upper = Some(key);
+        if key <= target && upper.is_none_or(|bound| target < bound) {
+            selected = Some((branch, key, value, upper));
         }
-    }
-    let (key, value) = selected.ok_or(Error::MissingObject)?;
+        Ok(())
+    })?;
+    let (branch, key, value, upper) = selected.ok_or(Error::MissingObject)?;
     if branch {
         walk(read, value, target, check, Some(key), upper, depth + 1)
     } else if key == target {
         Ok(())
     } else {
         Err(Error::MissingObject)
+    }
+}
+
+fn checked_page(hash: &str, bytes: &[u8]) -> Result<Value, Error> {
+    if bytes.len() > MAX_PAGE {
+        return Err(Error::TooLarge);
+    }
+    if !transport::matches_digest(hash, &Sha256::digest(bytes)) {
+        return Err(Error::InvalidIndex);
+    }
+    Ok(transport::parse(bytes)?)
+}
+
+fn rows<'a, K: Copy + Ord + FromStr>(
+    page: &'a Value,
+    first: Option<K>,
+    end: Option<K>,
+    mut visit: impl FnMut(bool, K, &'a Value, Option<K>) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let (list, names, branch) = match page.get("kind").and_then(Value::as_str) {
+        Some("branch") => ("children", ["first", "page"], true),
+        Some("leaf") => ("entries", ["key", "value"], false),
+        _ => return Err(Error::InvalidIndex),
+    };
+    let [_, rows] = fields(page, ["kind", list])?;
+    let rows = rows.as_array().ok_or(Error::InvalidIndex)?;
+    if rows.len() > 256 {
+        return Err(Error::TooLarge);
+    }
+    let mut previous = None;
+    for row in rows {
+        let [key, value] = fields(row, names)?;
+        let key: K = key.as_str().and_then(|s| s.parse().ok()).ok_or(Error::InvalidIndex)?;
+        if end.is_some_and(|bound| key >= bound) {
+            return Err(Error::InvalidIndex);
+        }
+        if branch {
+            digest(value)?;
+        }
+        if let Some((last, entry)) = previous {
+            if last >= key {
+                return Err(Error::InvalidIndex);
+            }
+            visit(branch, last, entry, Some(key))?;
+        } else if first.is_some_and(|min| min != key) {
+            return Err(Error::InvalidIndex);
+        }
+        previous = Some((key, value));
+    }
+    let (key, value) = previous.ok_or(Error::InvalidIndex)?;
+    visit(branch, key, value, end)
+}
+
+// A cursor can land at the end of a leaf. Allow a second descent to its
+// successor even when the caller requests only one entry.
+pub(crate) fn visit_range(
+    root: &Value,
+    after: Option<ResourceId>,
+    mut read: impl FnMut(&str) -> Result<Vec<u8>, Error>,
+    mut emit: impl FnMut(ResourceId, &Value, bool) -> Result<bool, Error>,
+) -> Result<bool, Error> {
+    if root.is_null() {
+        return Ok(false);
+    }
+    let mut scan =
+        Scan { after, read: &mut read, emit: &mut emit, remaining: MAX_DEPTH + 256, more: false };
+    scan.visit(root, None, None, 1)?;
+    Ok(scan.more)
+}
+
+struct Scan<'a, R, F> {
+    after: Option<ResourceId>,
+    read: &'a mut R,
+    emit: &'a mut F,
+    remaining: usize,
+    more: bool,
+}
+impl<R, F> Scan<'_, R, F>
+where
+    R: FnMut(&str) -> Result<Vec<u8>, Error>,
+    F: FnMut(ResourceId, &Value, bool) -> Result<bool, Error>,
+{
+    fn visit(
+        &mut self,
+        root: &Value,
+        first: Option<ResourceId>,
+        end: Option<ResourceId>,
+        depth: usize,
+    ) -> Result<(), Error> {
+        if depth > MAX_DEPTH {
+            return Err(Error::TooLarge);
+        }
+        if self.remaining == 0 {
+            self.more = true;
+            return Ok(());
+        }
+        self.remaining -= 1;
+        let hash = digest(root)?;
+        let page = checked_page(hash, &(self.read)(hash)?)?;
+        rows(&page, first, end, |branch, key, value, upper| {
+            if self.more
+                || upper.is_some_and(|bound| self.after.is_some_and(|after| bound <= after))
+            {
+                return Ok(());
+            }
+            if branch {
+                self.visit(value, Some(key), upper, depth + 1)?;
+            } else if self.after.is_none_or(|after| key > after) {
+                self.more = !(self.emit)(key, value, upper.is_some())?;
+            }
+            Ok(())
+        })
     }
 }

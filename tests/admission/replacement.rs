@@ -535,6 +535,14 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
                 b.pinned_resource(&binding, &history, row().resource(), || deadline).unwrap(),
                 old
             );
+            let page = a.pinned_resources(&binding, &history, None, 1, || deadline).unwrap();
+            assert_eq!(page.entries[0].1, old);
+            let foreign =
+                gesta_iac::registry::ResourceCursor { pin: pin.id, after: row().resource() };
+            assert_eq!(
+                b.pinned_resources(&binding, &history, Some(foreign), 1, || deadline),
+                Err(Error::Restart)
+            );
             b.unpin_resources(&binding, history.id, || deadline).unwrap();
             let expired = || deadline;
             let live = a.pin_resources(&binding, &current, expired).unwrap();
