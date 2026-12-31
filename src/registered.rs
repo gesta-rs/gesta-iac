@@ -8,7 +8,7 @@ use crate::{
     Action, DeclarationMatch, Detail, Preflight, Providers, Reference, Removal, Stack,
     identity::{OperationId, ResourceId, ResourcePath},
     plan::{cleanup, decide, details_basis},
-    record::{self, Map},
+    record::{self, Map, Record},
     registry::{self, Grant, Registry},
     reservation::{self, DeclarationIndex, DeclarationPlan, Pin},
     resource::Erased,
@@ -68,6 +68,51 @@ pub fn plan<'a>(
     pin: &Pin,
     index: &DeclarationIndex,
     previous: BTreeMap<ResourceId, Map>,
+    external: BTreeMap<Reference, Json>,
+) -> Result<Plan<'a>, Error> {
+    let records = previous
+        .into_iter()
+        .map(|(id, payload)| Ok((id, Record::new("resource", payload, Map::new(), true)?)))
+        .collect::<Result<_, Error>>()?;
+    plan_records(stack, providers, pin, index, records, external)
+}
+
+/// A clean stage at one membership generation. Records retain their optional fields.
+pub struct Snapshot {
+    pub(crate) pin: Pin,
+    pub(crate) index: DeclarationIndex,
+    pub(crate) records: BTreeMap<ResourceId, Record>,
+}
+
+impl Snapshot {
+    pub fn pin(&self) -> &Pin {
+        &self.pin
+    }
+    pub fn declarations(&self) -> &DeclarationIndex {
+        &self.index
+    }
+    pub fn resource(&self, id: ResourceId) -> Option<&Record> {
+        self.records.get(&id)
+    }
+
+    /// Keep the declaration index for allocating candidates after plan approval.
+    pub fn plan<'a>(
+        self,
+        stack: &'a Stack,
+        providers: &'a Providers,
+        external: BTreeMap<Reference, Json>,
+    ) -> Result<(Plan<'a>, DeclarationIndex), Error> {
+        let plan = plan_records(stack, providers, &self.pin, &self.index, self.records, external)?;
+        Ok((plan, self.index))
+    }
+}
+
+fn plan_records<'a>(
+    stack: &'a Stack,
+    providers: &'a Providers,
+    pin: &Pin,
+    index: &DeclarationIndex,
+    previous: BTreeMap<ResourceId, Record>,
     external: BTreeMap<Reference, Json>,
 ) -> Result<Plan<'a>, Error> {
     if let Some(token) = providers.duplicates().first() {

@@ -394,7 +394,7 @@ pub(super) fn check(
         assert_eq!(b.dispatch_roots(&next, plan, later).unwrap().dirty, base.dirty);
         let pin = a.pin_resources(binding, &base, later).unwrap();
         assert_eq!(b.pinned_resource(binding, &pin, after.resource(), later).unwrap(), resource);
-        cleanup(a, b, binding, &next, &result, false);
+        cleanup(a, b, binding, &next, &result, false, || {});
         assert_eq!(
             a.pinned_resource(binding, &pin, after.resource(), || pin.expires_ms - 1).unwrap(),
             resource
@@ -587,7 +587,27 @@ pub(super) fn check(
     } else {
         None
     };
-    cleanup(a, b, binding, &writer, &terminal, name == "first");
+    cleanup(a, b, binding, &writer, &terminal, name == "first", || {
+        if name != "first" {
+            return;
+        }
+        let snapshot = b.deployment_snapshot(binding, key).unwrap();
+        let id = after.resource();
+        assert_eq!(
+            snapshot.declarations().rows().find(|r| r.resource() == id).unwrap().instance(),
+            Some(after.instances()[0].id)
+        );
+        assert_eq!(
+            snapshot.resource(id).unwrap().payload().unwrap()["id"].text().unwrap(),
+            id.to_string()
+        );
+        let wrong = Key::generate().unwrap();
+        let wrong = RecordKey::new(binding.stack(), binding.stage(), "test-1", &wrong).unwrap();
+        assert!(matches!(
+            b.deployment_snapshot(binding, &wrong),
+            Err(Error::Dispatch(gesta_iac::dispatch::Error::Record(_)))
+        ));
+    });
     if let Some(pin) = read {
         assert!(matches!(
             a.plan_resources(binding, &pin, &[], || pin.expires_ms),
@@ -750,6 +770,7 @@ fn cleanup(
     g: &Grant,
     receipt: &Value,
     takeover: bool,
+    after_release: impl FnOnce(),
 ) {
     let op = g.operation.unwrap();
     let base = a.current_base(binding).unwrap();
@@ -770,6 +791,7 @@ fn cleanup(
     bad.phase = gesta_iac::capacity::Phase::Released;
     assert_eq!(call(b, &active, Step::FinishRelease(bad)), Err(C::AckMismatch.into()));
     let closed = call(a, &active, Step::FinishRelease(ack)).unwrap();
+    after_release();
     let now = || active.expires_ms - 1;
     assert_eq!(free(b, &active), QUOTA);
     assert_eq!(b.current_base(binding), Ok(base.clone()));

@@ -57,8 +57,7 @@ fn path<'a>(index: &'a DeclarationIndex, mut row: &'a Row) -> Result<ResourcePat
 }
 
 impl Previous {
-    fn open(index: &DeclarationIndex, slot: &Row, payload: Map) -> Result<Self, Error> {
-        let record = Record::new("resource", payload, Map::new(), true)?;
+    fn open(index: &DeclarationIndex, slot: &Row, record: Record) -> Result<Self, Error> {
         let data = record.payload()?;
         let key = slot.key();
         let parent = match field(data, "parent")? {
@@ -129,7 +128,7 @@ impl Previous {
 pub(super) fn open(
     pin: &Pin,
     index: &DeclarationIndex,
-    mut payloads: BTreeMap<ResourceId, Map>,
+    mut payloads: BTreeMap<ResourceId, Record>,
 ) -> Result<BTreeMap<ResourceId, Previous>, Error> {
     let mut previous = BTreeMap::new();
     for slot in index.rows().filter(|r| r.status() == Publication::Published) {

@@ -107,6 +107,15 @@ fn registration_publishes_an_empty_head_before_the_first_lease() {
         a.create_project(from_value(create).unwrap()).unwrap();
         let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
         assert_eq!(b.current_base(&binding).unwrap(), base());
+        let secret = Key::generate().unwrap();
+        let key = RecordKey::new(binding.stack(), binding.stage(), "preview", &secret).unwrap();
+        let stack = gesta_iac::Stack::new(binding.address().clone());
+        let providers = gesta_iac::Providers::new();
+        let snapshot = b.deployment_snapshot(&binding, &key).unwrap();
+        let (preview, rows) = snapshot.plan(&stack, &providers, BTreeMap::new()).unwrap();
+        assert!(preview.steps().is_empty());
+        assert_eq!(rows.rows().count(), 0);
+        assert_eq!(preview.pin().membership_generation, binding.registered_at());
         let mut lease: Lease = from_value(body("initial-lease")).unwrap();
         lease.membership_generation -= 1;
         assert_eq!(b.acquire(binding.stage(), lease.clone(), || 1000), Err(Error::StaleMembership));
@@ -119,6 +128,7 @@ fn registration_publishes_an_empty_head_before_the_first_lease() {
         assert_eq!(grant.token, 1);
         a.open_operation(&grant, open(), base(), || 1300).unwrap();
         let page = b.pinned_resources(&binding, &pin, None, 256, || 1400).unwrap();
+        assert!(matches!(b.deployment_snapshot(&binding, &key), Err(Error::Recovery)));
         assert!(page.entries.is_empty() && page.next.is_none());
         assert_eq!(b.current_base(&binding).unwrap(), base());
     };

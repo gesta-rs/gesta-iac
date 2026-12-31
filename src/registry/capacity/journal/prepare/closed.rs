@@ -36,6 +36,98 @@ pub(in crate::registry::capacity) struct Published {
     completed: BTreeMap<OperationId, Completed>,
 }
 
+impl Registry {
+    /// Read a clean graph in one critical section. A local preview writes neither
+    /// pins nor leases. Provider code runs only after releasing the read lock.
+    pub fn deployment_snapshot(
+        &self,
+        binding: &crate::StageBinding,
+        key: &crate::record::RecordKey<'_>,
+    ) -> Result<crate::registered::Snapshot, Error> {
+        use crate::{
+            dispatch,
+            record::{Slot, transport},
+            reservation::{DeclarationIndex, Pin},
+        };
+        self.read(|s| {
+            let stage = binding.stage();
+            if !key.bound_to(binding.stack(), stage) {
+                return Err(Error::StaleBinding);
+            }
+            let base = Self::sample(s, binding)?;
+            let meta = s.discover(Some(binding.store()))?;
+            let mut head = [0; 32];
+            if !transport::valid_hash(&base.head) {
+                return Err(Error::Recovery);
+            }
+            for (pair, out) in base.head.as_bytes().chunks_exact(2).zip(&mut head) {
+                *out =
+                    u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| Error::Recovery)?, 16)
+                        .map_err(|_| Error::Recovery)?;
+            }
+            let pin = Pin {
+                binding: binding.clone(),
+                membership_generation: meta.membership_generation,
+                head,
+                ownership_epoch: base.ownership_epoch,
+            };
+            let book = s.ledger.as_ref();
+            if s.pending.contains_key(&stage)
+                || book.is_some_and(|b| b.operations.contains_key(&stage))
+                || base.dirty.root.is_some()
+            {
+                return Err(Error::Recovery);
+            }
+            let mut records = BTreeMap::new();
+            let Some(p) = book.and_then(|b| b.published.get(&stage)) else {
+                return Ok(crate::registered::Snapshot {
+                    pin,
+                    index: DeclarationIndex::new(stage),
+                    records,
+                });
+            };
+            let roots = p.head.get("roots").ok_or(Error::Recovery)?;
+            if roots.get("availability") != Some(&Value::Null) {
+                return Err(Error::Recovery);
+            }
+            let root = roots.get("resources").ok_or(Error::Recovery)?;
+            let mut after = None;
+            loop {
+                let mut count = 0;
+                let more = dispatch::visit_range(
+                    root,
+                    after,
+                    |id| p.object(id),
+                    |id, entry, has_next| {
+                        let row = p.declarations.get(&id).ok_or(dispatch::Error::InvalidIndex)?;
+                        let bytes = super::recovery::frame(entry, |id| p.object(id))?;
+                        let record =
+                            key.open(&bytes, &Slot::new("resource", row.resource(), None)?)?;
+                        if records.insert(id, record).is_some() {
+                            return Err(dispatch::Error::InvalidIndex);
+                        }
+                        count += 1;
+                        after = Some(id);
+                        Ok(!has_next || count < 256)
+                    },
+                )?;
+                if !more {
+                    break;
+                }
+                if count == 0 {
+                    return Err(Error::Recovery);
+                }
+            }
+            if records.len() != p.declarations.len() {
+                return Err(Error::Recovery);
+            }
+            let index = DeclarationIndex::restore(stage, p.declarations.values().cloned(), [])
+                .map_err(|_| Error::Recovery)?;
+            Ok(crate::registered::Snapshot { pin, index, records })
+        })
+    }
+}
+
 impl Published {
     // A registration already determines every byte of revision zero. Only a reader
     // pin needs to materialize it in the ledger before the first deployment.
