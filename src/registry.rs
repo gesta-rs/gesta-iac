@@ -227,10 +227,15 @@ impl Registry {
         initialize: bool,
         f: impl FnOnce(&mut State) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        match &self.0 {
+        #[cfg(test)]
+        local::interruptions::transaction()?;
+        let value = match &self.0 {
             Backend::Memory(state) => f(&mut *state.lock().map_err(|_| Error::Recovery)?),
             Backend::Local(root) => local::update(root, initialize, f),
-        }
+        }?;
+        #[cfg(test)]
+        local::interruptions::transaction()?;
+        Ok(value)
     }
 
     /// Inspect the current store without creating anything. A pin must match an existing id.

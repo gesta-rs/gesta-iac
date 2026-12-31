@@ -111,7 +111,7 @@ fn load(root: &Path, dir: &Path) -> Result<(State, Option<PathBuf>), Error> {
 }
 
 #[cfg(test)]
-mod interruptions;
+pub(super) mod interruptions;
 
 fn sync_file(file: &File) -> Result<(), Error> {
     #[cfg(test)]

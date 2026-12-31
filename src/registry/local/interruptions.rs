@@ -7,10 +7,20 @@ use crate::{
 use serde_json::{Value, from_value};
 use std::{cell::Cell, fs, sync::LazyLock};
 
-thread_local! {static STOP:Cell<Option<usize>>=const{Cell::new(None)};}
+mod deployment;
+thread_local! {
+    static STOP:Cell<Option<usize>>=const{Cell::new(None)};
+    static TRANSACTION:Cell<Option<usize>>=const{Cell::new(None)};
+}
+pub(in crate::registry) fn transaction() -> Result<(), Error> {
+    interrupt(&TRANSACTION)
+}
 pub(super) fn boundary() -> Result<(), Error> {
-    if let Some(n) = STOP.get() {
-        STOP.set(n.checked_sub(1));
+    interrupt(&STOP)
+}
+fn interrupt(stop: &'static std::thread::LocalKey<Cell<Option<usize>>>) -> Result<(), Error> {
+    if let Some(n) = stop.get() {
+        stop.set(n.checked_sub(1));
         if n == 0 {
             return Err(Error::Io);
         }
@@ -35,7 +45,7 @@ static REQUESTS: LazyLock<Value> = LazyLock::new(|| {
 fn body(name: &str) -> Value {
     REQUESTS[name]["body"].clone()
 }
-fn setup(r: &Registry) -> (Grant, Open, FrozenPlan, Vec<u8>) {
+fn registered(r: &Registry) -> Grant {
     let store =
         r.initialize(from_value(REQUESTS["bootstrap-fresh"].clone()).unwrap()).unwrap().store;
     let mut project = body("create-project");
@@ -57,7 +67,11 @@ fn setup(r: &Registry) -> (Grant, Open, FrozenPlan, Vec<u8>) {
         },
     )
     .unwrap();
-    let g = r.acquire(stage, from_value(body("initial-lease")).unwrap(), || 1000).unwrap();
+    r.acquire(stage, from_value(body("initial-lease")).unwrap(), || 1000).unwrap()
+}
+fn setup(r: &Registry) -> (Grant, Open, FrozenPlan, Vec<u8>) {
+    let g = registered(r);
+    let stage = g.stage;
     let mut request = body("first-open");
     request.as_object_mut().unwrap().remove("grant");
     let o: Open = from_value(request).unwrap();
