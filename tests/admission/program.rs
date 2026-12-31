@@ -323,6 +323,62 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
 }
 
 #[test]
+fn no_op_deployments_advance_revisions_without_rewriting_the_graph() {
+    use gesta_iac::{
+        identity::OperationId,
+        registered::{Budget, Execution},
+    };
+    use pollster::FutureExt;
+    both(QUOTA, |a, b, g| {
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        let secret = Key::generate().unwrap();
+        let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+        let sends = Rc::new(Cell::new(0));
+        let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
+        let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
+        let mut stack = Stack::new(binding.address().clone());
+        for rev in 1..=3 {
+            if rev == 2 {
+                stack.add("mail", Queue { delay: 5 });
+            }
+            let base = a.current_base(&binding).unwrap();
+            let prior = serde_json::from_slice::<Value>(
+                a.dispatch_basis(&binding, &base, &[]).unwrap().head(),
+            )
+            .unwrap();
+            let (preview, _) = a
+                .deployment_snapshot(&binding, &key)
+                .unwrap()
+                .plan(&stack, &providers, BTreeMap::new())
+                .unwrap();
+            let deployment = preview
+                .compile(&writer, OperationId::candidate().unwrap(), quote)
+                .unwrap()
+                .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+                .unwrap();
+            let outcome = deployment.execute(&writer).block_on().unwrap();
+            assert!(matches!(outcome, Execution::Published(_)));
+            assert_eq!(deployment.execute(&writer).block_on().unwrap(), outcome);
+            let next = b.current_base(&binding).unwrap();
+            let head = serde_json::from_slice::<Value>(
+                b.dispatch_basis(&binding, &next, &[]).unwrap().head(),
+            )
+            .unwrap();
+            assert_eq!(head["revision"], rev);
+            assert_eq!(head["deployment"], rev);
+            if rev != 2 {
+                assert_eq!(prior["roots"], head["roots"]);
+                assert_eq!(next.ownership_epoch, base.ownership_epoch);
+                assert_eq!(next.gate_sequence, base.gate_sequence);
+                assert_eq!(next.dirty, base.dirty);
+            }
+            assert_eq!(free(b, &g), QUOTA);
+        }
+        assert_eq!(sends.get(), 1);
+    });
+}
+
+#[test]
 fn retention_pins_evidence_after_reclaiming_the_old_head() {
     use gesta_iac::{
         identity::OperationId,

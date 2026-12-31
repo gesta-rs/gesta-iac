@@ -71,7 +71,8 @@ impl super::Journal {
     pub(super) fn satisfied_only(&self, w: &Work) -> bool {
         self.dirty.is_none()
             && w.base.dirty.root.is_none()
-            && !self.reductions.is_empty()
+            && (!self.reductions.is_empty()
+                || w.frozen.as_ref().is_some_and(|f| f.plan_root.is_none() && f.resources == 0))
             && self.reductions.len() == self.existing.len()
             && self.reductions.values().all(|r| r.resolution.mode == "satisfied")
             && self.require_releases().is_ok()
@@ -109,17 +110,14 @@ impl Work {
     }
 
     fn initial_cursor(&self, manifest: &Value) -> Result<Value, Error> {
-        let first = self
-            .journal
-            .members
-            .first()
-            .copied()
-            .into_iter()
-            .chain(self.journal.satisfied())
-            .min()
-            .ok_or(Denied::MissingDirty)?;
+        let first =
+            self.journal.members.first().copied().into_iter().chain(self.journal.satisfied()).min();
+        if first.is_none() && !self.journal.satisfied_only(self) {
+            return Err(Denied::MissingDirty.into());
+        }
         let inventory = digest(manifest, "inventory")?;
-        let frontier = dispatch::ordered_root([(first, json!({"depth":0,"page":inventory}))])?;
+        let frontier =
+            dispatch::ordered_root(first.map(|id| (id, json!({"depth":0,"page":inventory}))))?;
         Ok(
             json!({"operation":self.open.operation,"manifest":hash(manifest)?,"inventory":inventory,"frontier":frontier,"visited":null,"offset":0,"phase":"inventory","version":0}),
         )
@@ -158,7 +156,12 @@ impl Prepared {
         } else {
             "success"
         };
-        let expected = json!({"store":w.store,"stage":stage,"operation":w.open.operation,"binding_generation":w.binding_generation,"membership_generation":w.membership_generation,"graph_generation":w.graph_generation,"ownership_epoch":w.base.ownership_epoch,"predecessor_head":w.base.head,"dirty":roots.dirty,"capacity":w.reservation()?,"plan_root":frozen.plan_root,"journal_root":roots.journal_root,"resolution_root":roots.resolution_root,"obligations_root":roots.obligations_root,"result":result,"availability":availability,"affected":digest(cp,"affected")?,"evidence_root":digest(cp,"evidence_root")?});
+        let (affected, evidence) = if frozen.plan_root.is_none() {
+            (None, head_roots.get("evidence").ok_or(Denied::InvalidIndex)?.as_str())
+        } else {
+            (Some(digest(cp, "affected")?), Some(digest(cp, "evidence_root")?))
+        };
+        let expected = json!({"store":w.store,"stage":stage,"operation":w.open.operation,"binding_generation":w.binding_generation,"membership_generation":w.membership_generation,"graph_generation":w.graph_generation,"ownership_epoch":w.base.ownership_epoch,"predecessor_head":w.base.head,"dirty":roots.dirty,"capacity":w.reservation()?,"plan_root":frozen.plan_root,"journal_root":roots.journal_root,"resolution_root":roots.resolution_root,"obligations_root":roots.obligations_root,"result":result,"availability":availability,"affected":affected,"evidence_root":evidence});
         if *cp != expected
             || digest(m, "checkpoint")? != hash(cp)?
             || digest(m, "candidate_head")? != hash(&self.head)?
@@ -318,6 +321,7 @@ fn verify_satisfied(
 }
 
 struct Candidates<'a> {
+    unchanged: Option<(&'a [u8], &'a [u8])>,
     observed: &'a [ObservedCandidate<'a>],
     deleted: Option<dispatch::DeletionProof<'a>>,
 }
@@ -378,7 +382,7 @@ impl Registry {
             reader,
             predecessor,
             manifest,
-            Candidates { observed: candidates, deleted: None },
+            Candidates { observed: candidates, deleted: None, unchanged: None },
             clock,
         )
     }
@@ -400,7 +404,7 @@ impl Registry {
             reader,
             predecessor,
             manifest,
-            Candidates { observed: &[], deleted: Some(proof) },
+            Candidates { observed: &[], deleted: Some(proof), unchanged: None },
             clock,
         )
     }
@@ -425,7 +429,29 @@ impl Registry {
             reader,
             predecessor,
             manifest,
-            Candidates { observed: proof.observed, deleted: Some(proof.deleted) },
+            Candidates { observed: proof.observed, deleted: Some(proof.deleted), unchanged: None },
+            clock,
+        )
+    }
+
+    pub(crate) fn prepare_unchanged(
+        &self,
+        g: &Grant,
+        reader: &JournalReader<'_>,
+        predecessor: &[u8],
+        manifest: &[u8],
+        unchanged: (&[u8], &[u8]),
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Value, Error> {
+        if reader.plan.root().is_some() {
+            return Err(Denied::Blocked.into());
+        }
+        self.prepare_success(
+            g,
+            reader,
+            predecessor,
+            manifest,
+            Candidates { observed: &[], deleted: None, unchanged: Some(unchanged) },
             clock,
         )
     }
@@ -475,7 +501,12 @@ impl Registry {
             if accounted!=reader.plan.dispatch_count() || members.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
             let affected=inputs.affected(&members,&outstanding)?;
             let candidates=inputs.observed;
-            let (checkpoint,head,epoch)=if let Some(proof)=&inputs.deleted {
+            let (checkpoint,head,epoch)=if let Some((checkpoint,head))=inputs.unchanged{
+                if j.dirty.is_some() || w.base.dirty.root.is_some() || j.obligations.root()?.is_some(){return Err(Denied::Blocked.into())}
+                let expected=json!({"stage":g.stage,"revision":reader.predecessor+1,"deployment":counter(&base,"deployment")?+1,"ownership_epoch":w.base.ownership_epoch,"roots":base.get("roots").ok_or(Denied::InvalidIndex)?});
+                if object(head)?!=expected{return Err(Denied::IntentMismatch.into())}
+                (checkpoint,head,w.base.ownership_epoch)
+            }else if let Some(proof)=&inputs.deleted {
                 let deleted=j.slots.values().filter(|s|s.resolution.action=="delete" && s.entry.outcome=="deleted").count();
                 let released=j.existing.values().filter(|b|b.copies.len()==1 && j.retained.contains_key(&b.first)).count();
                 if proof.before.is_empty() || proof.before.len()!=deleted+released{return Err(Denied::Blocked.into());}
@@ -540,7 +571,7 @@ impl Registry {
             let acks=if delta_root.is_none(){vec!["stage"]}else{vec!["stage","registry"]};
             let revision=reader.predecessor.checked_add(1).ok_or(Denied::InvalidIndex)?;
             let deployment=counter(&base,"deployment")?+u64::from(!maintenance && !partial);
-            if revision>MAX_COUNTER || affected.as_deref()!=Some(digest(&p.checkpoint,"affected")?) || counter(&p.head,"deployment")?!=deployment || counter(&p.head,"ownership_epoch")?!=epoch || p.manifest!=json!({"acks":acks,"stage":g.stage,"operation":w.open.operation,"revision":revision,"predecessor":reader.predecessor,"predecessor_head":w.base.head,"candidate_head":hash(&p.head)?,"checkpoint":hash(&p.checkpoint)?,"membership_generation":w.membership_generation,"ownership_epoch":w.base.ownership_epoch,"delta_root":delta_root,"inventory":digest(&p.manifest,"inventory")?}){return Err(Denied::IntentMismatch.into());}
+            if revision>MAX_COUNTER || p.checkpoint.get("affected")!=Some(&json!(affected)) || counter(&p.head,"deployment")?!=deployment || counter(&p.head,"ownership_epoch")?!=epoch || p.manifest!=json!({"acks":acks,"stage":g.stage,"operation":w.open.operation,"revision":revision,"predecessor":reader.predecessor,"predecessor_head":w.base.head,"candidate_head":hash(&p.head)?,"checkpoint":hash(&p.checkpoint)?,"membership_generation":w.membership_generation,"ownership_epoch":w.base.ownership_epoch,"delta_root":delta_root,"inventory":digest(&p.manifest,"inventory")?}){return Err(Denied::IntentMismatch.into());}
             p.walk.admit(reach,&j.inventory,remaining)?;
             let cursor=p.progress(w)?;
             s.ledger.as_mut().and_then(|b|b.operations.get_mut(&g.stage)).ok_or(Error::Recovery)?.journal.prepared=Some(p);

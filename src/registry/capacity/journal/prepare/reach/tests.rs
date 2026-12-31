@@ -76,6 +76,7 @@ fn interleaved_deletions_and_update_share_one_inventory() {
     let members = owners.iter().map(|o| o.resource()).collect();
     let affected = |before: &[Owner]| {
         Candidates {
+            unchanged: None,
             observed: &observed,
             deleted: Some(DeletionProof { before, head: &[], checkpoint: &[], pages: &[] }),
         }

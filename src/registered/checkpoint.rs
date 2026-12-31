@@ -283,6 +283,16 @@ impl Checkpoint<'_> {
         for page in &self.inventory.pages {
             w.registry.stage_inventory(w.grant, self.reader.plan, page, w.clock)?;
         }
+        if self.reader.plan.root().is_none() {
+            return Ok(w.registry.prepare_unchanged(
+                w.grant,
+                &self.reader,
+                self.predecessor,
+                &self.manifest,
+                (&self.checkpoint, &self.head),
+                w.clock,
+            )?);
+        }
         let mut paths = Vec::with_capacity(self.survivors.len());
         let mut covered = std::collections::BTreeSet::new();
         let prior = transport::parse(self.predecessor)?;
@@ -637,11 +647,12 @@ impl Deployment<'_> {
                 Ok((resources, ownership, evidence, all_evidence, pages))
             })?;
         let inventory = inventory.finish()?;
-        let maintenance = plan.dispatch_ids().all(|id| {
-            plan.dispatch(id).is_some_and(|s| matches!(s.action(), "cleanup" | "retain"))
-        });
+        let maintenance = plan.root().is_some()
+            && plan.dispatch_ids().all(|id| {
+                plan.dispatch(id).is_some_and(|s| matches!(s.action(), "cleanup" | "retain"))
+            });
         let head = transport::canonical(
-            &json!({"stage":g.stage,"deployment":deployment+u64::from(!maintenance),"revision":revision+1,"ownership_epoch":if removals.is_empty(){epoch.max(1)}else{epoch+1},"roots":{"resources":resources,"evidence":evidence,"ownership":ownership,"availability":null}}),
+            &json!({"stage":g.stage,"deployment":deployment+u64::from(!maintenance),"revision":revision+1,"ownership_epoch":if delta.is_none(){epoch}else if removals.is_empty(){epoch.max(1)}else{epoch+1},"roots":{"resources":resources,"evidence":evidence,"ownership":ownership,"availability":null}}),
         )?;
         let checkpoint = transport::canonical(
             &json!({"store":g.store,"stage":g.stage,"operation":plan.operation(),"binding_generation":g.binding_generation,"membership_generation":g.membership_generation,"graph_generation":g.graph_generation,"ownership_epoch":epoch,"predecessor_head":self.batch.base.head,"dirty":roots.dirty,"capacity":reader.reservation,"plan_root":plan.root(),"journal_root":roots.journal_root,"resolution_root":roots.resolution_root,"obligations_root":null,"result":if maintenance{"maintenance"}else{"success"},"availability":null,"affected":affected,"evidence_root":all_evidence}),
