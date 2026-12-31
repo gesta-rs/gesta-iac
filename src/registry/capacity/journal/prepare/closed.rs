@@ -470,6 +470,48 @@ impl Ledger {
 }
 
 impl Registry {
+    /// Finish an accepted checkpoint, promote a recovering writer and release both
+    /// charges. Replay after release returns the terminal receipt without applying again.
+    /// The returned grant still holds the writer lease.
+    pub fn finish_deployment(
+        &self,
+        g: &Grant,
+        operation: OperationId,
+        clock: impl Fn() -> u64,
+    ) -> Result<(Grant, Value), Error> {
+        let terminal = match self.completed_operation(g, operation, &clock)? {
+            Some(value) => value,
+            None => self.publish_prepared(g, operation, &clock)?,
+        };
+        let active = if g.mode == crate::registry::Mode::RecoveryOnly {
+            let next = self.promote(g, &terminal, &clock)?;
+            self.activate(&next, &clock)?
+        } else {
+            g.clone()
+        };
+        let capacity = self.read(|s| {
+            s.check_writer(&active, clock())?;
+            let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+            if let Some(w) = book.operations.get(&g.stage).filter(|w| w.open.operation == operation)
+            {
+                return Ok(Some(w.open.requested_capacity));
+            }
+            if !book.published.get(&g.stage).is_some_and(|p| p.completed.contains_key(&operation)) {
+                return Err(Error::Recovery);
+            }
+            Ok(None)
+        })?;
+        if let Some(id) = capacity {
+            let release = |step| self.capacity_step(&active, operation, id, step, &clock);
+            release(Step::BeginRelease)?;
+            let Receipt::Release(ack) = release(Step::ReleaseIndex)? else {
+                return Err(Error::Recovery);
+            };
+            release(Step::FinishRelease(ack))?;
+        }
+        Ok((active, terminal))
+    }
+
     /// Read the terminal receipt during cleanup or after the stage has opened a
     /// later operation. Neither a decision nor an open gate is a terminal receipt.
     pub fn completed_operation(

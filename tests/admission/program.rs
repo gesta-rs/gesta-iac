@@ -169,6 +169,23 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
             a.read_dispatch(&g, plan, dispatch, writer.clock).unwrap().entry.outcome,
             "observed"
         );
+        let checkpoint = deployment.initial_checkpoint(&writer).block_on().unwrap();
+        let staged = checkpoint.stage(&writer).unwrap();
+        assert_eq!(checkpoint.stage(&Writer { registry: b, ..writer }).unwrap(), staged);
+        let op = plan.operation();
+        let (active, receipt) = b.finish_deployment(&g, op, writer.clock).unwrap();
+        assert_eq!(a.finish_deployment(&active, op, writer.clock).unwrap().1, receipt);
+        assert_eq!(free(b, &active), QUOTA);
+        let snapshot = b.deployment_snapshot(&binding, &key).unwrap();
+        let id = batch.declarations()[0].resource();
+        assert_eq!(
+            snapshot.owner(id).unwrap().instances()[0].id,
+            batch.declarations()[0].instance().unwrap()
+        );
+        let (next, _) = snapshot.plan(&stack, &providers, BTreeMap::new()).unwrap();
+        assert_eq!(next.steps()[0].existing, Some(id));
+        assert_eq!(next.steps()[0].action, gesta_iac::Action::Noop);
+        assert_eq!(sends.get(), 1);
     });
 }
 

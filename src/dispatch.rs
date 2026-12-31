@@ -2,6 +2,7 @@
 //! the exact sealed approval before comparing a provider's proposed action.
 mod approval;
 mod approvals;
+pub(crate) mod candidate;
 pub use approvals::Approvals;
 mod evidence;
 pub use evidence::*;

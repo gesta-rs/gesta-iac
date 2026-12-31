@@ -1,6 +1,8 @@
 //! Read-only planning against a registered stage. Paths identify declarations, never
 //! provider copies. Only the reservation transaction binds new paths to durable ids.
 
+mod checkpoint;
+pub use checkpoint::Checkpoint;
 mod compile;
 pub use compile::{Batch, Destination, Quote, Writer};
 mod deployment;
