@@ -175,9 +175,12 @@ impl<'a> JournalReader<'a> {
         if records.dependencies()?.len() != dependencies.len() {
             return Err(Error::Blocked);
         }
-        self.verify_dependencies(entry, records, |id| {
-            dependencies.iter().copied().find(|v| v.entry.dispatch == id)
-        })
+        self.verify_dependencies(
+            entry,
+            records,
+            |_| false,
+            |id| dependencies.iter().copied().find(|v| v.entry.dispatch == id),
+        )
     }
 
     pub(crate) fn authenticate(
@@ -226,9 +229,10 @@ impl<'a> JournalReader<'a> {
         &'a self,
         entry: &'a JournalEntry,
         records: Authenticated<'a>,
+        completed: impl Fn(DispatchId) -> bool,
         dependency: impl Fn(DispatchId) -> Option<&'b VerifiedJournal<'b>>,
     ) -> Result<VerifiedJournal<'a>, Error> {
-        self.verify_with(entry, records, |id| {
+        self.verify_with(entry, records, completed, |id| {
             let other =
                 dependency(id).filter(|v| std::ptr::eq(v.reader, self)).ok_or(Error::Blocked)?;
             Ok((other.entry, &other.approval))
@@ -241,6 +245,7 @@ impl<'a> JournalReader<'a> {
         &'a self,
         entry: &'a JournalEntry,
         records: Authenticated<'a>,
+        completed: impl Fn(DispatchId) -> bool,
         dependency: impl Fn(DispatchId) -> Result<(&'b JournalEntry, R), Error>,
     ) -> Result<VerifiedJournal<'a>, Error> {
         let step = records.step;
@@ -248,6 +253,11 @@ impl<'a> JournalReader<'a> {
         let mut deletion = None;
         for dep in records.dependencies()? {
             let id = dep.text()?.parse().map_err(|_| Error::Blocked)?;
+            // Only a confirmed no-call resolution can replace a journal. The
+            // second half of a delete-first replacement still needs its deletion.
+            if completed(id) && step.action() != "create_replacement" {
+                continue;
+            }
             let (other, approval) = dependency(id)?;
             if other.dispatch != id {
                 return Err(Error::JournalIdentity);

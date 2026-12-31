@@ -55,7 +55,9 @@ impl Prepared {
         for dependency in field(approval, "dependencies")?.array().map_err(Denied::from)? {
             let dispatch =
                 dependency.text().map_err(Denied::from)?.parse().map_err(|_| Denied::Blocked)?;
-            if !matches!(graph.get(dispatch)?.entry().outcome.as_str(), "observed" | "deleted") {
+            if !w.journal.no_call(dispatch)
+                && !matches!(graph.get(dispatch)?.entry().outcome.as_str(), "observed" | "deleted")
+            {
                 return Err(Denied::Blocked.into());
             }
         }

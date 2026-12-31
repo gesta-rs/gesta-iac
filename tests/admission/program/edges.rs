@@ -165,6 +165,59 @@ fn refusal_on_second_edge_publishes_independent_work() {
 }
 
 #[test]
+fn retention_orders_removal_in_both_directions_without_a_provider_journal() {
+    for retain_source in [false, true] {
+        both(QUOTA, |a, b, g| {
+            let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+            let secret = Key::generate().unwrap();
+            let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+            let sends = Rc::new(Cell::new(0));
+            let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
+            let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
+            for revision in 1..=3 {
+                let mut stack = Stack::new(binding.address().clone());
+                if revision != 3 {
+                    let source = stack.add("source", queue(1));
+                    if retain_source {
+                        stack.retain(&source);
+                    }
+                    if revision == 2 {
+                        let consumer =
+                            stack.add("dependent", Queue { delay: source.output("route") });
+                        if !retain_source {
+                            stack.retain(&consumer);
+                        }
+                    }
+                }
+                let (plan, _) = a
+                    .deployment_snapshot(&binding, &key)
+                    .unwrap()
+                    .plan(&stack, &providers, BTreeMap::new())
+                    .unwrap();
+                let batch =
+                    plan.compile(&writer, OperationId::candidate().unwrap(), quote).unwrap();
+                let d = batch
+                    .prepare(&writer, Budget { publication_bytes: 262144, emergency_bytes: 8192 })
+                    .unwrap();
+                if revision == 3 {
+                    d.admit(&writer).unwrap();
+                    let last = d.batch().approvals().order()[1];
+                    assert!(d.dispatch(&writer, last).block_on().is_err());
+                    assert_eq!(sends.get(), 2);
+                }
+                let result = d.execute(&writer).block_on().unwrap();
+                assert!(matches!(result, Execution::Published(_)));
+                assert_eq!(
+                    d.execute(&Writer { registry: b, ..writer }).block_on().unwrap(),
+                    result
+                );
+                assert_eq!(sends.get(), revision);
+            }
+        });
+    }
+}
+
+#[test]
 fn retention_only_replay_reports_maintenance() {
     both(QUOTA, |a, b, g| {
         let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();

@@ -504,12 +504,8 @@ impl Deployment<'_> {
         let graph = reader.open_present(
             &mut entries,
             roots.journal_root.as_deref(),
-            |id| {
-                self.reductions.get(&id) == Some(&crate::dispatch::ResolutionMode::Satisfied)
-                    || plan.dispatch(id).is_some_and(|step| {
-                        outstanding.get(&step.resource).is_some_and(|o| o.dispatch.is_none())
-                    })
-            },
+            |id| plan.dispatch(id).is_some_and(|step| outstanding.get(&step.resource).is_some_and(|o|o.dispatch.is_none())),
+            |id| self.no_call(id) && plan.dispatch(id).is_some_and(|step| !outstanding.contains_key(&step.resource)),
             |id| self.reductions.get(&id) == Some(&crate::dispatch::ResolutionMode::Reduced),
             |id| match &mut source {
                 Source::Local(w) => w.registry.read_dispatch(g, plan, id, w.clock),
@@ -553,7 +549,7 @@ impl Deployment<'_> {
                 );
                 continue;
             }
-            if step.action() != "retain" {
+            if step.action() != "retain" || outstanding.contains_key(&id) {
                 continue;
             }
             let owner = self.batch.owners.get(&id).ok_or(Error::Inventory)?;

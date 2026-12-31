@@ -1,4 +1,4 @@
-use super::{Denied, Error, Grant, Mode, Refusal, Registry, check_binding, check_payload};
+use super::{Denied, Error, Grant, Refusal, Registry, check_binding, check_payload};
 use crate::dispatch::encode_attrs;
 use crate::{
     Cx, Resource,
@@ -71,8 +71,8 @@ impl Registry {
         self.drive_create(g, c, provider, Some(retry), clock).await
     }
 
-    /// Ask for evidence about an admitted create. A successor can settle the original
-    /// dispatch but cannot start it. A final negative proof is not a retry permit.
+    /// Ask for evidence about an admitted create without sending another request.
+    /// A final negative proof is not a retry permit.
     pub async fn recover_create<R: Resource>(
         &self,
         g: &Grant,
@@ -118,6 +118,9 @@ impl Registry {
                 || slot.not_applied_final != snapshot.not_applied_final
             {
                 return Err(Denied::StaleJournal.into());
+            }
+            if slot.attempt == 0 {
+                w.journal.check_start(g, c.plan, c.dispatch, slot)?;
             }
             if c.predecessor.len() > 4096
                 || !transport::matches_digest(&w.base.head, &Sha256::digest(c.predecessor))
@@ -279,9 +282,6 @@ impl Registry {
         };
         let cx = &attempt.cx;
         let result = if let Some(Retry { proposed, dirty_generation: generation, .. }) = start {
-            if previous == 0 && g.mode != Mode::Active {
-                return Err(Error::RecoveryOnly);
-            }
             if generation != attempt.generation {
                 return Err(Denied::StaleDirty.into());
             }
@@ -291,6 +291,9 @@ impl Registry {
                 self.admit_create(g, c, proposed, &entry.version, generation, &clock)?;
             } else {
                 self.change_finality(g, c, entry, previous, Some(generation), clock())?;
+            }
+            if provider.scope() != scope {
+                return Err(Denied::ScopeChanged.into());
             }
             provider.create(cx, &request).await.map(Recovery::Applied)
         } else {

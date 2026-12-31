@@ -75,7 +75,12 @@ fn edit<'a>(s: &'a mut State, g: &Grant) -> Result<&'a mut Work, Error> {
     s.ledger.as_mut().and_then(|b| b.operations.get_mut(&g.stage)).ok_or(Error::Recovery)
 }
 
-fn verified_binding(s: &State, w: &Work, c: &Existing<'_>) -> Result<Binding, Error> {
+fn verified_binding(
+    s: &State,
+    w: &Work,
+    c: &Existing<'_>,
+    retaining: bool,
+) -> Result<Binding, Error> {
     let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
     if !matches!(step.action(), "update" | "delete" | "cleanup" | "retain") {
         return Err(Denied::DispatchConflict.into());
@@ -85,10 +90,16 @@ fn verified_binding(s: &State, w: &Work, c: &Existing<'_>) -> Result<Binding, Er
     let (_, resource) = c.prior.verify(c.key, &w.base, p)?;
     let binding = Binding::new(c.dispatch, &resource, c.prior.evidence_id)?;
     if step.action() == "retain" {
-        if !field(p, "dependencies")?.array().map_err(Denied::from)?.is_empty()
-            || !binding.can_retain(step.instance)
-        {
+        if !binding.can_retain(step.instance) {
             return Err(Denied::Blocked.into());
+        }
+        if retaining {
+            for dep in field(p, "dependencies")?.array().map_err(Denied::from)? {
+                let id = dep.text().map_err(Denied::from)?.parse().map_err(|_| Denied::Blocked)?;
+                if !w.journal.complete(id) {
+                    return Err(Denied::Blocked.into());
+                }
+            }
         }
         let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
         if let Some(owner) = book.published_owner(step.resource) {
@@ -172,7 +183,7 @@ impl Registry {
             s.check_writer(g, clock())?;
             let w = checked(s, g, c)?;
             let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
-            let binding = verified_binding(s, w, c)?;
+            let binding = verified_binding(s, w, c, false)?;
             Self::install_binding(s, g, step.resource, binding)
         })
     }
@@ -193,7 +204,7 @@ impl Registry {
                 return Err(Denied::DispatchConflict.into());
             }
             let j = &w.journal;
-            let binding = verified_binding(s, w, c)?;
+            let binding = verified_binding(s, w, c, true)?;
             if j.existing.get(&step.resource) != Some(&binding) {
                 return Err(Denied::StaleOwner.into());
             }
@@ -475,6 +486,7 @@ impl Registry {
             }
             if let Some((_, generation)) = start {
                 w.journal.covers(entry.resource, generation)?;
+                w.journal.check_start(g, c.plan, c.dispatch, slot)?;
             }
             Ok((
                 w.base.clone(),
@@ -521,15 +533,18 @@ impl Registry {
             (proposed, reduced, async move {
                 self.update(false, |s| {
                     s.check_writer(g, clock())?;
-                    bound(s, g, c)?.journal.covers(entry.resource, generation)?;
+                    let journal = &bound(s, g, c)?.journal;
+                    journal.covers(entry.resource, generation)?;
+                    let slot = journal.slots.get(&c.dispatch).ok_or(Denied::MissingObject)?;
+                    if slot.entry != *entry {
+                        return Err(Denied::DispatchConflict.into());
+                    }
+                    journal.check_start(g, c.plan, c.dispatch, slot)?;
                     let slot = edit(s, g)?
                         .journal
                         .slots
                         .get_mut(&c.dispatch)
                         .ok_or(Denied::MissingObject)?;
-                    if slot.entry != *entry || slot.attempt != 0 || entry.outcome != "pending" {
-                        return Err(Denied::DispatchConflict.into());
-                    }
                     slot.admitted_by = Some(g.writer_generation);
                     slot.attempt = 1;
                     s.writer_changed = true;
@@ -601,9 +616,12 @@ impl dispatch::VerifiedJournal<'_> {
         };
         let evidence = request.correlation();
         let result = if let Some((proposed, reduced, authorize)) = start {
-            if g.mode != Mode::Active && target.action != "create_replacement" {
-                return Err(Error::RecoveryOnly);
-            }
+            g.authorize(
+                crate::registry::Action::DispatchNext,
+                entry.operation,
+                Some(entry.dispatch),
+                Some(target.dispatch),
+            )?;
             let mode = if reduced {
                 dispatch::ResolutionMode::Reduced
             } else {

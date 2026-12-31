@@ -51,7 +51,7 @@ impl<'a> JournalReader<'a> {
         expected_root: Option<&str>,
         load: impl FnMut(DispatchId) -> Result<Snapshot, E>,
     ) -> Result<JournalGraph<'a>, E> {
-        self.open_present(entries, expected_root, |_| false, |_| false, load)
+        self.open_present(entries, expected_root, |_| false, |_| false, |_| false, load)
     }
 
     pub(crate) fn open_present<E: From<Error>>(
@@ -59,6 +59,7 @@ impl<'a> JournalReader<'a> {
         entries: &'a mut Vec<JournalEntry>,
         expected_root: Option<&str>,
         blocked: impl Fn(DispatchId) -> bool,
+        completed: impl Fn(DispatchId) -> bool,
         reduced: impl Fn(DispatchId) -> bool,
         mut load: impl FnMut(DispatchId) -> Result<Snapshot, E>,
     ) -> Result<JournalGraph<'a>, E> {
@@ -66,7 +67,10 @@ impl<'a> JournalReader<'a> {
         entries.reserve(self.plan.dispatch_count());
         let mut pending = BTreeMap::new();
         for id in self.plan.dispatch_ids() {
-            if blocked(id) || self.plan.dispatch(id).is_some_and(|step| step.action() == "retain") {
+            if blocked(id)
+                || completed(id)
+                || self.plan.dispatch(id).is_some_and(|step| step.action() == "retain")
+            {
                 continue;
             }
             let Snapshot { entry, intent, frame, .. } = load(id)?;
@@ -102,7 +106,8 @@ impl<'a> JournalReader<'a> {
                 stack.pop();
                 let node = pending.remove(&id).ok_or(Error::InvalidIndex)?;
                 let entry = entries.get(node.position).ok_or(Error::InvalidIndex)?;
-                let verified = self.verify_dependencies(entry, node.records, |id| graph.get(id))?;
+                let verified =
+                    self.verify_dependencies(entry, node.records, &completed, |id| graph.get(id))?;
                 graph.order.push(entry.dispatch);
                 graph.journals.insert(entry.dispatch, verified);
             }

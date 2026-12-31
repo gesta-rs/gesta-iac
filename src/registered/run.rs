@@ -47,8 +47,8 @@ impl From<ExistingResult> for Outcome {
 }
 
 impl Writer<'_> {
-    /// Observe an admitted attempt using just a registered binding, the recovered
-    /// plan and the provider registry. No stack program, candidate ids or new approval.
+    /// Resume a recorded dispatch without the stack program. Only an unadmitted
+    /// pending entry can start. An admitted call is always observation-only.
     pub async fn recover(
         &self,
         binding: &StageBinding,
@@ -57,10 +57,12 @@ impl Writer<'_> {
         id: DispatchId,
     ) -> Result<Outcome, Error> {
         let stored = self.registry.read_dispatch(self.grant, plan, id, self.clock)?;
-        if !stored.admitted {
-            return Err(dispatch::Error::Blocked.into());
-        }
-        self.drive(binding, providers, plan, &stored, None).await
+        let start = if stored.admitted {
+            None
+        } else {
+            Some(self.registry.dispatch_generation(self.grant, plan, self.clock)?)
+        };
+        self.drive(binding, providers, plan, &stored, start).await
     }
     async fn drive(
         &self,

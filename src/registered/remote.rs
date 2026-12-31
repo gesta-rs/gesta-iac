@@ -27,6 +27,16 @@ pub struct RemoteStep<'a> {
 }
 
 impl Deployment<'_> {
+    pub(super) fn no_call(&self, id: DispatchId) -> bool {
+        self.reductions.get(&id) == Some(&ResolutionMode::Satisfied)
+            || self
+                .batch
+                .approvals
+                .plan()
+                .dispatch(id)
+                .is_some_and(|step| step.action() == "retain")
+    }
+
     /// Bind lookup and verification to the compiled predecessor, not to the
     /// revision claimed in a remote response.
     pub fn calls<'a>(&'a self, key: &'a RecordKey<'a>) -> Result<Calls<'a>, Error> {
@@ -118,9 +128,14 @@ impl Calls<'_> {
             let reduced = self.deployment.reductions.get(&id) == Some(&ResolutionMode::Reduced);
             self.reader.authenticate(entry, self.intent(id)?, frame, reduced)
         };
-        self.reader.verify_with(entry, authenticate(entry, frame)?, |id| {
-            let (other, bytes) = dependency(id).ok_or(dispatch::Error::Blocked)?;
-            Ok((other, authenticate(other, bytes)?.into_approval()))
-        })
+        self.reader.verify_with(
+            entry,
+            authenticate(entry, frame)?,
+            |id| self.deployment.no_call(id),
+            |id| {
+                let (other, bytes) = dependency(id).ok_or(dispatch::Error::Blocked)?;
+                Ok((other, authenticate(other, bytes)?.into_approval()))
+            },
+        )
     }
 }

@@ -9,7 +9,7 @@ pub(super) struct Graph<'a> {
 
 impl<'a> Graph<'a> {
     // Satisfied and blocked dispatches have no slot. They count towards plan
-    // coverage, but cannot supply journal evidence for another dispatch.
+    // coverage. Only confirmed no-call resolutions can satisfy another edge.
     pub(super) fn open(
         reader: &'a JournalReader<'a>,
         journal: &'a super::super::Journal,
@@ -55,7 +55,12 @@ impl<'a> Graph<'a> {
                 }
                 stack.pop();
                 let (entry, records, _) = pending.remove(&id).ok_or(Denied::InvalidIndex)?;
-                let node = reader.verify_dependencies(entry, records, |dep| verified.get(&dep))?;
+                let node = reader.verify_dependencies(
+                    entry,
+                    records,
+                    |id| journal.no_call(id),
+                    |dep| verified.get(&dep),
+                )?;
                 verified.insert(id, node);
             }
         }

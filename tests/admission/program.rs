@@ -10,6 +10,8 @@ use std::{cell::Cell, rc::Rc};
 mod budget;
 #[path = "program/edges.rs"]
 mod edges;
+#[path = "program/pending.rs"]
+mod pending;
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 struct Queue {

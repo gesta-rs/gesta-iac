@@ -237,18 +237,23 @@ pub(super) fn open<'a>(
         frame,
         journal.reductions.contains_key(&entry.dispatch),
     )?;
-    reader.verify_with(entry, records, |id| {
-        let slot = journal.slots.get(&id).ok_or(Denied::Blocked)?;
-        if slot.admitted_by.is_none() {
-            return Err(Denied::Blocked);
-        }
-        journal.check_slot(reader.plan, slot)?;
-        let prior = reader.authenticate(
-            &slot.entry,
-            &transport::decode(&slot.intent)?,
-            &transport::decode(&slot.frame)?,
-            journal.reductions.contains_key(&id),
-        )?;
-        Ok((&slot.entry, prior.into_approval()))
-    })
+    reader.verify_with(
+        entry,
+        records,
+        |id| journal.no_call(id),
+        |id| {
+            let slot = journal.slots.get(&id).ok_or(Denied::Blocked)?;
+            if slot.admitted_by.is_none() {
+                return Err(Denied::Blocked);
+            }
+            journal.check_slot(reader.plan, slot)?;
+            let prior = reader.authenticate(
+                &slot.entry,
+                &transport::decode(&slot.intent)?,
+                &transport::decode(&slot.frame)?,
+                journal.reductions.contains_key(&id),
+            )?;
+            Ok((&slot.entry, prior.into_approval()))
+        },
+    )
 }

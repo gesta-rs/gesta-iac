@@ -103,6 +103,20 @@ impl Journal {
         Ok(())
     }
 
+    fn no_call(&self, id: DispatchId) -> bool {
+        self.retained.contains_key(&id)
+            || self.reductions.get(&id).is_some_and(|r| {
+                r.resolution.mode == "satisfied"
+                    && r.release.state == dispatch::ReleaseState::Confirmed
+            })
+    }
+    fn complete(&self, id: DispatchId) -> bool {
+        self.no_call(id)
+            || self.slots.get(&id).is_some_and(|s| {
+                s.admitted_by.is_some()
+                    && matches!(s.entry.outcome.as_str(), "observed" | "deleted")
+            })
+    }
     pub(super) fn release_inventory(&mut self) {
         let prior = std::mem::take(&mut self.inventory);
         self.inventory.files.discard(prior.files);
@@ -132,7 +146,7 @@ impl Journal {
                 let binding = self.existing.get(&step.resource).ok_or(Error::Recovery)?;
                 let r = &retained.resolution;
                 if step.action() != "retain"
-                    || step.requires.is_some()
+                    || step.requires.is_some_and(|dep| !self.complete(dep))
                     || r.mode != "approved"
                     || r.action != step.action()
                     || r.instance != step.instance
@@ -241,6 +255,37 @@ impl Journal {
     pub(super) fn prepared(&self) -> bool {
         self.prepared.is_some()
     }
+    // Check before preflight and again in the transaction that consumes the permit.
+    // A recorded slot with no attempt must not block another such slot on takeover.
+    fn check_start(
+        &self,
+        g: &Grant,
+        plan: &FrozenPlan,
+        id: DispatchId,
+        slot: &Stored,
+    ) -> Result<(), Error> {
+        self.check_slot(plan, slot)?;
+        g.authorize(
+            crate::registry::Action::DispatchNext,
+            plan.operation(),
+            Some(id),
+            Some(slot.entry.dispatch),
+        )?;
+        if slot.entry.outcome != "pending" || slot.admitted_by.is_some() || slot.attempt != 0 {
+            return Err(Denied::DispatchConflict.into());
+        }
+        if self.obligations.blocked.contains_key(&id)
+            || g.mode == Mode::RecoveryOnly
+                && self.slots.values().any(|s| {
+                    s.admitted_by.is_some()
+                        && matches!(s.entry.outcome.as_str(), "pending" | "unknown")
+                })
+        {
+            return Err(Denied::Blocked.into());
+        }
+        Ok(())
+    }
+
     fn covers(&self, id: ResourceId, generation: u64) -> Result<(), Denied> {
         self.require_releases()?;
         let mark = self.dirty.as_ref().ok_or(Denied::MissingDirty)?;
@@ -630,12 +675,7 @@ impl Registry {
             if stored.entry.version != pending {
                 return Err(Denied::StaleJournal.into());
             }
-            if stored.entry.outcome != "pending" || stored.admitted_by.is_some() {
-                return Err(Denied::DispatchConflict.into());
-            }
-            if g.mode != Mode::Active {
-                return Err(Error::RecoveryOnly);
-            }
+            w.journal.check_start(g, c.plan, c.dispatch, stored)?;
             let intent = c.plan.open_intent(c.binding, c.key, c.dispatch, c.intent)?;
             dispatch::check_intent(&intent, proposed)?;
             for dep in field(proposed, "dependencies")?.array().map_err(Denied::from)? {
@@ -644,11 +684,21 @@ impl Registry {
                     .map_err(Denied::from)?
                     .parse()
                     .map_err(|_| Denied::IntentMismatch)?;
-                if w.journal.slots.get(&id).is_none_or(|s| s.entry.outcome != "observed") {
+                if !w.journal.no_call(id)
+                    && w.journal.slots.get(&id).is_none_or(|s| s.entry.outcome != "observed")
+                {
                     return Err(Denied::Blocked.into());
                 }
             }
-            let claim = book.claims.0.get(step.resource).ok_or(Denied::StaleOwner)?.request();
+            let claim = book.claims.0.get(step.resource).ok_or(Denied::StaleOwner)?;
+            if claim.stage != g.stage
+                || claim.operation != c.plan.operation()
+                || claim.instance != Some(step.instance)
+                || claim.status != ClaimStatus::Reserved
+            {
+                return Err(Denied::StaleOwner.into());
+            }
+            let claim = claim.request();
             let slot = book
                 .operations
                 .get_mut(&g.stage)
