@@ -157,6 +157,16 @@ pub struct ObservedCandidate<'a> {
     pub proof: CheckpointProof<'a>,
 }
 
+/// A successful batch of logical deletions. Supply prior owners in resource
+/// order and canonical paths for the old and new indexes and ownership delta.
+/// The stage verifies the final copy against the bound dispatch and journal.
+pub struct DeletionProof<'a> {
+    pub before: &'a [crate::ownership::Owner],
+    pub checkpoint: &'a [u8],
+    pub head: &'a [u8],
+    pub pages: &'a [&'a [u8]],
+}
+
 /// Conditional progress request. Only the stage stores the frontier and visited set.
 #[derive(serde::Deserialize, serde::Serialize, Clone)]
 #[serde(deny_unknown_fields)]

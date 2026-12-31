@@ -12,18 +12,18 @@ pub(super) struct Reach {
 
 // An unchanged subtree need not be uploaded again. An opaque predecessor child
 // can only be reused at the same key range and in the same typed index.
-#[derive(Default)]
-struct Tree {
+struct Tree<K> {
     pages: BTreeSet<String>,
-    opaque: BTreeSet<(String, Option<ResourceId>, Option<ResourceId>)>,
-    rows: BTreeMap<ResourceId, Value>,
+    opaque: BTreeSet<(String, Option<K>, Option<K>)>,
+    rows: BTreeMap<K, Value>,
 }
-fn key(row: &Value, name: &str) -> Result<ResourceId, Denied> {
+fn key<K: std::str::FromStr>(row: &Value, name: &str) -> Result<K, Denied> {
     row.get(name).and_then(Value::as_str).and_then(|v| v.parse().ok()).ok_or(Denied::InvalidIndex)
 }
-impl Tree {
+impl<K: Copy + Ord + std::str::FromStr> Tree<K> {
     fn load(p: &Prepared, root: &Value) -> Result<Self, Denied> {
-        let mut tree = Self::default();
+        let mut tree =
+            Self { pages: BTreeSet::new(), opaque: BTreeSet::new(), rows: BTreeMap::new() };
         if !root.is_null() {
             tree.walk(p, root.as_str().ok_or(Denied::InvalidIndex)?, None, None, 1)?;
         }
@@ -33,8 +33,8 @@ impl Tree {
         &mut self,
         p: &Prepared,
         id: &str,
-        min: Option<ResourceId>,
-        end: Option<ResourceId>,
+        min: Option<K>,
+        end: Option<K>,
         depth: u8,
     ) -> Result<(), Denied> {
         if depth > 16 {
@@ -105,7 +105,7 @@ pub(super) fn collect(
         if root == prior {
             continue;
         }
-        let old = Tree::load(p, prior)?;
+        let old = Tree::<ResourceId>::load(p, prior)?;
         let new = Tree::load(p, root)?;
         if new.opaque != old.opaque {
             return Err(Denied::MissingObject);
@@ -141,4 +141,53 @@ pub(super) fn collect(
         }
     }
     Ok(Reach { pages: pages.into_iter().collect(), versions: versions.into_iter().collect() })
+}
+
+fn subtract<K: Copy + Ord + std::str::FromStr>(
+    base: &Value,
+    p: &Prepared,
+    name: &str,
+    ids: impl Iterator<Item = K>,
+    pages: &mut BTreeSet<String>,
+) -> Result<(), Denied> {
+    let mut old = Tree::<K>::load(p, roots(base, name)?)?;
+    let new = Tree::<K>::load(p, roots(&p.head, name)?)?;
+    if old.opaque != new.opaque {
+        return Err(Denied::MissingObject);
+    }
+    for id in ids {
+        if old.rows.remove(&id).is_none() && name != "availability" {
+            return Err(Denied::MissingObject);
+        }
+    }
+    if old.rows != new.rows {
+        return Err(Denied::InventoryMismatch);
+    }
+    pages.extend(new.pages.difference(&old.pages).cloned());
+    Ok(())
+}
+
+pub(super) fn deleted(
+    base: &Value,
+    p: &Prepared,
+    owners: &[crate::ownership::Owner],
+) -> Result<Reach, Denied> {
+    let mut pages = BTreeSet::new();
+    for name in ["resources", "ownership", "availability"] {
+        subtract(base, p, name, owners.iter().map(|o| o.resource()), &mut pages)?;
+    }
+    subtract(
+        base,
+        p,
+        "evidence",
+        owners.iter().flat_map(|o| o.instances().iter().map(|c| c.evidence)),
+        &mut pages,
+    )?;
+    let delta =
+        Tree::<ResourceId>::load(p, p.manifest.get("delta_root").ok_or(Denied::InvalidIndex)?)?;
+    if !delta.opaque.is_empty() {
+        return Err(Denied::MissingObject);
+    }
+    pages.extend(delta.pages);
+    Ok(Reach { pages: pages.into_iter().collect(), versions: Vec::new() })
 }

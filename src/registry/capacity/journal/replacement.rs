@@ -38,6 +38,9 @@ impl Ledger {
         resource: crate::identity::ResourceId,
         binding: &Binding,
     ) -> Result<(), Error> {
+        if self.retired_resource(resource) {
+            return Err(Denied::StaleOwner.into());
+        }
         let prior = self.published_owner(resource);
         if prior.is_some_and(|owner| {
             owner.stage() != stage

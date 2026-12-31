@@ -27,6 +27,8 @@ pub(in crate::registry::capacity) struct Published {
     pub(super) retention: super::retention::Retention,
     declarations: BTreeMap<ResourceId, Row>,
     owners: BTreeMap<ResourceId, Owner>,
+    #[serde(default)]
+    retired: BTreeSet<ResourceId>,
     completed: BTreeMap<OperationId, Completed>,
 }
 
@@ -65,6 +67,10 @@ impl Ledger {
             return Some(swap.receipt.clone());
         }
         self.publications.get(&stage)?.0.terminal()
+    }
+
+    pub(in crate::registry) fn retired_resource(&self, id: ResourceId) -> bool {
+        self.published.values().any(|p| p.retired.contains(&id))
     }
 
     pub(in crate::registry) fn published_owner(&self, id: ResourceId) -> Option<&Owner> {
@@ -108,6 +114,10 @@ impl Ledger {
                 {
                     return Err(Error::Recovery);
                 }
+            }
+            if p.retired.iter().any(|&id| !resources.insert(id) || self.claims.0.get(id).is_some())
+            {
+                return Err(Error::Recovery);
             }
             for (&id, owner) in &p.owners {
                 if owner.stage() != stage
@@ -200,21 +210,19 @@ impl Ledger {
                 .ok_or(Error::Incomplete)?,
         };
         let changes = publication.and_then(|a| a.0.visible_changes());
-        if changes.is_some_and(|rows| rows.values().any(Option::is_none)) {
-            return Err(Error::Incomplete);
-        }
         let operation = w.open.operation;
         let capacity = w.open.requested_capacity;
         let added = super::retention::Additions::plan(self.published.get(&stage), p)?;
         let journal = self.operations.remove(&stage).ok_or(Error::Recovery)?.journal;
         let mut p = journal.prepared.ok_or(Error::Recovery)?;
         let prior = self.published.remove(&stage);
-        let (mut objects, mut declarations, mut owners, mut completed, mut retention) = prior
-            .map(|mut p| {
-                p.retention.retire(p.base.head, p.head);
-                (p.objects, p.declarations, p.owners, p.completed, p.retention)
-            })
-            .unwrap_or_default();
+        let (mut objects, mut declarations, mut owners, mut completed, mut retention, mut retired) =
+            prior
+                .map(|mut p| {
+                    p.retention.retire(p.base.head, p.head);
+                    (p.objects, p.declarations, p.owners, p.completed, p.retention, p.retired)
+                })
+                .unwrap_or_default();
         retention.accept(p.readers);
         added.install(&mut retention, &mut objects, p.pins);
         objects.discard(journal.inventory.files);
@@ -223,6 +231,10 @@ impl Ledger {
             for (&id, owner) in rows {
                 if let Some(owner) = owner {
                     owners.insert(id, owner.clone());
+                } else {
+                    owners.remove(&id);
+                    declarations.remove(&id);
+                    retired.insert(id);
                 }
             }
         }
@@ -240,7 +252,16 @@ impl Ledger {
         completed.insert(operation, Completed { capacity, receipt });
         self.published.insert(
             stage,
-            Published { base, head: p.head, objects, declarations, owners, completed, retention },
+            Published {
+                base,
+                head: p.head,
+                objects,
+                declarations,
+                owners,
+                completed,
+                retention,
+                retired,
+            },
         );
         self.decisions.remove(&stage);
         self.publications.remove(&stage);

@@ -15,6 +15,7 @@ mod batches;
 mod closed;
 pub(in crate::registry::capacity) use closed::Published;
 mod decision;
+mod deletion;
 mod install;
 mod inventory;
 mod reach;
@@ -121,7 +122,8 @@ impl Prepared {
         }
         if w.journal.slots.values().any(|s| {
             s.admitted_by.is_none()
-                || !matches!(s.entry.outcome.as_str(), "observed" | "deleted_prior")
+                || !(matches!(s.entry.outcome.as_str(), "observed" | "deleted_prior")
+                    || (s.entry.outcome == "deleted" && s.resolution.action == "delete"))
         }) {
             return Err(Denied::Blocked.into());
         }
@@ -212,6 +214,11 @@ fn change(
     Ok(Some(json!({"before":c.before,"after":after,"disposition":disposition})))
 }
 
+enum Candidates<'a> {
+    Observed(&'a [ObservedCandidate<'a>]),
+    Deleted(dispatch::DeletionProof<'a>),
+}
+
 impl Registry {
     /// Freeze a successful provider-only operation and return its initial inventory cursor.
     /// Supply observed candidates in resource order, with both approval and deletion
@@ -224,6 +231,40 @@ impl Registry {
         predecessor: &[u8],
         manifest: &[u8],
         candidates: &[ObservedCandidate<'_>],
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Value, Error> {
+        self.prepare_success(
+            g,
+            reader,
+            predecessor,
+            manifest,
+            Candidates::Observed(candidates),
+            clock,
+        )
+    }
+
+    /// Freeze a successful operation that deleted the last physical copy of
+    /// each affected provider. A cleanup or delete-first gap is not a removal.
+    /// Verify inventory and publish through the registry before releasing capacity.
+    pub fn prepare_deleted(
+        &self,
+        g: &Grant,
+        reader: &JournalReader<'_>,
+        predecessor: &[u8],
+        manifest: &[u8],
+        proof: dispatch::DeletionProof<'_>,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Value, Error> {
+        self.prepare_success(g, reader, predecessor, manifest, Candidates::Deleted(proof), clock)
+    }
+
+    fn prepare_success(
+        &self,
+        g: &Grant,
+        reader: &JournalReader<'_>,
+        predecessor: &[u8],
+        manifest: &[u8],
+        inputs: Candidates<'_>,
         clock: impl FnOnce() -> u64,
     ) -> Result<Value, Error> {
         self.update(false,|s|{
@@ -239,9 +280,19 @@ impl Registry {
             let base=object(predecessor)?;
             if version(predecessor)!=w.base.head || reader.predecessor!=counter(&base,"revision")? || reader.reservation!=w.reservation()?{return Err(Refusal::StalePlan.into());}
             let j=&w.journal;
-            if j.slots.len()!=reader.plan.dispatch_count() || !candidates.iter().map(|c|c.after.resource()).eq(j.members.iter().copied()) || candidates.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!j.members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
-            let first=candidates.first().ok_or(Denied::MissingDirty)?;
-            let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),verified:None,swap:None,installed:None,published_dirty:None,prior_owners:BTreeMap::new(),manifest:m,checkpoint:object(first.proof.checkpoint)?,head:object(first.proof.head)?,pins:Default::default(),readers:BTreeMap::new()};
+            if j.slots.len()!=reader.plan.dispatch_count() || j.members.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!j.members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
+            let (candidates,checkpoint,head,epoch)=match &inputs{
+                Candidates::Observed(rows)=>{
+                    if !rows.iter().map(|c|c.after.resource()).eq(j.members.iter().copied()){return Err(Denied::Blocked.into());}
+                    let first=rows.first().ok_or(Denied::MissingDirty)?;
+                    (*rows,first.proof.checkpoint,first.proof.head,w.base.ownership_epoch.max(1))
+                }
+                Candidates::Deleted(proof)=>{
+                    if s.pending.contains_key(&g.stage) || !proof.before.iter().map(|o|o.resource()).eq(j.members.iter().copied()) || proof.before.is_empty(){return Err(Denied::Blocked.into());}
+                    (&[][..],proof.checkpoint,proof.head,w.base.ownership_epoch.checked_add(1).filter(|v|*v<=MAX_COUNTER).ok_or(Error::CounterExhausted)?)
+                }
+            };
+            let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),verified:None,swap:None,installed:None,published_dirty:None,prior_owners:BTreeMap::new(),manifest:m,checkpoint:object(checkpoint)?,head:object(head)?,pins:Default::default(),readers:BTreeMap::new()};
             p.validate(w,g.stage)?;
             let mut remaining=w.engine_remaining()?;
             let mut slots=BTreeMap::new();
@@ -264,12 +315,18 @@ impl Registry {
                 if let Some(before)=c.before{p.prior_owners.insert(id,before.clone());}
                 for bytes in c.proof.pages.iter().copied().chain([c.proof.resource]).chain(c.proof.observations.iter().map(|o|o.evidence)){p.pin(bytes,&mut remaining)?;}
             }
-            let affected=dispatch::ordered_root(candidates.iter().map(|c|(c.after.resource(),c.after.generation())))?;
+            let (affected,reach)=match inputs{
+                Candidates::Observed(_)=>(dispatch::ordered_root(candidates.iter().map(|c|(c.after.resource(),c.after.generation())))?,reach::collect(&base,&p,candidates)?),
+                Candidates::Deleted(proof)=>{
+                    delta=p.deletions(book,w,reader,&base,&proof,&mut remaining)?;
+                    (dispatch::ordered_root(proof.before.iter().map(|o|(o.resource(),o.generation())))?,reach::deleted(&base,&p,proof.before)?)
+                }
+            };
             let delta_root=dispatch::ordered_root(delta)?;
             let acks=if delta_root.is_none(){vec!["stage"]}else{vec!["stage","registry"]};
             let revision=reader.predecessor.checked_add(1).ok_or(Denied::InvalidIndex)?;
-            if revision>MAX_COUNTER || affected.as_deref()!=Some(digest(&p.checkpoint,"affected")?) || counter(&p.head,"deployment")?!=counter(&base,"deployment")?+1 || counter(&p.head,"ownership_epoch")?!=w.base.ownership_epoch.max(1) || p.manifest!=json!({"acks":acks,"stage":g.stage,"operation":w.open.operation,"revision":revision,"predecessor":reader.predecessor,"predecessor_head":w.base.head,"candidate_head":hash(&p.head)?,"checkpoint":hash(&p.checkpoint)?,"membership_generation":w.membership_generation,"ownership_epoch":w.base.ownership_epoch,"delta_root":delta_root,"inventory":digest(&p.manifest,"inventory")?}){return Err(Denied::IntentMismatch.into());}
-            p.walk.admit(reach::collect(&base,&p,candidates)?,&j.inventory,remaining)?;
+            if revision>MAX_COUNTER || affected.as_deref()!=Some(digest(&p.checkpoint,"affected")?) || counter(&p.head,"deployment")?!=counter(&base,"deployment")?+1 || counter(&p.head,"ownership_epoch")?!=epoch || p.manifest!=json!({"acks":acks,"stage":g.stage,"operation":w.open.operation,"revision":revision,"predecessor":reader.predecessor,"predecessor_head":w.base.head,"candidate_head":hash(&p.head)?,"checkpoint":hash(&p.checkpoint)?,"membership_generation":w.membership_generation,"ownership_epoch":w.base.ownership_epoch,"delta_root":delta_root,"inventory":digest(&p.manifest,"inventory")?}){return Err(Denied::IntentMismatch.into());}
+            p.walk.admit(reach,&j.inventory,remaining)?;
             let cursor=p.progress(w)?;
             s.ledger.as_mut().and_then(|b|b.operations.get_mut(&g.stage)).ok_or(Error::Recovery)?.journal.prepared=Some(p);
             s.writer_changed=true;

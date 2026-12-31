@@ -277,6 +277,8 @@ fn only_the_observed_owned_copy_can_be_updated_or_deleted() {
                     copy["attrs"].bytes().unwrap() == br#"{"delivery_delay":1,"name":"archive"}"#
                 );
                 prepare::check(a, b, &g, "update", c.binding, c.key, c.plan);
+            } else {
+                prepare::deletion(a, b, &g, &c, action);
             }
         });
     }

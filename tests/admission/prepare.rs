@@ -523,6 +523,117 @@ pub(super) fn check(
     }
 }
 
+pub(super) fn deletion(
+    a: &Registry,
+    b: &Registry,
+    g: &Grant,
+    c: &gesta_iac::dispatch::Existing<'_>,
+    action: &str,
+) {
+    use gesta_iac::dispatch::{DeletionProof, VerifyInventory};
+    let now = || 3000;
+    let op = c.plan.operation();
+    let mut input = body("delete-prepare");
+    let mut cp = input["checkpoint"].take();
+    let mut manifest = input["manifest"].take();
+    let reader = JournalReader {
+        binding: c.binding,
+        key: c.key,
+        plan: c.plan,
+        predecessor: 7,
+        reservation: from_value(cp["capacity"].clone()).unwrap(),
+    };
+    let roots = a.dispatch_roots(g, c.plan, now).unwrap();
+    cp["journal_root"] = json!(roots.journal_root);
+    cp["resolution_root"] = json!(roots.resolution_root);
+    cp["plan_root"] = json!(c.plan.root());
+    let old: Value = serde_json::from_slice(c.prior.head).unwrap();
+    manifest["predecessor_head"] = json!(digest(&old));
+    cp["predecessor_head"] = manifest["predecessor_head"].clone();
+    cp["evidence_root"] = old["roots"]["evidence"].clone();
+    manifest["checkpoint"] = json!(digest(&cp));
+    let page = |id: &Value| &OBJECTS[id.as_str().unwrap()];
+    let delta = page(&manifest["delta_root"]);
+    let before: Owner = from_value(delta["entries"][0]["value"]["before"].clone()).unwrap();
+    let head = page(&manifest["candidate_head"]);
+    let mut pages = c.prior.pages.to_vec();
+    let delta_bytes = canonical(delta).unwrap();
+    pages.push(&delta_bytes);
+    let prepare = |r: &Registry, owner: &Owner, candidate: &Value, paths: &[&[u8]]| {
+        let mut m = manifest.clone();
+        m["candidate_head"] = json!(digest(candidate));
+        r.prepare_deleted(
+            g,
+            &reader,
+            c.prior.head,
+            &canonical(&m).unwrap(),
+            DeletionProof {
+                before: std::slice::from_ref(owner),
+                checkpoint: &canonical(&cp).unwrap(),
+                head: &canonical(candidate).unwrap(),
+                pages: paths,
+            },
+            now,
+        )
+    };
+    a.stage_inventory(g, c.plan, &canonical(page(&manifest["inventory"])).unwrap(), now).unwrap();
+    if action == "cleanup" {
+        assert_eq!(prepare(a, &before, head, &pages), Err(D::Blocked.into()));
+        return;
+    }
+    let mut wrong = to_value(&before).unwrap();
+    wrong["owner_generation"] = json!(2);
+    assert_eq!(prepare(a, &from_value(wrong).unwrap(), head, &pages), Err(D::StaleOwner.into()));
+    assert_eq!(prepare(a, &before, head, c.prior.pages), Err(D::MissingObject.into()));
+    for field in ["ownership", "resources", "evidence"] {
+        let mut retained = head.clone();
+        retained["roots"][field] = old["roots"][field].clone();
+        assert_eq!(prepare(b, &before, &retained, &pages), Err(D::InventoryMismatch.into()));
+    }
+    let id = digest(&manifest);
+    let mut cursor = ok("delete-prepare").clone();
+    cursor["manifest"] = json!(id);
+    assert_eq!(prepare(a, &before, head, &pages), Ok(cursor.clone()));
+    assert_eq!(prepare(b, &before, head, &pages), Ok(cursor));
+    let request =
+        VerifyInventory { operation: op, manifest: id.clone(), expected_version: 0, limit: 2 };
+    let mut verified = ok("delete-verify-0").clone();
+    verified["manifest"] = json!(id);
+    verified["checkpoint"] = manifest["checkpoint"].clone();
+    assert_eq!(b.verify_inventory(g, &request, now), Ok(verified));
+    let mut decision = ok("delete-decide").clone();
+    decision["manifest"] = json!(id);
+    assert_eq!(a.decide_publication(g, op, &id, now), Ok(decision));
+    assert_eq!(b.current_base(c.binding), Err(Error::Fenced));
+    let ack = b.install_publication(g, op, &id, now).unwrap();
+    a.begin_ownership(g, op, &id, now).unwrap();
+    let mut batch = P["delete-batch-0"]["input"]["message"].clone();
+    batch["manifest"] = json!(id);
+    batch["grant"] = json!(g);
+    let message = canonical(&batch).unwrap();
+    for r in [a, b] {
+        assert!(r.stage_owners(g, op, &id, &message, now).unwrap().complete);
+    }
+    let flipped = a.publish_owners(g, op, &id, 1, now).unwrap();
+    let stage =
+        b.publish_stage(g, op, &id, &flipped, ack["gate_sequence"].as_u64().unwrap(), now).unwrap();
+    let gate = a.open_gate(g, op, &id, &stage, now).unwrap();
+    let receipt = b.finish_publication(g, op, &id, &gate, now).unwrap();
+    let mut expected = P["delete-terminal"]["expect"]["ok"].clone();
+    expected["manifest"] = json!(id);
+    assert_eq!(receipt, expected);
+    call(a, g, Step::BeginRelease).unwrap();
+    let Receipt::Release(index) = call(b, g, Step::ReleaseIndex).unwrap() else { panic!() };
+    let released = call(a, g, Step::FinishRelease(index)).unwrap();
+    assert_eq!(call(b, g, Step::FinishRelease(index)), Ok(released));
+    let base = b.current_base(c.binding).unwrap();
+    assert_eq!(base.ownership_epoch, 2);
+    let pin = a.pin_resources(c.binding, &base, now).unwrap();
+    assert!(b.pinned_resources(c.binding, &pin, None, 256, now).unwrap().entries.is_empty());
+    assert_eq!(b.completed_operation(g, op, now), Ok(Some(receipt)));
+    assert_eq!(free(b, g), QUOTA);
+}
+
 fn promote(a: &Registry, b: &Registry, g: &Grant, receipt: &Value) -> Grant {
     let now = || g.expires_ms - 1;
     let mut expected = g.clone();

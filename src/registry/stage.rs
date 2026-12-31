@@ -78,6 +78,7 @@ impl Registry {
                 if book.prepared(stage)
                     || book.bound_existing(row.resource())
                     || book.published_owner(row.resource()).is_some()
+                    || book.retired_resource(row.resource())
                 {
                     return Err(Error::Reserved);
                 }
