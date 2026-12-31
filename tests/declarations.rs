@@ -38,12 +38,18 @@ fn a_reordered_evaluation_matches_the_pinned_tree_not_slots_or_root_names() {
             stack.children(&parent, |scope| {
                 let child = scope.handle::<Bucket>("data");
                 scope.add("data", Queue { previous: child.recorded("name") });
-                scope.add("data", Bucket::new("eu"));
+                scope.add("data", Bucket::new(if name == "a" { "eu" } else { "us" }));
                 scope.add("reader", Function { bucket: child.output("id"), memory: 1 });
             });
             stack.add(name, Bucket::new("eu"));
         }
         assert!(stack.check_legacy_layout().is_err());
+        for (parent, region) in [("a", "eu"), ("b", "us")] {
+            let path = format!("Fake.Bucket={parent}/Fake.Bucket=data").parse().unwrap();
+            let bucket = stack.declared(&path).unwrap();
+            assert_eq!(bucket.resource_type, Bucket::TYPE);
+            assert_eq!(bucket.props["region"], region);
+        }
         let matches = stack.match_declarations(tree).unwrap();
         matches
             .into_iter()
@@ -98,6 +104,9 @@ fn same_named_roots_have_distinct_policies_and_forward_slots() {
     let mut stack = Stack::new(stage());
     let future = stack.handle::<Bucket>("api/log");
     let queue = stack.add("api/log", Queue { previous: future.recorded("name") });
+    let path = "Fake.Bucket=api%2Flog".parse().unwrap();
+    assert!(stack.declared(&path).is_none());
+    assert!(stack.check_legacy_layout().is_err());
     assert!(
         stack.match_declarations(&BTreeMap::new()).unwrap_err()[0]
             .contains("Fake.Bucket=api%2Flog")
@@ -105,12 +114,24 @@ fn same_named_roots_have_distinct_policies_and_forward_slots() {
     stack.add("api/log", Bucket::new("eu"));
     stack.protect(&future);
     stack.retain(&queue);
+    assert_eq!(stack.declared(&path).unwrap().removal, Removal::Protect);
     let matches = stack.match_declarations(&BTreeMap::new()).unwrap();
     assert_eq!(matches[0].resource.removal, Removal::Protect);
     assert_eq!(matches[1].resource.removal, Removal::Retain);
     assert!(stack.check_legacy_layout().is_err());
     stack.add("api/log", Bucket::new("us"));
     assert!(stack.match_declarations(&BTreeMap::new()).unwrap_err()[0].contains("declared twice"));
+}
+
+#[test]
+fn a_forward_child_cannot_read_a_legacy_root_with_the_same_name() {
+    let mut stack = Stack::new(stage());
+    let parent = stack.add("a", Bucket::new("eu"));
+    stack.add("data", Bucket::new("us"));
+    stack.check_legacy_layout().unwrap();
+    let child = stack.children(&parent, |scope| scope.handle::<Bucket>("data"));
+    stack.add("queue", Queue { previous: child.recorded("name") });
+    assert!(stack.check_legacy_layout().is_err());
 }
 
 #[test]

@@ -148,6 +148,12 @@ impl Stack {
         build(&mut Scope { stack: self, parent: parent.path.clone().filter(|_| valid) })
     }
 
+    /// Look up a declaration by its full typed path in this evaluation.
+    /// A forward handle has no declaration until the program fills its slot.
+    pub fn declared(&self, path: &ResourcePath) -> Option<&Declared> {
+        self.resources.get(self.declarations.index(path)?)
+    }
+
     /// Match a pinned stage tree without allocating resource or instance ids. Results are
     /// ordered by typed path, parents before descendants, independent of evaluation order.
     pub fn match_declarations(
@@ -195,17 +201,21 @@ impl Stack {
     }
 
     /// Refuse trees or typed siblings before handing declarations to a two-name backend.
+    /// Forward handles count too: a recorded read can name a slot before it is filled.
     pub fn check_legacy_layout(&self) -> Result<(), String> {
-        let mut names = BTreeSet::new();
+        let mut names = BTreeMap::new();
         for (path, slot) in &self.declarations.slots {
-            if slot.index.is_none() {
-                continue;
+            if slot.parent.is_some() {
+                return Err(format!(
+                    "{path} requires typed state; legacy resources have no parent"
+                ));
             }
-            if slot.parent.is_some()
-                || path.segments().last().is_some_and(|s| !names.insert(&s.name))
+            if let Some(leaf) = path.segments().last()
+                && let Some(other) = names.insert(&leaf.name, path)
             {
                 return Err(format!(
-                    "{path} requires typed state; the legacy backend cannot distinguish these declarations"
+                    "{:?} requires typed state; the legacy backend cannot distinguish {other} from {path}",
+                    leaf.name.as_str()
                 ));
             }
         }
