@@ -362,3 +362,44 @@ impl Cursor {
         Ok(cursor)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+
+    #[test]
+    fn registration_replay_ignores_a_renamed_or_retired_live_binding() {
+        let rows = include_str!("../../tests/fixtures/m32-1/v9/registry.jsonl");
+        for name in ["renamed-replay", "retired-replay"] {
+            let row = rows
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|v| v["case"] == name)
+                .unwrap();
+            let before = &row["input"]["before"];
+            let register: Register =
+                serde_json::from_value(row["input"]["request"].clone()).unwrap();
+            let mut state = State {
+                metadata: Some(Metadata {
+                    store: register.store,
+                    default_project: serde_json::from_value(before["default_project"].clone())
+                        .unwrap(),
+                    membership_generation: before["membership_generation"].as_u64().unwrap(),
+                }),
+                ..State::default()
+            };
+            state.record(
+                register.request,
+                serde_json::from_value(before["receipt"].clone()).unwrap(),
+            );
+            if let Some(current) = before.get("binding") {
+                let binding: StageBinding = serde_json::from_value(current.clone()).unwrap();
+                state.stages.insert(binding.stage(), binding.generation());
+                state.bindings.insert(binding.address().clone(), binding);
+            }
+            let result = state.register(register).unwrap();
+            assert_eq!(serde_json::to_value(result).unwrap(), row["expect"]["ok"]);
+        }
+    }
+}
