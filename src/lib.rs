@@ -86,6 +86,7 @@ mod outputs;
 pub mod ownership;
 mod plan;
 pub mod record;
+pub mod registered;
 pub mod registry;
 pub mod reservation;
 mod resource;
