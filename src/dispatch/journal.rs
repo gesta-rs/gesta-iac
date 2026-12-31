@@ -129,7 +129,7 @@ pub struct VerifiedJournal<'a> {
 }
 
 /// The records are authentic, but their prerequisite outcomes are not yet proven.
-pub(super) struct Authenticated<'a> {
+pub(crate) struct Authenticated<'a> {
     step: &'a crate::capacity::Dispatch,
     approval: Record,
     journal: Record,
@@ -139,7 +139,7 @@ pub(super) struct Authenticated<'a> {
 }
 
 impl Authenticated<'_> {
-    pub(super) fn dependencies(&self) -> Result<&[Value], Error> {
+    pub(crate) fn dependencies(&self) -> Result<&[Value], Error> {
         Ok(field(self.approval.payload()?, "dependencies")?.array()?)
     }
 }
@@ -174,7 +174,7 @@ impl<'a> JournalReader<'a> {
         })
     }
 
-    pub(super) fn authenticate(
+    pub(crate) fn authenticate(
         &self,
         entry: &JournalEntry,
         intent: &[u8],
@@ -216,7 +216,7 @@ impl<'a> JournalReader<'a> {
         Ok(Authenticated { step, approval, journal, index, limit, locator })
     }
 
-    pub(super) fn verify_dependencies<'b>(
+    pub(crate) fn verify_dependencies<'b>(
         &'a self,
         entry: &'a JournalEntry,
         records: Authenticated<'a>,

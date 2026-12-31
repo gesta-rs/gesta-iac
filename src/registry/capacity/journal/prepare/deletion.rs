@@ -1,6 +1,5 @@
 use super::{
-    CopyDisposition, Denied, Error, JournalReader, Prepared, Value, Work, counter, field, json,
-    open,
+    CopyDisposition, Denied, Error, Prepared, Value, Work, counter, field, graph::Graph, json,
 };
 use crate::{dispatch::DeletionProof, identity::ResourceId, registry::capacity::Ledger};
 
@@ -9,11 +8,12 @@ impl Prepared {
         &mut self,
         book: &Ledger,
         w: &Work,
-        reader: &JournalReader<'_>,
+        graph: &Graph<'_>,
         base: &Value,
         proof: &DeletionProof<'_>,
         remaining: &mut u64,
     ) -> Result<Vec<(ResourceId, Value)>, Error> {
+        let reader = graph.reader;
         let roots = self.head.get("roots").ok_or(Denied::InvalidIndex)?;
         if self.head.as_object().is_none_or(|o| o.len() != 5)
             || roots.as_object().is_none_or(|o| o.len() != 4)
@@ -35,7 +35,7 @@ impl Prepared {
             {
                 return Err(Denied::Blocked.into());
             }
-            let verified = open(reader, slot, &[])?;
+            let verified = graph.get(bound.first)?;
             let approval = verified.approval().payload().map_err(Denied::from)?;
             let [copy] = owner.instances() else { return Err(Denied::StaleOwner.into()) };
             if owner.stage() != reader.binding.stage()

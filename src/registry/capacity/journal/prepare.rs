@@ -18,6 +18,7 @@ mod closed;
 pub(in crate::registry::capacity) use closed::Published;
 mod decision;
 mod deletion;
+mod graph;
 mod install;
 mod inventory;
 mod publish;
@@ -200,20 +201,6 @@ impl Prepared {
         }
         Ok(())
     }
-}
-
-fn open<'a>(
-    reader: &'a JournalReader<'a>,
-    slot: &'a Stored,
-    deps: &[&VerifiedJournal<'_>],
-) -> Result<VerifiedJournal<'a>, Denied> {
-    reader.open_effective(
-        &slot.entry,
-        &transport::decode(&slot.intent)?,
-        &transport::decode(&slot.frame)?,
-        deps,
-        slot.resolution.mode == "reduced",
-    )
 }
 
 // Rebuild the ownership delta rather than accepting an unrelated digest beside a valid proof.
@@ -499,18 +486,16 @@ impl Registry {
                 return Err(Denied::InventoryMismatch.into());
             }
             let mut remaining=w.engine_remaining()?;
+            let graph=graph::Graph::open(reader,j,&mut remaining)?;
             let mut slots=BTreeMap::new();
             for slot in j.slots.values(){
-                remaining=remaining.checked_sub((slot.intent.len()+slot.frame.len()) as u64).ok_or(Denied::Capacity)?;
-                j.check_slot(reader.plan,slot)?;
                 if slot.entry.outcome=="failed"{
                     let step=reader.plan.dispatch(slot.entry.dispatch).ok_or(Denied::Blocked)?;
-                    let dependency=step.requires.map(|id|open(reader,j.slots.get(&id).ok_or(Denied::Blocked)?,&[])).transpose()?;
-                    let verified=if let Some(dep)=&dependency{open(reader,slot,&[dep])?}else{open(reader,slot,&[])?};
                     if step.action()=="create"{
                         let claim=book.claims.0.get(step.resource).ok_or(Denied::StaleOwner)?;
                         if claim.instance!=Some(step.instance){return Err(Denied::StaleOwner.into());}
                     }else{
+                        let verified=graph.get(slot.entry.dispatch)?;
                         let generation=field(verified.approval().payload().map_err(Denied::from)?,"owner_generation")?.uint().map_err(Denied::from)?;
                         if outstanding.get(&slot.entry.resource)!=Some(&generation){return Err(Denied::StaleOwner.into());}
                     }
@@ -521,11 +506,9 @@ impl Registry {
                 let id=c.after.resource();
                 if let Some(owner)=book.published_owner(id) && Some(owner)!=c.before{return Err(Denied::StaleOwner.into());}
                 if let Some(slot)=slots.get(&id){
-                    let step=reader.plan.dispatch(slot.entry.dispatch).ok_or(Denied::Blocked)?;
-                    let deletion=step.requires.map(|d|open(reader,j.slots.get(&d).ok_or(Denied::Blocked)?,&[])).transpose()?;
-                    let verified=if let Some(d)=&deletion{open(reader,slot,&[d])?}else{open(reader,slot,&[])?};
+                    let verified=graph.get(slot.entry.dispatch)?;
                     verified.verify_checkpoint(digest(&p.manifest,"checkpoint")?,digest(&p.manifest,"candidate_head")?,c.after,&c.proof)?;
-                    if let Some(row)=change(w,&book.claims.0,c,slot,&verified)?{delta.push((id,row));}
+                    if let Some(row)=change(w,&book.claims.0,c,slot,verified)?{delta.push((id,row));}
                 }else{
                     verify_satisfied(w,reader,&base,&p,c,&mut remaining)?;
                 }
@@ -533,10 +516,11 @@ impl Registry {
                 for bytes in c.proof.pages.iter().copied().chain([c.proof.resource]).chain(c.proof.observations.iter().map(|o|o.evidence)){p.pin(bytes,&mut remaining)?;}
             }
             let deleted=if let Some(proof)=&inputs.deleted{
-                delta.extend(p.deletions(book,w,reader,&base,proof,&mut remaining)?);
+                delta.extend(p.deletions(book,w,&graph,&base,proof,&mut remaining)?);
                 if !candidates.is_empty(){delta.sort_unstable_by_key(|row|row.0);}
                 proof.before
             }else{&[]};
+            drop(graph);
             if maintenance {
                 for name in ["ownership","availability"]{
                     if base.get("roots").and_then(|r|r.get(name))!=p.head.get("roots").and_then(|r|r.get(name)){return Err(Denied::InventoryMismatch.into());}
