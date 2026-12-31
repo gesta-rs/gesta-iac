@@ -440,6 +440,66 @@ fn partial_deployments_keep_proven_effects_and_refusals_separate() {
             assert_eq!(page.unavailable.len(), usize::from(success));
             assert_eq!(sends.get(), 1 + usize::from(success));
             assert_eq!(free(a, &g), QUOTA);
+            let (plan, _) = b
+                .deployment_snapshot(&binding, &key)
+                .unwrap()
+                .plan(&stack, &providers, BTreeMap::new())
+                .unwrap();
+            let repeated = plan
+                .compile(&writer, OperationId::candidate().unwrap(), quote)
+                .unwrap()
+                .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+                .unwrap();
+            assert!(matches!(
+                repeated.execute(&writer).block_on().unwrap(),
+                Execution::Stopped { outcome: Outcome::Unknown, .. }
+            ));
+            assert!(matches!(
+                repeated.execute(&other).block_on().unwrap(),
+                Execution::Partial { .. }
+            ));
+            let second = b
+                .pin_resources(&binding, &b.current_base(&binding).unwrap(), writer.clock)
+                .unwrap();
+            assert_eq!(second.revision, pin.revision + 1);
+            assert_ne!(second.availability, pin.availability);
+            assert_eq!(
+                b.pinned_resources(&binding, &second, None, 256, writer.clock).unwrap().unavailable,
+                page.unavailable
+            );
+            let mut retry = Stack::new(binding.address().clone());
+            if success {
+                retry.add("refused", Queue { delay: 8 });
+            }
+            if success {
+                retry.add("accepted", Queue { delay: 7 });
+            }
+            let (plan, _) = b
+                .deployment_snapshot(&binding, &key)
+                .unwrap()
+                .plan(&retry, &providers, BTreeMap::new())
+                .unwrap();
+            let resumed = plan
+                .compile(&writer, OperationId::candidate().unwrap(), quote)
+                .unwrap()
+                .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+                .unwrap();
+            assert!(matches!(resumed.execute(&other).block_on().unwrap(), Execution::Published(_)));
+            assert_eq!(sends.get(), 2 + 2 * usize::from(success));
+            let current = b.current_base(&binding).unwrap();
+            let new = b.pin_resources(&binding, &current, writer.clock).unwrap();
+            assert!(new.availability.is_none());
+            let page = b.pinned_resources(&binding, &new, None, 256, writer.clock).unwrap();
+            assert!(page.unavailable.is_empty());
+            assert_eq!(page.entries.len(), 2 * usize::from(success));
+            assert_eq!(
+                a.pinned_resources(&binding, &pin, None, 256, writer.clock)
+                    .unwrap()
+                    .unavailable
+                    .len(),
+                usize::from(success)
+            );
+            assert_eq!(free(a, &g), QUOTA);
         });
     }
 }

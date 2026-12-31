@@ -25,8 +25,8 @@ pub use prior::{
     CheckpointProof, CopyObservation, PriorProof, RecoveredExisting, ResourceIndexPlan,
 };
 pub(crate) use prior::{
-    digest, evidence_index, fields, ownership_index, proof_path, read_path, replacement_pair, rows,
-    visit_range, visit_unavailable,
+    availability_index, digest, evidence_index, fields, ownership_index, proof_path, read_path,
+    replacement_pair, rows, visit_range, visit_unavailable,
 };
 mod provider;
 use crate::{

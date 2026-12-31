@@ -604,7 +604,12 @@ impl Deployment<'_> {
             return Err(Error::Stale);
         }
         let root = |name: &str| base.get("roots").and_then(|v| v.get(name)).and_then(Json::as_str);
-        let (resources, ownership, evidence, all_evidence, mut pages) =
+        let maintenance = self.batch.maintenance()
+            || plan.root().is_some()
+                && plan.dispatch_ids().all(|id| {
+                    plan.dispatch(id).is_some_and(|s| matches!(s.action(), "cleanup" | "retain"))
+                });
+        let (resources, ownership, evidence, all_evidence, availability, pages) =
             w.registry.with_predecessor(g, plan, w.clock, |read| {
                 let rows: Vec<_> = generations
                     .keys()
@@ -674,39 +679,28 @@ impl Deployment<'_> {
                     tree("evidence", None, evidence.root, evidence.pages, evidence.predecessor)?;
                 let all_evidence =
                     all_evidence.map(Json::String).unwrap_or_else(|| evidence.clone());
-                Ok((resources, ownership, evidence, all_evidence, pages))
+                let availability = if partial {
+                    for &id in outstanding.keys() {
+                        if generations
+                            .insert(id, self.batch.owners.get(&id).map_or(1, Owner::generation))
+                            .is_some()
+                        {
+                            return Err(crate::dispatch::Error::InvalidIndex);
+                        }
+                    }
+                    let marks: Vec<_> = generations.keys().map(|&id| (id, Some(()))).collect();
+                    let a =
+                        crate::dispatch::availability_index(root("availability"), &marks, read)?;
+                    tree("availability", Some(Role::Availability), a.root, a.pages, a.predecessor)?
+                } else if maintenance {
+                    json!(root("availability"))
+                } else {
+                    Json::Null
+                };
+                Ok((resources, ownership, evidence, all_evidence, availability, pages))
             })?;
-        for &id in outstanding.keys() {
-            if generations
-                .insert(id, self.batch.owners.get(&id).map_or(1, Owner::generation))
-                .is_some()
-            {
-                return Err(Error::Inventory);
-            }
-        }
         let affected = ordered_root(generations.iter().map(|(&id, &n)| (id, n)))?;
-        let availability = if partial {
-            let mut index = BTreeMap::new();
-            let root = crate::dispatch::ordered_pages(
-                generations.into_keys().map(|id| (id, true)),
-                Some(&mut index),
-            )?;
-            inventory.index(
-                Role::Availability,
-                None,
-                root.as_deref(),
-                index.iter().map(|(id, v)| (id.as_str(), v.as_bytes())),
-            )?;
-            pages.extend(index.into_iter().map(|(id, v)| (id, v.into_bytes())));
-            root
-        } else {
-            None
-        };
         let inventory = inventory.finish()?;
-        let maintenance = plan.root().is_some()
-            && plan.dispatch_ids().all(|id| {
-                plan.dispatch(id).is_some_and(|s| matches!(s.action(), "cleanup" | "retain"))
-            });
         let head = transport::canonical(
             &json!({"stage":g.stage,"deployment":deployment+u64::from(!maintenance&&!partial),"revision":revision+1,"ownership_epoch":if delta.is_none(){epoch}else if removals.is_empty(){epoch.max(1)}else{epoch+1},"roots":{"resources":resources,"evidence":evidence,"ownership":ownership,"availability":availability}}),
         )?;

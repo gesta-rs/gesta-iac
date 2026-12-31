@@ -8,7 +8,7 @@ use crate::{
 };
 pub use checkpoint::{CheckpointProof, CopyObservation};
 pub use resources::ResourceIndexPlan;
-pub(crate) use resources::{evidence_index, ownership_index};
+pub(crate) use resources::{availability_index, evidence_index, ownership_index};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::str::FromStr;

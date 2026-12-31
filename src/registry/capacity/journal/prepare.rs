@@ -508,9 +508,9 @@ impl Registry {
             let (checkpoint,head,epoch)=if let Some((checkpoint,head,_))=inputs.unchanged{
                 if w.base.dirty.root.is_some() || partial!=j.dirty.is_some() || partial!=reader.plan.root().is_some() || outstanding.len()!=members.len(){return Err(Denied::Blocked.into())}
                 let mut roots=base.get("roots").ok_or(Denied::InvalidIndex)?.clone();
-                if partial{
-                    *roots.get_mut("availability").ok_or(Denied::InvalidIndex)?=object(checkpoint)?.get("availability").ok_or(Denied::InvalidIndex)?.clone();
-                }
+                *roots.get_mut("availability").ok_or(Denied::InvalidIndex)?=if partial{
+                    object(checkpoint)?.get("availability").ok_or(Denied::InvalidIndex)?.clone()
+                }else{Value::Null};
                 let expected=json!({"stage":g.stage,"revision":reader.predecessor+1,"deployment":counter(&base,"deployment")?+u64::from(!partial),"ownership_epoch":w.base.ownership_epoch,"roots":roots});
                 if object(head)?!=expected{return Err(Denied::IntentMismatch.into())}
                 (checkpoint,head,w.base.ownership_epoch)
@@ -525,7 +525,7 @@ impl Registry {
             };
             let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),verified:None,swap:None,installed:None,published_dirty:None,prior_owners:BTreeMap::new(),retained:BTreeMap::new(),manifest:m,checkpoint:object(checkpoint)?,head:object(head)?,pins:Default::default(),readers:BTreeMap::new()};
             p.validate(w,g.stage)?;
-            if j.dirty.is_none() && (!j.satisfied_only(w) || p.head.get("roots")!=base.get("roots")){
+            if j.dirty.is_none() && (!j.satisfied_only(w) || ["resources","ownership","evidence"].iter().any(|k|p.head.get("roots").and_then(|r|r.get(k))!=base.get("roots").and_then(|r|r.get(k)))){
                 return Err(Denied::InventoryMismatch.into());
             }
             let mut remaining=w.engine_remaining()?;
@@ -570,11 +570,11 @@ impl Registry {
             }else{&[]};
             drop(graph);
             if p.retained.len()!=j.retained.len(){return Err(Denied::Blocked.into());}
-            if maintenance && deleted.is_empty() {
-                for name in ["ownership","availability"]{
-                    if base.get("roots").and_then(|r|r.get(name))!=p.head.get("roots").and_then(|r|r.get(name)){return Err(Denied::InventoryMismatch.into());}
-                }
+            if !partial{
+                let expected=if maintenance{base.pointer("/roots/availability")}else{Some(&Value::Null)};
+                if p.head.pointer("/roots/availability")!=expected{return Err(Denied::InventoryMismatch.into())}
             }
+            if maintenance && deleted.is_empty() && base.pointer("/roots/ownership")!=p.head.pointer("/roots/ownership"){return Err(Denied::InventoryMismatch.into())}
             if candidates.iter().flat_map(|c|c.after.instances()).any(|copy|p.retained.contains_key(&copy.evidence)||book.published.get(&g.stage).is_some_and(|prior|prior.retention.copies.contains_key(&copy.evidence))){
                 return Err(Denied::EvidenceMismatch.into());
             }

@@ -81,6 +81,23 @@ impl<'a> ResourceIndexPlan<'a> {
     }
 }
 
+pub(crate) fn availability_index(
+    root: Option<&str>,
+    changes: &[(ResourceId, Option<()>)],
+    read: impl FnMut(&str) -> Result<Vec<u8>, Error>,
+) -> Result<IndexPlan, Error> {
+    IndexPlan::build(
+        root,
+        changes,
+        read,
+        |value| match value {
+            Value::Bool(true) => Ok(()),
+            _ => Err(Error::InvalidIndex),
+        },
+        |entries, id, _| Ok(entries.insert(id, Value::Bool(true)).is_none()),
+    )
+}
+
 fn validate_owner(value: &Value) -> Result<(), Error> {
     if transport::counter(value)? == 0 {
         return Err(Error::InvalidIndex);

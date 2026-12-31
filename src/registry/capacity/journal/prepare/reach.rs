@@ -107,6 +107,11 @@ pub(super) fn collect(
     let mut pages = BTreeSet::new();
     let mut versions = BTreeSet::new();
     for name in ["resources", "ownership", "availability", "delta_root"] {
+        // A complete plan clears the whole unavailable set. Maintenance preserves
+        // the prior root. Neither introduces pages or needs the prior paths.
+        if name == "availability" && partial.is_none() {
+            continue;
+        }
         let (prior, root) = if name == "delta_root" {
             (&Value::Null, p.manifest.get(name).ok_or(Denied::InvalidIndex)?)
         } else {

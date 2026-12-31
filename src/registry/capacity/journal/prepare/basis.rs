@@ -108,7 +108,7 @@ impl Registry {
             if &prior.base != base {
                 return Err(Refusal::StalePlan.into());
             }
-            if base.dirty.root.is_some() || !prior.root("availability")?.is_null() {
+            if base.dirty.root.is_some() {
                 return Err(Error::Recovery);
             }
             let mut resources = BTreeMap::new();

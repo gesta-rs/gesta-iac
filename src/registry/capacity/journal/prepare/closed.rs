@@ -93,9 +93,6 @@ impl Registry {
             return Err(Error::Recovery);
         }
         let published = book.and_then(|b| b.published.get(&stage));
-        if published.is_some_and(|p| p.head.pointer("/roots/availability") != Some(&Value::Null)) {
-            return Err(Error::Recovery);
-        }
         Ok((base, published))
     }
 
@@ -112,7 +109,8 @@ impl Registry {
         })
     }
 
-    /// Read a clean graph in one critical section. A local preview writes neither
+    /// Read the current graph for replanning, including observed copies from a partial
+    /// publication. This does not make them available to consumers. A local preview writes neither
     /// pins nor leases. Provider code runs only after releasing the read lock.
     pub fn deployment_snapshot(
         &self,
