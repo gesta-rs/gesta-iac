@@ -94,11 +94,14 @@ fn roots<'a>(head: &'a Value, name: &str) -> Result<&'a Value, Denied> {
     head.get("roots").and_then(|r| r.get(name)).ok_or(Denied::InvalidIndex)
 }
 
+type Partial<'a> = (&'a BTreeSet<ResourceId>, &'a [(ResourceId, Value)]);
+
 pub(super) fn collect(
     base: &Value,
     p: &Prepared,
     candidates: &[ObservedCandidate<'_>],
     deleted: &[Owner],
+    partial: Option<Partial<'_>>,
 ) -> Result<Reach, Denied> {
     evidence(base, p, candidates, deleted)?;
     let mut pages = BTreeSet::new();
@@ -109,7 +112,7 @@ pub(super) fn collect(
         } else {
             (roots(base, name)?, roots(&p.head, name)?)
         };
-        if root == prior {
+        if root == prior && !(partial.is_some() && name == "availability") {
             if !deleted.is_empty() && matches!(name, "resources" | "ownership") {
                 return Err(Denied::InventoryMismatch);
             }
@@ -122,9 +125,24 @@ pub(super) fn collect(
         }
         pages.extend(new.pages.difference(&old.pages).cloned());
         if name == "delta_root" {
+            // The same changes can span several independently acknowledged leaves.
+            if let Some((_, delta)) = partial
+                && !new.rows.iter().eq(delta.iter().map(|(id, row)| (id, row)))
+            {
+                return Err(Denied::InventoryMismatch);
+            }
             continue;
-        } // The stage already reconstructed the exact delta digest.
+        }
         let mut expected = old.rows;
+        if let Some((dirty, _)) = partial
+            && name == "availability"
+        {
+            expected.extend(dirty.iter().map(|&id| (id, Value::Bool(true))));
+            if expected != new.rows {
+                return Err(Denied::InventoryMismatch);
+            }
+            continue;
+        }
         for owner in deleted {
             if expected.remove(&owner.resource()).is_none() && name != "availability" {
                 return Err(Denied::MissingObject);

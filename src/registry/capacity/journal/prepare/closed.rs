@@ -15,6 +15,15 @@ use std::collections::{BTreeMap, BTreeSet};
 struct Completed {
     capacity: CapacityId,
     receipt: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    partial: Option<Outstanding>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Outstanding {
+    plan: String,
+    rows: BTreeMap<ResourceId, crate::dispatch::Obligation>,
 }
 
 // Current state outlives the operation slot. Receipts keep no journal or page pins.
@@ -33,6 +42,24 @@ pub(in crate::registry::capacity) struct Published {
 }
 
 impl Ledger {
+    pub(in crate::registry::capacity::journal) fn completed_obligations(
+        &self,
+        stage: StageId,
+        plan: &crate::capacity::FrozenPlan,
+    ) -> Result<Option<&BTreeMap<ResourceId, crate::dispatch::Obligation>>, Error> {
+        let Some(index) = self
+            .published
+            .get(&stage)
+            .and_then(|p| p.completed.get(&plan.operation()))
+            .and_then(|c| c.partial.as_ref())
+        else {
+            return Ok(None);
+        };
+        if stage != plan.stage() || plan.root() != Some(index.plan.as_str()) {
+            return Err(Refusal::StalePlan.into());
+        }
+        Ok(Some(&index.rows))
+    }
     pub(in crate::registry) fn files(&self, stage: StageId) -> impl Iterator<Item = &Objects> {
         let journal = self.operations.get(&stage).map(|w| &w.journal);
         [
@@ -212,6 +239,11 @@ impl Ledger {
         let changes = publication.and_then(|a| a.0.visible_changes());
         let operation = w.open.operation;
         let capacity = w.open.requested_capacity;
+        let partial_plan = if w.journal.obligations.is_empty() {
+            None
+        } else {
+            Some(super::digest(&p.checkpoint, "plan_root")?.to_owned())
+        };
         let added = super::retention::Additions::plan(self.published.get(&stage), p)?;
         let journal = self.operations.remove(&stage).ok_or(Error::Recovery)?.journal;
         let mut p = journal.prepared.ok_or(Error::Recovery)?;
@@ -241,7 +273,11 @@ impl Ledger {
         if let Some(keys) = pending.remove(&stage) {
             for row in keys.rows() {
                 self.claims.0.consume(row.resource());
-                declarations.insert(row.resource(), row.clone());
+                if journal.obligations.rows.contains_key(&row.resource()) {
+                    retired.insert(row.resource());
+                } else {
+                    declarations.insert(row.resource(), row.clone());
+                }
             }
         }
         for (id, row) in &mut declarations {
@@ -249,7 +285,8 @@ impl Ledger {
                 row.install(owner.instances().first().map(|copy| copy.id));
             }
         }
-        completed.insert(operation, Completed { capacity, receipt });
+        let partial = partial_plan.map(|plan| Outstanding { plan, rows: journal.obligations.rows });
+        completed.insert(operation, Completed { capacity, receipt, partial });
         self.published.insert(
             stage,
             Published {

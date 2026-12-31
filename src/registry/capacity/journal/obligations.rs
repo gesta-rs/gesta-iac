@@ -16,7 +16,7 @@ use std::{
 #[derive(Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Index {
-    rows: BTreeMap<ResourceId, Obligation>,
+    pub(super) rows: BTreeMap<ResourceId, Obligation>,
     pub(super) blocked: BTreeMap<DispatchId, Resolution>,
 }
 
@@ -76,6 +76,15 @@ impl Index {
             }
         }
         Ok(index)
+    }
+
+    pub(super) fn settled(&self, j: &Journal, plan: &FrozenPlan) -> Result<(), Denied> {
+        if self.rows.values().any(|r| r.reason == Reason::Unknown)
+            || *self != Self::derive(j, plan)?
+        {
+            return Err(Denied::Blocked);
+        }
+        Ok(())
     }
 
     pub(super) fn validate(&self, j: &Journal, w: &Work, stage: StageId) -> Result<(), Error> {
@@ -177,6 +186,7 @@ impl Registry {
     }
 
     /// Read at most 256 outstanding resources after an exclusive key at the given root.
+    /// A completed partial deployment retains its rows under the original operation and plan.
     pub fn obligations(
         &self,
         g: &Grant,
@@ -192,17 +202,18 @@ impl Registry {
         self.read(|s| {
             s.check_writer(g, clock())?;
             g.authorize(Action::Observe, plan.operation(), None, None)?;
-            let index = &s
-                .ledger
-                .as_ref()
-                .ok_or(Refusal::BoundsPending)?
-                .checked(g, plan)?
-                .journal
-                .obligations;
-            if index.root()?.as_deref() != root {
+            let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+            let entries = if let Some(rows) = book.completed_obligations(g.stage, plan)? {
+                rows
+            } else {
+                &book.checked(g, plan)?.journal.obligations.rows
+            };
+            if dispatch::ordered_root(entries.iter().map(|(&id, row)| (id, row)))?.as_deref()
+                != root
+            {
                 return Err(Denied::StaleCursor.into());
             }
-            let mut rows = index.rows.range((after.map_or(Unbounded, Excluded), Unbounded));
+            let mut rows = entries.range((after.map_or(Unbounded, Excluded), Unbounded));
             let entries: Vec<_> = rows
                 .by_ref()
                 .take(limit)

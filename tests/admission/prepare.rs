@@ -8,7 +8,7 @@ use gesta_iac::{
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-fn digest(v: &Value) -> String {
+pub(super) fn digest(v: &Value) -> String {
     use std::fmt::Write;
     let mut result = String::with_capacity(64);
     for byte in Sha256::digest(canonical(v).unwrap()) {
@@ -722,7 +722,7 @@ pub(super) fn deletion(
     assert_eq!(free(b, g), QUOTA);
 }
 
-fn promote(a: &Registry, b: &Registry, g: &Grant, receipt: &Value) -> Grant {
+pub(super) fn promote(a: &Registry, b: &Registry, g: &Grant, receipt: &Value) -> Grant {
     let now = || g.expires_ms - 1;
     let mut expected = g.clone();
     expected.operation = None;

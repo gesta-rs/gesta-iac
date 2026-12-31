@@ -142,8 +142,15 @@ impl Prepared {
             digest(head_roots, "availability")?;
         }
         let maintenance = w.maintenance();
-        let result = if maintenance { "maintenance" } else { "success" };
-        let expected = json!({"store":w.store,"stage":stage,"operation":w.open.operation,"binding_generation":w.binding_generation,"membership_generation":w.membership_generation,"graph_generation":w.graph_generation,"ownership_epoch":w.base.ownership_epoch,"predecessor_head":w.base.head,"dirty":roots.dirty,"capacity":w.reservation()?,"plan_root":frozen.plan_root,"journal_root":roots.journal_root,"resolution_root":roots.resolution_root,"obligations_root":null,"result":result,"availability":availability,"affected":digest(cp,"affected")?,"evidence_root":digest(cp,"evidence_root")?});
+        let partial = roots.obligations_root.is_some();
+        let result = if partial {
+            "partial"
+        } else if maintenance {
+            "maintenance"
+        } else {
+            "success"
+        };
+        let expected = json!({"store":w.store,"stage":stage,"operation":w.open.operation,"binding_generation":w.binding_generation,"membership_generation":w.membership_generation,"graph_generation":w.graph_generation,"ownership_epoch":w.base.ownership_epoch,"predecessor_head":w.base.head,"dirty":roots.dirty,"capacity":w.reservation()?,"plan_root":frozen.plan_root,"journal_root":roots.journal_root,"resolution_root":roots.resolution_root,"obligations_root":roots.obligations_root,"result":result,"availability":availability,"affected":digest(cp,"affected")?,"evidence_root":digest(cp,"evidence_root")?});
         if *cp != expected
             || digest(m, "checkpoint")? != hash(cp)?
             || digest(m, "candidate_head")? != hash(&self.head)?
@@ -156,6 +163,12 @@ impl Prepared {
         if w.journal.slots.values().any(|s| {
             s.admitted_by.is_none()
                 || match s.resolution.action.as_str() {
+                    _ if partial && s.entry.outcome == "failed" => {
+                        w.journal.obligations.rows.get(&s.entry.resource).is_none_or(|r| {
+                            r.dispatch != Some(s.entry.dispatch)
+                                || r.reason != dispatch::ObligationReason::Failed
+                        })
+                    }
                     "cleanup" | "delete" => s.entry.outcome != "deleted",
                     "replace_delete_first" => s.entry.outcome != "deleted_prior",
                     _ => s.entry.outcome != "observed",
@@ -319,15 +332,21 @@ impl Candidates<'_> {
     fn affected(
         &self,
         members: &std::collections::BTreeSet<crate::identity::ResourceId>,
+        outstanding: &BTreeMap<crate::identity::ResourceId, u64>,
     ) -> Result<Option<String>, Denied> {
         let mut observed = self.observed.iter().map(|c| c.after).peekable();
         let mut deleted = self.deleted.iter().flat_map(|proof| proof.before).peekable();
-        if self.observed.len() + self.deleted.as_ref().map_or(0, |proof| proof.before.len())
+        if outstanding.len()
+            + self.observed.len()
+            + self.deleted.as_ref().map_or(0, |proof| proof.before.len())
             != members.len()
         {
             return Err(Denied::Blocked);
         }
         let root = dispatch::ordered_root(members.iter().map_while(|&id| {
+            if let Some(&generation) = outstanding.get(&id) {
+                return Some((id, generation));
+            }
             let owner = observed
                 .next_if(|o| o.resource() == id)
                 .or_else(|| deleted.next_if(|o| o.resource() == id))?;
@@ -341,7 +360,9 @@ impl Candidates<'_> {
 }
 
 impl Registry {
-    /// Freeze a successful provider operation or an old-copy cleanup batch.
+    /// Freeze observed results or an old-copy cleanup batch. A nonempty settled
+    /// obligations index requires a partial checkpoint. Supply only observed copies;
+    /// failed and blocked resources cannot become owners. The deployment counter stays put.
     /// Cleanup requires a confirmed deletion and the predecessor resource frame.
     /// It advances the state revision without advancing deployment.
     /// Supply observed candidates in resource order, with both approval and deletion
@@ -438,18 +459,31 @@ impl Registry {
             if version(predecessor)!=w.base.head || reader.predecessor!=counter(&base,"revision")? || reader.reservation!=w.reservation()?{return Err(Refusal::StalePlan.into());}
             let j=&w.journal;
             j.require_releases()?;
-            if !j.obligations.is_empty(){return Err(Denied::Blocked.into());}
+            let partial=!j.obligations.is_empty();
+            if partial{j.obligations.settled(j,reader.plan)?;}
             let maintenance=w.maintenance();
             if maintenance && inputs.deleted.is_some(){return Err(Denied::Blocked.into());}
             let mut members=std::borrow::Cow::Borrowed(&j.members);
             for id in j.satisfied(){
                 if !members.to_mut().insert(id){return Err(Denied::DispatchConflict.into());}
             }
-            if j.slots.len()+members.len()-j.members.len()!=reader.plan.dispatch_count() || members.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!j.members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
-            let affected=inputs.affected(&members)?;
+            let accounted=j.slots.len()+members.len()-j.members.len()+j.obligations.blocked.len();
+            let mut outstanding=BTreeMap::new();
+            for (&id,row) in &j.obligations.rows{
+                if row.dispatch.is_none(){members.to_mut().insert(id);}
+                let generation=if let Some(claim)=book.claims.0.get(id){
+                    if claim.stage!=g.stage || claim.operation!=w.open.operation{return Err(Denied::StaleOwner.into());}
+                    claim.owner_generation
+                }else{
+                    book.published_owner(id).filter(|owner|owner.stage()==g.stage).ok_or(Denied::StaleOwner)?.generation()
+                };
+                outstanding.insert(id,generation);
+            }
+            if accounted!=reader.plan.dispatch_count() || members.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
+            let affected=inputs.affected(&members,&outstanding)?;
             let candidates=inputs.observed;
             let (checkpoint,head,epoch)=if let Some(proof)=&inputs.deleted {
-                if proof.before.is_empty() || proof.before.len()!=j.slots.values().filter(|s|s.resolution.action=="delete").count(){return Err(Denied::Blocked.into());}
+                if proof.before.is_empty() || proof.before.len()!=j.slots.values().filter(|s|s.resolution.action=="delete" && s.entry.outcome=="deleted").count(){return Err(Denied::Blocked.into());}
                 (proof.checkpoint,proof.head,w.base.ownership_epoch.checked_add(1).filter(|v|*v<=MAX_COUNTER).ok_or(Error::CounterExhausted)?)
             }else{
                 let first=candidates.first().ok_or(Denied::MissingDirty)?;
@@ -465,7 +499,18 @@ impl Registry {
             for slot in j.slots.values(){
                 remaining=remaining.checked_sub((slot.intent.len()+slot.frame.len()) as u64).ok_or(Denied::Capacity)?;
                 j.check_slot(reader.plan,slot)?;
-                if (slot.entry.outcome=="observed" || slot.resolution.action=="cleanup") && slots.insert(slot.entry.resource,slot).is_some(){return Err(Denied::DispatchConflict.into());}
+                if slot.entry.outcome=="failed"{
+                    let step=reader.plan.dispatch(slot.entry.dispatch).ok_or(Denied::Blocked)?;
+                    let dependency=step.requires.map(|id|open(reader,j.slots.get(&id).ok_or(Denied::Blocked)?,&[])).transpose()?;
+                    let verified=if let Some(dep)=&dependency{open(reader,slot,&[dep])?}else{open(reader,slot,&[])?};
+                    if step.action()=="create"{
+                        let claim=book.claims.0.get(step.resource).ok_or(Denied::StaleOwner)?;
+                        if claim.instance!=Some(step.instance){return Err(Denied::StaleOwner.into());}
+                    }else{
+                        let generation=field(verified.approval().payload().map_err(Denied::from)?,"owner_generation")?.uint().map_err(Denied::from)?;
+                        if outstanding.get(&slot.entry.resource)!=Some(&generation){return Err(Denied::StaleOwner.into());}
+                    }
+                }else if (slot.entry.outcome=="observed" || slot.resolution.action=="cleanup") && slots.insert(slot.entry.resource,slot).is_some(){return Err(Denied::DispatchConflict.into());}
             }
             let mut delta=Vec::new();
             for c in candidates{
@@ -493,11 +538,11 @@ impl Registry {
                     if base.get("roots").and_then(|r|r.get(name))!=p.head.get("roots").and_then(|r|r.get(name)){return Err(Denied::InventoryMismatch.into());}
                 }
             }
-            let reach=reach::collect(&base,&p,candidates,deleted)?;
-            let delta_root=dispatch::ordered_root(delta)?;
+            let reach=reach::collect(&base,&p,candidates,deleted,partial.then_some((&j.members,&delta)))?;
+            let delta_root=if partial && !delta.is_empty(){Some(digest(&p.manifest,"delta_root")?.to_owned())}else{dispatch::ordered_root(delta)?};
             let acks=if delta_root.is_none(){vec!["stage"]}else{vec!["stage","registry"]};
             let revision=reader.predecessor.checked_add(1).ok_or(Denied::InvalidIndex)?;
-            let deployment=counter(&base,"deployment")?+u64::from(!maintenance);
+            let deployment=counter(&base,"deployment")?+u64::from(!maintenance && !partial);
             if revision>MAX_COUNTER || affected.as_deref()!=Some(digest(&p.checkpoint,"affected")?) || counter(&p.head,"deployment")?!=deployment || counter(&p.head,"ownership_epoch")?!=epoch || p.manifest!=json!({"acks":acks,"stage":g.stage,"operation":w.open.operation,"revision":revision,"predecessor":reader.predecessor,"predecessor_head":w.base.head,"candidate_head":hash(&p.head)?,"checkpoint":hash(&p.checkpoint)?,"membership_generation":w.membership_generation,"ownership_epoch":w.base.ownership_epoch,"delta_root":delta_root,"inventory":digest(&p.manifest,"inventory")?}){return Err(Denied::IntentMismatch.into());}
             p.walk.admit(reach,&j.inventory,remaining)?;
             let cursor=p.progress(w)?;

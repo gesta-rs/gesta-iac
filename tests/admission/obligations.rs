@@ -1,6 +1,8 @@
 use super::*;
 use gesta_iac::dispatch::ObligationUpdate;
 use serde_json::json;
+#[path = "partial.rs"]
+mod partial;
 
 fn update(name: &str) -> ObligationUpdate {
     let mut v = body(name);
@@ -10,6 +12,15 @@ fn update(name: &str) -> ObligationUpdate {
 
 #[test]
 fn only_observed_work_leaves_the_outstanding_set() {
+    partial_trace(false);
+}
+
+#[test]
+fn partial_publication_clears_only_the_extended_dirty_generation() {
+    partial_trace(true);
+}
+
+fn partial_trace(advanced: bool) {
     both(QUOTA, |a, b, g| {
         let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
         charge(a, b, &g, "reserve-capacity");
@@ -30,7 +41,20 @@ fn only_observed_work_leaves_the_outstanding_set() {
         }
         let mark = body("partial-mark");
         let members: Vec<_> = from_value(mark["members"].clone()).unwrap();
-        a.mark_dirty(&g, &plan, 0, &members, mark["root"].as_str().unwrap(), now).unwrap();
+        if advanced {
+            let first = &members[..1];
+            a.mark_dirty(
+                &g,
+                &plan,
+                0,
+                first,
+                &gesta_iac::dispatch::dirty_root(first.iter().copied()).unwrap().unwrap(),
+                now,
+            )
+            .unwrap();
+        }
+        a.mark_dirty(&g, &plan, u64::from(advanced), &members, mark["root"].as_str().unwrap(), now)
+            .unwrap();
         let secret = Key::parse("ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8").unwrap();
         let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
         let versions: Value =
@@ -62,12 +86,20 @@ fn only_observed_work_leaves_the_outstanding_set() {
             assert_eq!(entry.version, ok(name)["version"]);
             if entry.outcome == "pending" {
                 let approval = plan.open_intent(&binding, &key, dispatch, &intent).unwrap();
-                b.admit_create(writer, &c, approval.payload().unwrap(), &entry.version, 1, || time)
-                    .unwrap();
+                b.admit_create(
+                    writer,
+                    &c,
+                    approval.payload().unwrap(),
+                    &entry.version,
+                    v["dirty_generation"].as_u64().unwrap(),
+                    || time,
+                )
+                .unwrap();
             }
         };
         for i in 0..3 {
-            write(&g, i, &format!("record-multi-start-{i}"), now());
+            let suffix = if advanced { "-generation-2" } else { "" };
+            write(&g, i, &format!("record-multi-start-{i}{suffix}"), now());
             write(&g, i, &format!("record-multi-end-{i}"), now());
         }
         let later = || g.expires_ms;
@@ -119,7 +151,28 @@ fn only_observed_work_leaves_the_outstanding_set() {
             .to_owned();
         let resolved = b.resolutions(&next, &plan, Some(&resolution), None, 4, later).unwrap();
         assert_eq!(resolved["entries"], OBJECTS[&resolution]["entries"]);
+        let name = if advanced { "advanced-partial" } else { "partial" };
+        let input = body(&format!("{name}-prepare"));
+        let reader = gesta_iac::dispatch::JournalReader {
+            plan: &recovered,
+            binding: &binding,
+            key: &key,
+            predecessor: 0,
+            reservation: from_value(input["checkpoint"]["capacity"].clone()).unwrap(),
+        };
+        let premature = || {
+            a.prepare_observed(
+                &next,
+                &reader,
+                &predecessor,
+                &canonical(&input["manifest"]).unwrap(),
+                &[],
+                later,
+            )
+        };
+        assert_eq!(premature(), Err(D::Blocked.into()));
         write(&next, 1, "record-multi-resolved", later());
+        assert_eq!(premature(), Err(D::Blocked.into()));
         assert_eq!(page("recover-obligations-0").unwrap(), *ok("recover-obligations-0"));
         for name in ["stale-phase", "stale-expected_root", "stale-expected_journal"] {
             assert_eq!(
@@ -142,5 +195,6 @@ fn only_observed_work_leaves_the_outstanding_set() {
             b.obligations(&next, &plan, settled.as_deref(), None, 256, later).unwrap(),
             json!({"entries":body("settle-obligations")["entries"],"next":null})
         );
+        partial::publish(a, b, &next, &reader, name, &versions);
     });
 }

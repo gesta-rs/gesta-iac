@@ -78,7 +78,7 @@ fn both(quota: Quota, test: impl Fn(&Registry, &Registry, Grant)) {
 fn both_roots(quota: Quota, test: impl Fn(&Registry, &Registry, Grant, Option<&std::path::Path>)) {
     let m = Registry::memory();
     test(&m, &m, setup(&m, quota, false), None);
-    let dir = TempDir::new("capacity");
+    let dir = TempDir::new(&format!("capacity-{:?}", std::thread::current().id()));
     let a = Registry::local(&*dir);
     let b = Registry::local(&*dir);
     test(&a, &b, setup(&a, quota, false), Some(&dir));
