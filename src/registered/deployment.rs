@@ -32,27 +32,59 @@ fn add(total: &mut u64, amount: u64) -> Result<(), Error> {
     Ok(())
 }
 impl<'a> Batch<'a> {
-    pub(super) fn check(&self, w: &Writer<'_>) -> Result<(), Error> {
+    fn check_binding(
+        &self,
+        g: &registry::Grant,
+        key: &crate::record::RecordKey<'_>,
+    ) -> Result<(), Error> {
         let binding = &self.pin.binding;
-        let g = w.grant;
         if binding.store() != g.store
             || binding.stage() != g.stage
             || binding.generation() != g.binding_generation
             || self.pin.membership_generation != g.membership_generation
-            || !w.key.bound_to(binding.stack(), g.stage)
+            || !key.bound_to(binding.stack(), g.stage)
         {
             return Err(Error::Stale);
         }
         g.authorize(Action::Deploy, self.approvals.plan().operation(), None, None)?;
-        w.registry.check_writer(g, w.clock)?;
+        Ok(())
+    }
+    pub(super) fn check(&self, w: &Writer<'_>) -> Result<(), Error> {
+        self.check_binding(w.grant, w.key)?;
+        w.registry.check_writer(w.grant, w.clock)?;
         Ok(())
     }
     /// Compute the full quote and seal pending journals before the first debit. A malformed
     /// quote, wrong key or oversized pending journal cannot leave a half-open operation.
     pub fn prepare(self, w: &Writer<'_>, budget: Budget) -> Result<Deployment<'a>, Error> {
         self.check(w)?;
-        let plan = self.approvals.plan();
         let costs = w.registry.capacity_costs(w.grant.store)?;
+        let free = w.registry.available_capacity(w.grant.store, w.grant.stage)?;
+        self.seal(w.key, budget, costs, Some(free))
+    }
+
+    /// Prepare sealed requests for a store that charges capacity remotely.
+    /// This only checks binding and operation scope. The authorities must fence
+    /// the grant and confirm the quote and admission before any provider call.
+    pub fn prepare_remote(
+        self,
+        grant: &registry::Grant,
+        key: &crate::record::RecordKey<'_>,
+        budget: Budget,
+        costs: crate::capacity::Costs,
+    ) -> Result<Deployment<'a>, Error> {
+        self.check_binding(grant, key)?;
+        self.seal(key, budget, costs, None)
+    }
+
+    fn seal(
+        self,
+        key: &crate::record::RecordKey<'_>,
+        budget: Budget,
+        costs: crate::capacity::Costs,
+        free: Option<crate::capacity::Quota>,
+    ) -> Result<Deployment<'a>, Error> {
+        let plan = self.approvals.plan();
         let binding = &self.pin.binding;
         let capacity =
             CapacityId::candidate().map_err(|_| super::reservation::Error::Allocation)?;
@@ -73,7 +105,7 @@ impl<'a> Batch<'a> {
         }
         for &id in self.approvals.order() {
             let intent = self.approvals.intent(id).ok_or(Error::Inventory)?;
-            let record = plan.open_intent(binding, w.key, id, intent)?;
+            let record = plan.open_intent(binding, key, id, intent)?;
             let limits = field(record.payload()?, "provider_bounds")?.map()?;
             let outcome = field(limits, "outcome_bytes")?.uint()?;
             let locator = field(limits, "locator_bytes")?.uint()?;
@@ -89,11 +121,11 @@ impl<'a> Batch<'a> {
         }
         let reservation =
             bounds.quote(capacity, costs.stage_overhead).map_err(registry::Error::from)?;
-        let free = w.registry.available_capacity(w.grant.store, w.grant.stage)?;
-        if free.opening < OPENING_BYTES
-            || free.stage < reservation.stage_bytes
-            || free.index < reservation.index_bytes
-        {
+        if free.is_some_and(|f| {
+            f.opening < OPENING_BYTES
+                || f.stage < reservation.stage_bytes
+                || f.index < reservation.index_bytes
+        }) {
             return Err(registry::Error::Capacity(Limit::Capacity).into());
         }
         let head = transport::parse(self.basis.head())?;
@@ -107,7 +139,7 @@ impl<'a> Batch<'a> {
             }
             let intent = self.approvals.intent(id).ok_or(Error::Inventory)?;
             if step.action() == "replace_create_first" {
-                let approval = plan.open_intent(binding, w.key, id, intent)?;
+                let approval = plan.open_intent(binding, key, id, intent)?;
                 let data = approval.payload()?;
                 let prior = field(data, "prior")?.map()?;
                 let desired = field(data, "proposal")?.map()?;
@@ -139,7 +171,7 @@ impl<'a> Batch<'a> {
                         let frame = self
                             .basis
                             .prior(step.resource, evidence, |prior| {
-                                Existing { binding, key: w.key, plan, dispatch: id, intent, prior }
+                                Existing { binding, key, plan, dispatch: id, intent, prior }
                                     .pending_update(predecessor, reservation)
                             })
                             .ok_or(Error::Inventory)??;
@@ -149,7 +181,7 @@ impl<'a> Batch<'a> {
                     }
                 }
             }
-            pending.insert(id, plan.pending(binding, w.key, id, intent, predecessor, reservation)?);
+            pending.insert(id, plan.pending(binding, key, id, intent, predecessor, reservation)?);
         }
         let opening = Open {
             operation: plan.operation(),
@@ -167,6 +199,10 @@ impl<'a> Deployment<'a> {
     }
     pub fn opening(&self) -> &Open {
         &self.opening
+    }
+    /// Reuse this request id when retrying the capacity debit for this deployment.
+    pub fn capacity_request(&self) -> OperationId {
+        self.request
     }
     pub fn reservation(&self) -> Reservation {
         self.reservation

@@ -298,15 +298,31 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
             .unwrap();
         let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
         let compile = || preview.compile(&writer, open().operation, quote).unwrap();
+        let mut stale = g.clone();
+        stale.membership_generation += 1;
+        assert!(matches!(
+            compile().prepare_remote(
+                &stale,
+                &key,
+                Budget { publication_bytes: 131072, emergency_bytes: 8192 },
+                COSTS
+            ),
+            Err(gesta_iac::registered::Error::Stale)
+        ));
         assert!(
             compile()
                 .prepare(&writer, Budget { publication_bytes: QUOTA.stage, emergency_bytes: 8192 })
                 .is_err()
         );
-        assert_eq!(free(b, &g), QUOTA);
         let deployment = compile()
-            .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+            .prepare_remote(
+                &g,
+                &key,
+                Budget { publication_bytes: 131072, emergency_bytes: 8192 },
+                COSTS,
+            )
             .unwrap();
+        assert_eq!(free(b, &g), QUOTA);
         let batch = deployment.batch();
         let approvals = batch.approvals();
         let plan = approvals.plan();
