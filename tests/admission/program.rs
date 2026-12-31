@@ -15,7 +15,15 @@ impl Resource for Queue {
     type Attrs = Value;
 }
 type Request<'a> = RecoveryRequest<'a, Queue, Value>;
-struct Account(Rc<Cell<usize>>);
+struct Account {
+    sends: Rc<Cell<usize>>,
+    live: std::cell::RefCell<BTreeMap<gesta_iac::identity::InstanceId, String>>,
+}
+impl Account {
+    fn new(sends: Rc<Cell<usize>>) -> Self {
+        Self { sends, live: Default::default() }
+    }
+}
 impl Provider<Queue> for Account {
     async fn read(
         &self,
@@ -42,7 +50,7 @@ impl Provider<Queue> for Account {
         r: Request<'_>,
     ) -> Result<gesta_iac::dispatch::Recovery<Value>, ProviderError> {
         assert_eq!(cx.resource_id(), Some(r.resource));
-        assert_eq!(self.0.get(), 1);
+        assert_eq!(self.live.borrow().get(&r.instance).map(String::as_str), Some(cx.fqn()));
         assert_eq!(r.lookup, r.instance.to_string().as_bytes());
         Ok(gesta_iac::dispatch::Recovery::Applied(serde_json::json!({"delay":r.props.delay})))
     }
@@ -53,12 +61,13 @@ impl CreateProvider<Queue> for Account {
     }
     async fn absent(&self, cx: &Cx, r: &Request<'_>) -> Result<bool, ProviderError> {
         assert_eq!(cx.resource_id(), Some(r.resource));
-        Ok(self.0.get() == 0)
+        Ok(!self.live.borrow().contains_key(&r.instance))
     }
     async fn create(&self, cx: &Cx, r: &Request<'_>) -> Result<Value, ProviderError> {
         assert_eq!(cx.address().stage(), cx.stage());
         assert_eq!(r.lookup, r.instance.to_string().as_bytes());
-        self.0.set(self.0.get() + 1);
+        self.sends.set(self.sends.get() + 1);
+        assert!(self.live.borrow_mut().insert(r.instance, cx.fqn().to_owned()).is_none());
         if r.props.delay == 9 {
             return Err(ProviderError::new("lost create reply"));
         }
@@ -74,8 +83,7 @@ impl ExistingProvider<Queue> for Account {
         assert_eq!(cx.resource_id(), Some(r.resource));
         assert_eq!(cx.instance_id(), r.instance.to_string());
         assert_eq!(r.lookup, cx.instance_id().as_bytes());
-        assert_eq!(cx.fqn(), "mail");
-        assert_eq!(self.0.get(), 1);
+        assert_eq!(self.live.borrow().get(&r.instance).map(String::as_str), Some(cx.fqn()));
         Ok((Owner::Ours, format!("queue-{}", r.instance)))
     }
     async fn update_copy(&self, _: &Cx, _: &Request<'_>) -> Result<Value, ProviderError> {
@@ -106,7 +114,7 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
         let secret = Key::generate().unwrap();
         let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
         let sends = Rc::new(Cell::new(0));
-        let providers = Providers::new().with_registered::<Queue>(Account(sends.clone()));
+        let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
         let mut stack = Stack::new(binding.address().clone());
         stack.add("mail", Queue { delay: 7 });
         let (preview, _) = a
@@ -198,7 +206,7 @@ fn a_successor_needs_no_program_to_settle_a_lost_create_reply() {
         let secret = Key::generate().unwrap();
         let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
         let sends = Rc::new(Cell::new(0));
-        let providers = Providers::new().with_registered::<Queue>(Account(sends.clone()));
+        let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
         let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
         let dispatch = {
             let mut stack = Stack::new(binding.address().clone());
@@ -249,7 +257,7 @@ fn fresh_approvals_bind_typed_children_without_changing_the_store() {
         let key = Key::generate().unwrap();
         let key = RecordKey::new(binding.stack(), g.stage, "test-1", &key).unwrap();
         let sends = Rc::new(Cell::new(0));
-        let providers = Providers::new().with_registered::<Queue>(Account(sends.clone()));
+        let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
         let mut stack = Stack::new(binding.address().clone());
         for name in ["left", "right"] {
             let p = stack.add(name, Queue { delay: 1 });
@@ -303,5 +311,35 @@ fn fresh_approvals_bind_typed_children_without_changing_the_store() {
         assert_eq!(sends.get(), 0);
         assert_eq!(free(a, &g), QUOTA);
         assert_eq!(a.deployment_snapshot(&binding, &key).unwrap().declarations().rows().count(), 0);
+        use gesta_iac::registered::{Budget, Outcome};
+        use pollster::FutureExt;
+        let op = open().operation;
+        let deployment = batch
+            .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+            .unwrap();
+        deployment.admit(&writer).unwrap();
+        for &id in deployment.batch().approvals().order() {
+            assert_eq!(deployment.dispatch(&writer, id).block_on().unwrap(), Outcome::Observed);
+        }
+        let cursor =
+            deployment.initial_checkpoint(&writer).block_on().unwrap().stage(&writer).unwrap();
+        assert_eq!(cursor["phase"], "inventory");
+        drop(deployment);
+        drop(preview);
+        let later = || g.expires_ms;
+        let next = a.acquire(g.stage, from_value(body("takeover")).unwrap(), later).unwrap();
+        assert_eq!(next.mode, Mode::RecoveryOnly);
+        let (active, receipt) = b.finish_deployment(&next, op, later).unwrap();
+        assert_eq!(active.mode, Mode::Active);
+        assert_eq!(a.completed_operation(&active, op, later).unwrap(), Some(receipt));
+        assert_eq!(free(a, &active), QUOTA);
+        let published = a.deployment_snapshot(&binding, &key).unwrap();
+        let actual: std::collections::BTreeSet<_> =
+            published.declarations().rows().map(|r| r.instance().unwrap()).collect();
+        assert_eq!(actual, lookups);
+        let (planned, _) = published.plan(&stack, &providers, BTreeMap::new()).unwrap();
+        assert_eq!(planned.steps().len(), 4);
+        assert!(planned.steps().iter().all(|s| s.action == gesta_iac::Action::Noop));
+        assert_eq!(sends.get(), 4);
     });
 }
