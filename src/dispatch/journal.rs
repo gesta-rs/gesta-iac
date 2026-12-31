@@ -1,7 +1,7 @@
 use super::{Correlation, Error, JournalEntry, Recovery, Verdict, field};
 use crate::{
     capacity::{FrozenPlan, Reservation},
-    identity::StageBinding,
+    identity::{DispatchId, StageBinding},
     record::{JournalIndex, MAX_FRAME, Map, Record, RecordKey, Slot, Value, transport},
 };
 use sha2::{Digest, Sha256};
@@ -128,6 +128,22 @@ pub struct VerifiedJournal<'a> {
     limit: usize,
 }
 
+/// The records are authentic, but their prerequisite outcomes are not yet proven.
+pub(super) struct Authenticated<'a> {
+    step: &'a crate::capacity::Dispatch,
+    approval: Record,
+    journal: Record,
+    index: JournalIndex,
+    limit: usize,
+    locator: u64,
+}
+
+impl Authenticated<'_> {
+    pub(super) fn dependencies(&self) -> Result<&[Value], Error> {
+        Ok(field(self.approval.payload()?, "dependencies")?.array()?)
+    }
+}
+
 impl<'a> JournalReader<'a> {
     /// Authenticate an indexed version and all required earlier calls from this same
     /// pinned operation. A delete-first creation needs the matching `deleted_prior`.
@@ -149,6 +165,22 @@ impl<'a> JournalReader<'a> {
         dependencies: &[&VerifiedJournal<'_>],
         reduced: bool,
     ) -> Result<VerifiedJournal<'a>, Error> {
+        let records = self.authenticate(entry, intent, frame, reduced)?;
+        if records.dependencies()?.len() != dependencies.len() {
+            return Err(Error::Blocked);
+        }
+        self.verify_dependencies(entry, records, |id| {
+            dependencies.iter().copied().find(|v| v.entry.dispatch == id)
+        })
+    }
+
+    pub(super) fn authenticate(
+        &self,
+        entry: &JournalEntry,
+        intent: &[u8],
+        frame: &[u8],
+        reduced: bool,
+    ) -> Result<Authenticated<'a>, Error> {
         if entry.stage != self.plan.stage()
             || entry.operation != self.plan.operation()
             || entry.predecessor != self.predecessor
@@ -181,17 +213,22 @@ impl<'a> JournalReader<'a> {
         if frame.len() > limit || locator == 0 {
             return Err(Error::Capacity);
         }
-        let required = field(p, "dependencies")?.array()?;
-        if required.len() != dependencies.len() {
-            return Err(Error::Blocked);
-        }
+        Ok(Authenticated { step, approval, journal, index, limit, locator })
+    }
+
+    pub(super) fn verify_dependencies<'b>(
+        &'a self,
+        entry: &'a JournalEntry,
+        records: Authenticated<'a>,
+        dependency: impl Fn(DispatchId) -> Option<&'b VerifiedJournal<'b>>,
+    ) -> Result<VerifiedJournal<'a>, Error> {
+        let step = records.step;
+        let p = records.approval.payload()?;
         let mut deletion = None;
-        for dep in required {
+        for dep in records.dependencies()? {
             let id = dep.text()?.parse().map_err(|_| Error::Blocked)?;
-            let other = dependencies
-                .iter()
-                .find(|v| v.entry.dispatch == id && std::ptr::eq(v.reader, self))
-                .ok_or(Error::Blocked)?;
+            let other =
+                dependency(id).filter(|v| std::ptr::eq(v.reader, self)).ok_or(Error::Blocked)?;
             if step.action() == "create_replacement" && step.requires == Some(id) {
                 if other.entry.outcome != "deleted_prior" {
                     return Err(Error::Blocked);
@@ -210,6 +247,7 @@ impl<'a> JournalReader<'a> {
                 return Err(Error::Blocked);
             }
         }
+        let Authenticated { approval, journal, index, limit, locator, .. } = records;
         let verified =
             VerifiedJournal { reader: self, entry, deletion, approval, journal, index, limit };
         if verified.correlation()?.lookup.len() as u64 > locator {
@@ -220,6 +258,15 @@ impl<'a> JournalReader<'a> {
 }
 
 impl VerifiedJournal<'_> {
+    pub fn entry(&self) -> &JournalEntry {
+        self.entry
+    }
+
+    /// The authenticated journal payload, including the observed copy when present.
+    pub fn payload(&self) -> Result<&Map, Error> {
+        Ok(self.journal.payload()?)
+    }
+
     pub(crate) fn approval(&self) -> &Record {
         &self.approval
     }

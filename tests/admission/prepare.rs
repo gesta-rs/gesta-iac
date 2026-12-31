@@ -47,6 +47,24 @@ pub(super) fn check(
     let page = |id: &Value| &OBJECTS[id.as_str().unwrap()];
     let local = manifest["delta_root"].is_null();
     let satisfied = name == "reduce-noop";
+    if !satisfied && name != "reduce-update" {
+        let roots = a.dispatch_roots(g, plan, now).unwrap();
+        let mut entries = Vec::new();
+        let load = |id| b.read_dispatch(g, plan, id, now);
+        let graph = reader.open_graph(&mut entries, roots.journal_root.as_deref(), load).unwrap();
+        assert_eq!(graph.order().len(), plan.dispatch_ids().len());
+        let first = graph.order()[0];
+        if name == "replacement" {
+            assert_eq!(graph.get(first).unwrap().entry().outcome, "deleted_prior");
+            assert_eq!(graph.get(graph.order()[1]).unwrap().entry().outcome, "observed");
+            assert!(
+                reader
+                    .open_graph(&mut Vec::new(), roots.journal_root.as_deref(), |_| load(first))
+                    .is_err()
+            );
+        }
+        assert!(reader.open_graph(&mut entries, None, load).is_err());
+    }
     let source =
         if satisfied || name == "reduce-update" { "prior-prepare" } else { "first-prepare" };
     let delta = if local {
@@ -142,6 +160,25 @@ pub(super) fn check(
         Err(D::Blocked.into())
     );
     let inventory = canonical(page(&manifest["inventory"])).unwrap();
+    if name == "first" {
+        use gesta_iac::{dispatch::InventoryBuilder, registry::verification::Role};
+        let mut builder = InventoryBuilder::default();
+        for (role, root) in [
+            (Role::Resources, &roots["resources"]),
+            (Role::Ownership, &roots["ownership"]),
+            (Role::Delta, &manifest["delta_root"]),
+        ] {
+            let id = root.as_str().unwrap();
+            builder
+                .index(role, None, Some(id), [(id, canonical(page(root)).unwrap().as_slice())])
+                .unwrap();
+        }
+        let reference = &page(&roots["resources"])["entries"][0]["value"];
+        builder.version(reference["version"].as_str().unwrap(), &resource).unwrap();
+        let generated = builder.finish().unwrap();
+        assert_eq!(generated.root, manifest["inventory"]);
+        assert_eq!(generated.pages.as_slice(), std::slice::from_ref(&inventory));
+    }
     let missing = json!({"kind":"inventory","pages":[],"versions":[],"next":"0".repeat(64)});
     assert_eq!(
         a.stage_inventory(g, plan, &canonical(&missing).unwrap(), now),
