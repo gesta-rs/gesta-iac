@@ -77,6 +77,7 @@ pub mod http;
 pub mod identity;
 mod input;
 pub mod kms;
+pub mod legacy;
 mod migrate;
 mod names;
 mod nuke;
