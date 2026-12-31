@@ -25,6 +25,15 @@ impl Account {
     }
 }
 impl Provider<Queue> for Account {
+    fn diff(&self, news: &Queue, olds: &Queue, _: Option<&Value>) -> gesta_iac::Diff {
+        if news.delay == olds.delay {
+            gesta_iac::Diff::Noop
+        } else if news.delay == 10 {
+            gesta_iac::Diff::Replace { delete_first: true }
+        } else {
+            gesta_iac::Diff::Update
+        }
+    }
     async fn read(
         &self,
         _: &Cx,
@@ -225,10 +234,10 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
         let (next, _) = result.plan(&updated, &providers, BTreeMap::new()).unwrap();
         assert_eq!(next.steps()[0].action, gesta_iac::Action::Noop);
         assert_eq!(sends.get(), 2);
-        for remaining in [Some("new"), None] {
+        for remaining in [Some("mail"), Some("new"), None] {
             let mut desired = Stack::new(binding.address().clone());
             if let Some(name) = remaining {
-                desired.add(name, Queue { delay: 4 });
+                desired.add(name, Queue { delay: if name == "mail" { 10 } else { 4 } });
             }
             let snapshot = a.deployment_snapshot(&binding, &key).unwrap();
             let (plan, _) = snapshot.plan(&desired, &providers, BTreeMap::new()).unwrap();
@@ -245,18 +254,26 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
                     outcome,
                     gesta_iac::registered::Outcome::Observed
                         | gesta_iac::registered::Outcome::Deleted
+                        | gesta_iac::registered::Outcome::DeletedPrior
                 ));
             }
             run.checkpoint(&writer).block_on().unwrap().stage(&writer).unwrap();
             b.finish_deployment(&active, op, writer.clock).unwrap();
             let published = b.deployment_snapshot(&binding, &key).unwrap();
-            assert!(published.owner(id).is_none());
+            if remaining == Some("mail") {
+                let after = published.owner(id).unwrap();
+                assert_eq!(after.generation(), owner.generation());
+                assert_ne!(after.instances()[0].id, owner.instances()[0].id);
+                assert_ne!(after.instances()[0].evidence, owner.instances()[0].evidence);
+            } else {
+                assert!(published.owner(id).is_none());
+            }
             let (next, _) = published.plan(&desired, &providers, BTreeMap::new()).unwrap();
             assert_eq!(next.steps().len(), usize::from(remaining.is_some()));
             assert!(next.steps().iter().all(|s| s.action == gesta_iac::Action::Noop));
             assert_eq!(free(a, &active), QUOTA);
         }
-        assert_eq!(sends.get(), 5);
+        assert_eq!(sends.get(), 7);
     });
 }
 

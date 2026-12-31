@@ -27,12 +27,14 @@ struct Survivor<'a> {
     evidence_id: EvidenceId,
     dispatch: DispatchId,
     journal: Index<DispatchId>,
+    deletion: Option<DispatchId>,
 }
 impl<'a> Survivor<'a> {
     fn seal(
         batch: &'a super::Batch<'_>,
         key: &RecordKey<'_>,
         journal: &VerifiedJournal<'_>,
+        deleted: Option<&crate::dispatch::JournalEntry>,
         row: &BoundDeclaration<'_>,
         physical: String,
     ) -> Result<Self, Error> {
@@ -43,25 +45,34 @@ impl<'a> Survivor<'a> {
         let segment = row.declaration.path.segments().last().ok_or(Error::Inventory)?;
         if entry.resource != row.resource
             || entry.outcome != "observed"
-            || field(copy.map()?, "instance")?.text()?.parse() != Ok(row.instance)
             || segment.token.as_str() != field(payload, "type")?.text()?
         {
             return Err(Error::Inventory);
         }
         let action = field(payload, "action")?.text()?;
         let before = batch.owners.get(&row.resource);
+        let instance =
+            field(copy.map()?, "instance")?.text()?.parse().map_err(|_| Error::Inventory)?;
+        if (action == "create_replacement") != deleted.is_some()
+            || (instance != row.instance) != deleted.is_some()
+        {
+            return Err(Error::Inventory);
+        }
         let (owner, evidence_id, prior) = match (action, before) {
-            ("create", None) => {
+            ("create", None) | ("create_replacement", Some(_)) => {
+                if before.is_some_and(|o| o.instances().len() != 1) {
+                    return Err(Error::Inventory);
+                }
                 let evidence_id =
                     EvidenceId::candidate().map_err(|_| super::reservation::Error::Allocation)?;
                 let owner = Owner::try_from(OwnerFields {
                     stage: entry.stage,
                     resource: entry.resource,
                     operation: entry.operation,
-                    owner_generation: 1,
+                    owner_generation: before.map_or(1, Owner::generation),
                     kind: OwnerKind::Provider,
                     token: segment.token.clone(),
-                    instances: vec![CopyEvidence { id: row.instance, evidence: evidence_id }],
+                    instances: vec![CopyEvidence { id: instance, evidence: evidence_id }],
                 })
                 .map_err(|_| Error::Inventory)?;
                 (owner, evidence_id, None)
@@ -107,7 +118,7 @@ impl<'a> Survivor<'a> {
                 ("type".into(), text(segment.token.as_str())),
                 ("scope".into(), field(approval, "scope")?.clone()),
                 ("lookup".into(), field(copy.map()?, "lookup")?.clone()),
-                ("instance".into(), text(row.instance)),
+                ("instance".into(), text(instance)),
                 ("physical_id".into(), text(&physical)),
                 ("owner".into(), text("ours")),
                 ("owner_generation".into(), Value::Uint(owner.generation())),
@@ -118,7 +129,15 @@ impl<'a> Survivor<'a> {
                     &Slot::new(kind, row.resource, None)?,
                 )
             };
-            (seal("resource", resource)?, std::borrow::Cow::Owned(seal("evidence", evidence)?))
+            let frame = if let Some(old) = before {
+                let copy = old.instances().first().ok_or(Error::Inventory)?;
+                let (bytes, _) =
+                    batch.basis.frames(row.resource, copy.evidence).ok_or(Error::Inventory)?;
+                key.seal(&key.open(bytes, &slot)?.with_payload(resource)?, &slot)?
+            } else {
+                seal("resource", resource)?
+            };
+            (frame, std::borrow::Cow::Owned(seal("evidence", evidence)?))
         };
         Ok(Self {
             before,
@@ -128,7 +147,14 @@ impl<'a> Survivor<'a> {
             evidence,
             evidence_id,
             dispatch: entry.dispatch,
-            journal: Index::build([(entry.dispatch, entry)], None)?,
+            deletion: deleted.map(|d| d.dispatch),
+            journal: if let Some(d) = deleted {
+                let mut rows = [(entry.dispatch, entry), (d.dispatch, d)];
+                rows.sort_unstable_by_key(|r| r.0);
+                Index::build(rows, None)?
+            } else {
+                Index::build([(entry.dispatch, entry)], None)?
+            },
         })
     }
 }
@@ -168,11 +194,14 @@ impl Checkpoint<'_> {
             let mut pages = Vec::new();
             proof_path(&self.resources, id, &self.pages, &mut pages)?;
             proof_path(&self.ownership, id, &self.pages, &mut pages)?;
-            if copy.before.is_none() {
+            if copy.before != Some(&copy.owner) {
                 self.delta.as_ref().ok_or(Error::Inventory)?.path(id, &mut pages)?;
             }
             self.journal.path(id, &mut pages)?;
             copy.journal.path(copy.dispatch, &mut pages)?;
+            if let Some(id) = copy.deletion {
+                copy.journal.path(id, &mut pages)?
+            }
             proof_path(&self.evidence, copy.evidence_id, &self.pages, &mut pages)?;
             if self.all_evidence != self.evidence {
                 proof_path(&self.all_evidence, copy.evidence_id, &self.pages, &mut pages)?;
@@ -284,9 +313,17 @@ impl Deployment<'_> {
         let mut inner = BTreeMap::new();
         let mut changes = BTreeMap::new();
         let mut generations = BTreeMap::new();
+        let mut replacements = BTreeMap::new();
+        let mut retired = Vec::new();
         for &dispatch in graph.order() {
             let journal = graph.get(dispatch).ok_or(Error::Inventory)?;
             let id = journal.entry().resource;
+            if journal.entry().outcome == "deleted_prior" {
+                if replacements.insert(id, journal.entry()).is_some() {
+                    return Err(Error::Inventory);
+                }
+                continue;
+            }
             if journal.entry().outcome == "deleted"
                 && field(journal.payload()?, "action")?.text()? == "delete"
             {
@@ -300,22 +337,47 @@ impl Deployment<'_> {
                     ordered_root([(dispatch, journal.entry())])?.ok_or(Error::Inventory)?,
                 );
                 generations.insert(id, owner.generation());
+                retired.push(copy.evidence);
                 removals.insert(id, owner.clone());
                 continue;
             }
             let row = bound.get(&id).ok_or(Error::Inventory)?;
             let physical = w.observe(binding, self.batch.providers, plan, dispatch).await?;
             if survivors
-                .insert(id, Survivor::seal(&self.batch, w.key, journal, row, physical)?)
+                .insert(
+                    id,
+                    Survivor::seal(
+                        &self.batch,
+                        w.key,
+                        journal,
+                        replacements.remove(&id),
+                        row,
+                        physical,
+                    )?,
+                )
                 .is_some()
             {
                 return Err(Error::Inventory);
             }
         }
+        if !replacements.is_empty() {
+            return Err(Error::Inventory);
+        }
         let mut inventory = InventoryBuilder::default();
         for (&id, c) in &survivors {
-            if c.before.is_none() {
-                changes.insert(id, json!({"before":null,"after":c.owner,"disposition":null}));
+            if c.before != Some(&c.owner) {
+                let disposition = if let Some(dispatch) = c.deletion {
+                    let copy =
+                        c.before.and_then(|o| o.instances().first()).ok_or(Error::Inventory)?;
+                    retired.push(copy.evidence);
+                    Some(crate::ownership::CopyDisposition::Deleted { dispatch, instance: copy.id })
+                } else {
+                    None
+                };
+                changes.insert(
+                    id,
+                    json!({"before":c.before,"after":c.owner,"disposition":disposition}),
+                );
             }
             if inner.insert(id, c.journal.root.clone()).is_some() {
                 return Err(Error::Inventory);
@@ -352,14 +414,12 @@ impl Deployment<'_> {
                 observations.sort_unstable_by_key(|v| v.0);
                 let mut pages = Pages::new();
                 let mut all_evidence = None;
-                if !removals.is_empty() {
+                if !retired.is_empty() {
                     let checkpoint = evidence_index(root("evidence"), &observations, read)?;
                     all_evidence = checkpoint.root;
                     pages.extend(checkpoint.pages);
                     pages.extend(checkpoint.predecessor);
-                    observations.extend(
-                        removals.values().flat_map(|o| o.instances()).map(|c| (c.evidence, None)),
-                    );
+                    observations.extend(retired.into_iter().map(|id| (id, None)));
                     observations.sort_unstable_by_key(|v| v.0);
                 }
                 let evidence = evidence_index(root("evidence"), &observations, read)?;
@@ -406,7 +466,7 @@ impl Deployment<'_> {
             })?;
         let inventory = inventory.finish()?;
         let head = transport::canonical(
-            &json!({"stage":g.stage,"deployment":deployment+1,"revision":revision+1,"ownership_epoch":epoch+u64::from(delta.is_some()),"roots":{"resources":resources,"evidence":evidence,"ownership":ownership,"availability":null}}),
+            &json!({"stage":g.stage,"deployment":deployment+1,"revision":revision+1,"ownership_epoch":if removals.is_empty(){epoch.max(1)}else{epoch+1},"roots":{"resources":resources,"evidence":evidence,"ownership":ownership,"availability":null}}),
         )?;
         let checkpoint = transport::canonical(
             &json!({"store":g.store,"stage":g.stage,"operation":plan.operation(),"binding_generation":g.binding_generation,"membership_generation":g.membership_generation,"graph_generation":g.graph_generation,"ownership_epoch":epoch,"predecessor_head":self.batch.base.head,"dirty":roots.dirty,"capacity":reader.reservation,"plan_root":plan.root(),"journal_root":roots.journal_root,"resolution_root":roots.resolution_root,"obligations_root":null,"result":"success","availability":null,"affected":affected,"evidence_root":all_evidence}),
