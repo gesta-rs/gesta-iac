@@ -51,7 +51,7 @@ impl<'a> JournalReader<'a> {
         expected_root: Option<&str>,
         load: impl FnMut(DispatchId) -> Result<Snapshot, E>,
     ) -> Result<JournalGraph<'a>, E> {
-        self.open_present(entries, expected_root, |_| false, load)
+        self.open_present(entries, expected_root, |_| false, |_| false, load)
     }
 
     pub(crate) fn open_present<E: From<Error>>(
@@ -59,6 +59,7 @@ impl<'a> JournalReader<'a> {
         entries: &'a mut Vec<JournalEntry>,
         expected_root: Option<&str>,
         blocked: impl Fn(DispatchId) -> bool,
+        reduced: impl Fn(DispatchId) -> bool,
         mut load: impl FnMut(DispatchId) -> Result<Snapshot, E>,
     ) -> Result<JournalGraph<'a>, E> {
         entries.clear();
@@ -72,7 +73,7 @@ impl<'a> JournalReader<'a> {
             if entry.dispatch != id {
                 return Err(Error::JournalIdentity.into());
             }
-            let records = self.authenticate(&entry, &intent, &frame, false)?;
+            let records = self.authenticate(&entry, &intent, &frame, reduced(id))?;
             pending.insert(id, Pending { position: entries.len(), records, next: None });
             entries.push(entry);
         }

@@ -20,16 +20,20 @@ impl Resource for Queue {
 type Request<'a> = RecoveryRequest<'a, Queue, Value>;
 struct Account {
     sends: Rc<Cell<usize>>,
+    rediff: Rc<Cell<Option<gesta_iac::Diff>>>,
     live: std::cell::RefCell<BTreeMap<gesta_iac::identity::InstanceId, String>>,
 }
 impl Account {
     fn new(sends: Rc<Cell<usize>>) -> Self {
-        Self { sends, live: Default::default() }
+        Self { sends, live: Default::default(), rediff: Default::default() }
     }
 }
 impl Provider<Queue> for Account {
     const STABLE_ATTRS: &'static [&'static str] = &["route"];
     fn diff(&self, news: &Queue, olds: &Queue, _: Option<&Value>) -> gesta_iac::Diff {
+        if let Some(diff) = self.rediff.get() {
+            return diff;
+        }
         let delay = *news.delay.get().unwrap();
         if delay == *olds.delay.get().unwrap() {
             gesta_iac::Diff::Noop
@@ -394,6 +398,58 @@ fn deleting_a_replaced_resource_releases_its_old_copy_in_a_separate_revision() {
             }
         }
         assert_eq!(sends.get(), 5);
+    });
+}
+
+#[test]
+fn a_smaller_rediff_releases_the_copy_before_using_the_prior() {
+    use gesta_iac::{
+        Diff,
+        identity::OperationId,
+        registered::{Budget, Execution},
+    };
+    use pollster::FutureExt;
+    both(QUOTA, |a, b, g| {
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        let secret = Key::generate().unwrap();
+        let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+        let sends = Rc::new(Cell::new(0));
+        let account = Account::new(sends.clone());
+        let rediff = account.rediff.clone();
+        let providers = Providers::new().with_registered::<Queue>(account);
+        let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
+        let mut prior = None;
+        for (delay, diff, effects) in
+            [(1, None, 1), (11, Some(Diff::Noop), 1), (12, Some(Diff::Update), 2)]
+        {
+            rediff.set(None);
+            let mut stack = Stack::new(binding.address().clone());
+            stack.add("source", queue(delay));
+            let (plan, _) = a
+                .deployment_snapshot(&binding, &key)
+                .unwrap()
+                .plan(&stack, &providers, BTreeMap::new())
+                .unwrap();
+            let batch = plan.compile(&writer, OperationId::candidate().unwrap(), quote).unwrap();
+            let row = batch.bound().entries().next().unwrap();
+            let id = row.resource;
+            rediff.set(diff);
+            let run = batch
+                .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+                .unwrap();
+            let dirty = run.admit(&writer).unwrap();
+            assert_eq!(dirty.root.is_none(), diff == Some(Diff::Noop));
+            assert_eq!(run.admit(&Writer { registry: b, ..writer }).unwrap(), dirty);
+            let result = run.execute(&writer).block_on().unwrap();
+            assert!(matches!(result, Execution::Published(_)));
+            assert_eq!(run.execute(&writer).block_on().unwrap(), result);
+            let current = b.deployment_snapshot(&binding, &key).unwrap();
+            let owner = current.owner(id).unwrap();
+            assert_eq!(owner.instances().len(), 1);
+            assert_eq!(prior.get_or_insert(owner.instances()[0]), &owner.instances()[0]);
+            assert_eq!(sends.get(), effects);
+            assert_eq!(free(a, &g), QUOTA);
+        }
     });
 }
 

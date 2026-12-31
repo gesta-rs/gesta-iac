@@ -1,7 +1,7 @@
 use super::{Batch, Error, Writer};
 use crate::{
     capacity::{Bounds, Dirty, Error as Limit, OPENING_BYTES, Open, Receipt, Reservation, Step},
-    dispatch::{Existing, dirty_root, field},
+    dispatch::{Existing, ReleaseState, ResolutionMode, dirty_root, field},
     identity::{CapacityId, DispatchId, OperationId},
     record::{MAX_FRAME, transport},
     registry::{self, Action},
@@ -24,6 +24,7 @@ pub struct Deployment<'a> {
     bounds: Bounds,
     reservation: Reservation,
     pending: BTreeMap<DispatchId, Vec<u8>>,
+    pub(super) reductions: BTreeMap<DispatchId, ResolutionMode>,
 }
 
 fn add(total: &mut u64, amount: u64) -> Result<(), Error> {
@@ -98,11 +99,56 @@ impl<'a> Batch<'a> {
         let head = transport::parse(self.basis.head())?;
         let predecessor = transport::counter(head.get("revision").ok_or(Error::Inventory)?)?;
         let mut pending = BTreeMap::new();
+        let mut reductions = BTreeMap::new();
         for &id in self.approvals.order() {
-            if plan.dispatch(id).ok_or(Error::Inventory)?.action() == "retain" {
+            let step = plan.dispatch(id).ok_or(Error::Inventory)?;
+            if step.action() == "retain" {
                 continue;
             }
             let intent = self.approvals.intent(id).ok_or(Error::Inventory)?;
+            if step.action() == "replace_create_first" {
+                let approval = plan.open_intent(binding, w.key, id, intent)?;
+                let data = approval.payload()?;
+                let prior = field(data, "prior")?.map()?;
+                let desired = field(data, "proposal")?.map()?;
+                let decode = |v: &crate::record::Value| {
+                    serde_json::from_slice(v.bytes()?).map_err(|_| Error::Inventory)
+                };
+                let provider = self
+                    .providers
+                    .registered(field(data, "type")?.text()?)
+                    .ok_or(Error::Inventory)?;
+                let diff = provider
+                    .diff(
+                        &decode(field(desired, "props")?)?,
+                        &decode(field(prior, "props")?)?,
+                        Some(&decode(field(prior, "attrs")?)?),
+                    )
+                    .map_err(Error::Invalid)?;
+                match diff {
+                    crate::Diff::Replace { delete_first: true } => {
+                        return Err(crate::dispatch::Error::ReplacementOrder.into());
+                    }
+                    crate::Diff::Replace { delete_first: false } => {}
+                    crate::Diff::Noop => {
+                        reductions.insert(id, ResolutionMode::Satisfied);
+                        continue;
+                    }
+                    crate::Diff::Update => {
+                        let evidence = self.evidence(id).ok_or(Error::Inventory)?;
+                        let frame = self
+                            .basis
+                            .prior(step.resource, evidence, |prior| {
+                                Existing { binding, key: w.key, plan, dispatch: id, intent, prior }
+                                    .pending_update(predecessor, reservation)
+                            })
+                            .ok_or(Error::Inventory)??;
+                        reductions.insert(id, ResolutionMode::Reduced);
+                        pending.insert(id, frame);
+                        continue;
+                    }
+                }
+            }
             pending.insert(id, plan.pending(binding, w.key, id, intent, predecessor, reservation)?);
         }
         let opening = Open {
@@ -112,7 +158,7 @@ impl<'a> Batch<'a> {
             opening_bytes: OPENING_BYTES,
             required: vec!["core.3".into(), "operation.1".into()],
         };
-        Ok(Deployment { batch: self, opening, request, bounds, reservation, pending })
+        Ok(Deployment { batch: self, opening, request, bounds, reservation, pending, reductions })
     }
 }
 impl<'a> Deployment<'a> {
@@ -134,7 +180,8 @@ impl<'a> Deployment<'a> {
 
     /// Charge both stores, freeze and admit the plan, then reserve declarations and bind
     /// existing copies. Mark all affected ids dirty before issuing any pending journal.
-    /// No step here invokes a provider or grants permission to replay an admitted call.
+    /// Recheck reductions with the provider's pure diff before releasing any unused
+    /// reservation. Admission never sends a provider request.
     pub fn admit(&self, w: &Writer<'_>) -> Result<Dirty, Error> {
         self.batch.check(w)?;
         let registry = w.registry;
@@ -166,7 +213,10 @@ impl<'a> Deployment<'a> {
         let mut calls = approvals.order().iter().copied();
         while let Some(id) = calls.next() {
             let step = plan.dispatch(id).ok_or(Error::Inventory)?;
-            members.insert(step.resource);
+            let mode = self.reductions.get(&id).copied();
+            if mode != Some(ResolutionMode::Satisfied) {
+                members.insert(step.resource);
+            }
             if step.action() == "create" {
                 continue;
             }
@@ -198,7 +248,38 @@ impl<'a> Deployment<'a> {
                                 })
                             })
                             .transpose()?;
-                        registry.reserve_replacement(g, &first, successor.as_ref(), clock)?;
+                        if let Some(mode) = mode {
+                            let mut release = if let Some(saved) =
+                                registry.saved_release(g, plan, id, mode, clock)?
+                            {
+                                saved
+                            } else {
+                                registry.reserve_replacement(g, &first, None, clock)?;
+                                let proposed = first.reduction(mode)?;
+                                let provider = self
+                                    .batch
+                                    .providers
+                                    .registered(field(&proposed, "type")?.text()?)
+                                    .ok_or(Error::Inventory)?;
+                                let roots = registry.dispatch_roots(g, plan, clock)?;
+                                provider.resolve(
+                                    registry,
+                                    g,
+                                    &first,
+                                    &proposed,
+                                    roots.resolution_root.as_deref(),
+                                    clock,
+                                )?
+                            };
+                            if release.state == ReleaseState::Pending {
+                                release = registry.release_instance(g, plan, &release, clock)?;
+                            }
+                            if release.state == ReleaseState::RegistryReleased {
+                                registry.confirm_instance_release(g, plan, &release, clock)?;
+                            }
+                        } else {
+                            registry.reserve_replacement(g, &first, successor.as_ref(), clock)?;
+                        }
                     } else {
                         registry.bind_existing(g, &first, clock)?;
                     }

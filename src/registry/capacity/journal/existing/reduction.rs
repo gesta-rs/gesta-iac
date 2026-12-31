@@ -86,6 +86,28 @@ impl Journal {
 }
 
 impl Registry {
+    pub(crate) fn saved_release(
+        &self,
+        g: &Grant,
+        plan: &FrozenPlan,
+        id: DispatchId,
+        mode: ResolutionMode,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Option<InstanceRelease>, Error> {
+        self.read(|s| {
+            s.check_writer(g, clock())?;
+            let w = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?.checked(g, plan)?;
+            let Some(row) = w.journal.reductions.get(&id) else { return Ok(None) };
+            if !matches!(
+                (mode, row.resolution.mode.as_str()),
+                (ResolutionMode::Satisfied, "satisfied") | (ResolutionMode::Reduced, "reduced")
+            ) {
+                return Err(Denied::DispatchConflict.into());
+            }
+            Ok(Some(row.release.clone()))
+        })
+    }
+
     /// Re-diff an unstarted create-first replacement against its authenticated
     /// prior copy. Record the smaller action and pending release in one CAS.
     /// The provider never receives a mutation request here.

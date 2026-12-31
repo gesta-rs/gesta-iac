@@ -18,6 +18,7 @@ pub enum Outcome {
     Deleted,
     DeletedPrior,
     Retained,
+    Satisfied,
     Failed,
     Unknown,
     NotAppliedFinal,
@@ -101,8 +102,21 @@ impl Writer<'_> {
         };
         let c =
             Existing { binding, key: self.key, plan, intent: &saved.intent, dispatch: id, prior };
+        let reduced;
+        let proposed = if start.is_some()
+            && field(p, "action")?.text()? == "replace_create_first"
+            && self
+                .registry
+                .saved_release(self.grant, plan, id, dispatch::ResolutionMode::Reduced, self.clock)?
+                .is_some()
+        {
+            reduced = c.reduction(dispatch::ResolutionMode::Reduced)?;
+            &reduced
+        } else {
+            p
+        };
         Ok(match start {
-            Some(generation) => driver.existing(&c, p, generation).await?,
+            Some(generation) => driver.existing(&c, proposed, generation).await?,
             None => driver.recover_existing(&c).await?,
         }
         .into())
@@ -170,7 +184,8 @@ impl Deployment<'_> {
                     Outcome::Observed
                     | Outcome::Deleted
                     | Outcome::DeletedPrior
-                    | Outcome::Retained => {}
+                    | Outcome::Retained
+                    | Outcome::Satisfied => {}
                     Outcome::Failed | Outcome::Unknown | Outcome::NotAppliedFinal => {
                         unsettled.insert(dispatch, outcome);
                         if outcome != Outcome::Failed {
@@ -228,6 +243,16 @@ impl Deployment<'_> {
                 })
                 .ok_or(Error::Inventory)??;
             return Ok(Outcome::Retained);
+        }
+        if self.reductions.get(&id) == Some(&dispatch::ResolutionMode::Satisfied) {
+            let release = w
+                .registry
+                .saved_release(w.grant, plan, id, dispatch::ResolutionMode::Satisfied, w.clock)?
+                .ok_or(Error::Inventory)?;
+            if release.state != dispatch::ReleaseState::Confirmed {
+                return Err(dispatch::Error::Blocked.into());
+            }
+            return Ok(Outcome::Satisfied);
         }
         let frame = self.pending(id).ok_or(Error::Inventory)?;
         let load = || w.registry.read_dispatch(w.grant, plan, id, w.clock);

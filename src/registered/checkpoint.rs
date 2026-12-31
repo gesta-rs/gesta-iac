@@ -37,7 +37,7 @@ fn existing<'a>(
 struct Survivor<'a> {
     before: Option<&'a Owner>,
     owner: Owner,
-    resource: Vec<u8>,
+    resource: std::borrow::Cow<'a, [u8]>,
     physical: String,
     evidence: std::borrow::Cow<'a, [u8]>,
     evidence_id: EvidenceId,
@@ -98,7 +98,7 @@ impl<'a> Survivor<'a> {
         Ok(Self {
             owner,
             before: Some(before),
-            resource,
+            resource: resource.into(),
             physical: observation.physical,
             evidence: std::borrow::Cow::Borrowed(observation.evidence),
             evidence_id: current.evidence,
@@ -236,7 +236,7 @@ impl<'a> Survivor<'a> {
             before,
             owner,
             physical,
-            resource,
+            resource: resource.into(),
             evidence,
             evidence_id,
             dispatch: entry.dispatch,
@@ -438,10 +438,12 @@ impl Deployment<'_> {
             &mut entries,
             roots.journal_root.as_deref(),
             |id| {
-                plan.dispatch(id).is_some_and(|step| {
-                    outstanding.get(&step.resource).is_some_and(|o| o.dispatch.is_none())
-                })
+                self.reductions.get(&id) == Some(&crate::dispatch::ResolutionMode::Satisfied)
+                    || plan.dispatch(id).is_some_and(|step| {
+                        outstanding.get(&step.resource).is_some_and(|o| o.dispatch.is_none())
+                    })
             },
+            |id| self.reductions.get(&id) == Some(&crate::dispatch::ResolutionMode::Reduced),
             |id| w.registry.read_dispatch(g, plan, id, w.clock),
         )?;
         let bound: BTreeMap<_, _> = self.batch.bound.entries().map(|d| (d.resource, d)).collect();
@@ -454,10 +456,34 @@ impl Deployment<'_> {
         let mut retired = Vec::new();
         for dispatch in plan.dispatch_ids() {
             let step = plan.dispatch(dispatch).ok_or(Error::Inventory)?;
+            let id = step.resource;
+            if self.reductions.get(&dispatch) == Some(&crate::dispatch::ResolutionMode::Satisfied) {
+                let before = self.batch.owners.get(&id).ok_or(Error::Inventory)?;
+                let [current] = before.instances() else { return Err(Error::Inventory) };
+                let observation = existing(&self.batch, w.key, id, current)?;
+                let (frame, _) =
+                    self.batch.basis.frames(id, current.evidence).ok_or(Error::Inventory)?;
+                survivors.insert(
+                    id,
+                    Survivor {
+                        before: Some(before),
+                        owner: before.clone(),
+                        resource: frame.into(),
+                        physical: observation.physical,
+                        evidence: observation.evidence.into(),
+                        evidence_id: current.evidence,
+                        dispatch,
+                        journal: None,
+                        deletion: None,
+                        old: Vec::new(),
+                        cleanup: None,
+                    },
+                );
+                continue;
+            }
             if step.action() != "retain" {
                 continue;
             }
-            let id = step.resource;
             let owner = self.batch.owners.get(&id).ok_or(Error::Inventory)?;
             let target = self.batch.evidence(dispatch).ok_or(Error::Inventory)?;
             if let [current] = owner.instances()
@@ -613,7 +639,7 @@ impl Deployment<'_> {
             w.registry.with_predecessor(g, plan, w.clock, |read| {
                 let rows: Vec<_> = generations
                     .keys()
-                    .map(|&id| (id, survivors.get(&id).map(|c| c.resource.as_slice())))
+                    .map(|&id| (id, survivors.get(&id).map(|c| c.resource.as_ref())))
                     .collect();
                 let resources = ResourceIndexPlan::build(root("resources"), &rows, read)?;
                 let owners: Vec<_> = generations

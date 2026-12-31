@@ -14,6 +14,15 @@ type Dispatch<'a, T> = LocalBoxFuture<'a, Result<T, Error>>;
 /// The same provider used for planning, with the resource type retained for registry calls.
 pub(crate) trait Registered: Erased {
     fn scope(&self) -> &[u8];
+    fn resolve(
+        &self,
+        registry: &Registry,
+        grant: &Grant,
+        c: &Existing<'_>,
+        proposed: &Map,
+        root: Option<&str>,
+        clock: &dyn Fn() -> u64,
+    ) -> Result<crate::dispatch::InstanceRelease, Error>;
 
     /// Decode the settled copy's props and the original prior attrs for a read-only probe.
     fn observe_copy<'a>(
@@ -72,6 +81,17 @@ pub(crate) trait Registered: Erased {
 }
 
 impl<R: Resource, P: ExistingProvider<R>> Registered for Typed<R, P> {
+    fn resolve(
+        &self,
+        registry: &Registry,
+        grant: &Grant,
+        c: &Existing<'_>,
+        proposed: &Map,
+        root: Option<&str>,
+        clock: &dyn Fn() -> u64,
+    ) -> Result<crate::dispatch::InstanceRelease, Error> {
+        registry.resolve_dispatch::<R>(grant, c, &self.provider, proposed, root, clock)
+    }
     fn scope(&self) -> &[u8] {
         self.provider.scope()
     }
