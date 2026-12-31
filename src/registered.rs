@@ -13,7 +13,7 @@ mod observe;
 mod previous;
 mod resolution;
 mod run;
-pub use run::Outcome;
+pub use run::{Execution, Outcome};
 
 use crate::{
     Action, DeclarationMatch, Detail, Preflight, Providers, Reference, Removal, Stack,

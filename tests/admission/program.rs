@@ -289,6 +289,36 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
             assert_eq!(free(a, &active), QUOTA);
         }
         assert_eq!(sends.get(), 9);
+        use gesta_iac::registered::Execution;
+        let fresh = gesta_iac::identity::OperationId::candidate().unwrap();
+        assert!(matches!(
+            preview.compile(&writer, fresh, quote),
+            Err(gesta_iac::registered::Error::Stale)
+        ));
+        let (recreate, _) = a
+            .deployment_snapshot(&binding, &key)
+            .unwrap()
+            .plan(&stack, &providers, BTreeMap::new())
+            .unwrap();
+        let prepare = || {
+            recreate
+                .compile(&writer, fresh, quote)
+                .unwrap()
+                .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+                .unwrap()
+        };
+        let first = prepare();
+        let collision = prepare();
+        let replacement = &first.batch().declarations()[0];
+        assert_ne!(replacement.resource(), id);
+        assert_ne!(replacement.instance(), Some(owner.instances()[0].id));
+        let result = first.execute(&writer).block_on().unwrap();
+        assert!(matches!(result, Execution::Published(_)));
+        let other = Writer { registry: b, ..writer };
+        assert_eq!(first.execute(&other).block_on().unwrap(), result);
+        assert!(collision.execute(&other).block_on().is_err());
+        assert_eq!(sends.get(), 10);
+        assert_eq!(free(a, &active), QUOTA);
     });
 }
 
@@ -317,8 +347,13 @@ fn a_successor_needs_no_program_to_settle_a_lost_create_reply() {
                 .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
                 .unwrap();
             let id = deployment.batch().approvals().order()[0];
-            deployment.admit(&writer).unwrap();
-            assert_eq!(deployment.dispatch(&writer, id).block_on().unwrap(), Outcome::Unknown);
+            assert_eq!(
+                deployment.execute(&writer).block_on().unwrap(),
+                gesta_iac::registered::Execution::Stopped {
+                    dispatch: id,
+                    outcome: Outcome::Unknown
+                }
+            );
             id
         };
         let later = || g.expires_ms;

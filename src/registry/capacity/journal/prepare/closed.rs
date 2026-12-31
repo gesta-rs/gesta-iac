@@ -470,6 +470,32 @@ impl Ledger {
 }
 
 impl Registry {
+    pub(crate) fn checkpoint_accepted(
+        &self,
+        g: &Grant,
+        operation: OperationId,
+        capacity: CapacityId,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<bool, Error> {
+        self.read(|s| {
+            s.check_writer(g, clock())?;
+            g.authorize(crate::registry::Action::Observe, operation, None, None)?;
+            let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+            if let Some(receipt) =
+                book.published.get(&g.stage).and_then(|p| p.completed.get(&operation))
+            {
+                return if receipt.capacity == capacity {
+                    Ok(true)
+                } else {
+                    Err(Error::RequestConflict)
+                };
+            }
+            let Some(work) = book.operations.get(&g.stage) else { return Ok(false) };
+            work.check(g, operation, capacity)?;
+            Ok(work.journal.prepared())
+        })
+    }
+
     /// Finish an accepted checkpoint, promote a recovering writer and release both
     /// charges. Replay after release returns the terminal receipt without applying again.
     /// The returned grant still holds the writer lease.

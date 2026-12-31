@@ -107,7 +107,38 @@ impl Writer<'_> {
         .into())
     }
 }
+/// A provider outcome that still needs recovery is not a successful deployment.
+/// Only the terminal receipt proves publication and release of the operation charges.
+#[derive(Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Execution {
+    Published(super::Json),
+    Stopped { dispatch: DispatchId, outcome: Outcome },
+}
 impl Deployment<'_> {
+    /// Run the approved batch under an active writer. Retry this same deployment after
+    /// an interrupted call. Once the checkpoint is durable, resume only publication.
+    /// The caller still holds the lease and must release it.
+    pub async fn execute(&self, w: &Writer<'_>) -> Result<Execution, Error> {
+        self.batch.check(w)?;
+        let operation = self.batch.approvals.plan().operation();
+        if !w.registry.checkpoint_accepted(w.grant, operation, self.reservation().id, w.clock)? {
+            self.admit(w)?;
+            for &dispatch in self.batch.approvals.order() {
+                let outcome = self.dispatch(w, dispatch).await?;
+                match outcome {
+                    Outcome::Observed | Outcome::Deleted | Outcome::DeletedPrior => {}
+                    Outcome::Unknown | Outcome::Failed | Outcome::NotAppliedFinal => {
+                        return Ok(Execution::Stopped { dispatch, outcome });
+                    }
+                }
+            }
+            self.checkpoint(w).await?.stage(w)?;
+        }
+        let (_, receipt) = w.registry.finish_deployment(w.grant, operation, w.clock)?;
+        Ok(Execution::Published(receipt))
+    }
+
     /// Run one frozen dispatch. Re-entering after admission is observation only, including
     /// if the first call's response was lost. A pending, unadmitted frame can still start.
     pub async fn dispatch(&self, w: &Writer<'_>, id: DispatchId) -> Result<Outcome, Error> {
