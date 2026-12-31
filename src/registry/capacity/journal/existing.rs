@@ -513,6 +513,55 @@ impl Registry {
         if negative {
             return Ok(Outcome::NotAppliedFinal);
         }
+        let clock = &clock;
+        if start.is_none() {
+            self.check_writer(g, clock)?;
+        }
+        let authorize = start.map(|(proposed, generation)| {
+            (proposed, reduced, async move {
+                self.update(false, |s| {
+                    s.check_writer(g, clock())?;
+                    bound(s, g, c)?.journal.covers(entry.resource, generation)?;
+                    let slot = edit(s, g)?
+                        .journal
+                        .slots
+                        .get_mut(&c.dispatch)
+                        .ok_or(Denied::MissingObject)?;
+                    if slot.entry != *entry || slot.attempt != 0 || entry.outcome != "pending" {
+                        return Err(Denied::DispatchConflict.into());
+                    }
+                    slot.admitted_by = Some(g.writer_generation);
+                    slot.attempt = 1;
+                    s.writer_changed = true;
+                    Ok(())
+                })
+            })
+        });
+        let (frame, negative) =
+            journal.call_existing::<R>(provider, g, &resource, limit, authorize).await?;
+        self.finish_existing(g, c, &journal, frame, negative, clock)
+    }
+}
+
+impl dispatch::VerifiedJournal<'_> {
+    pub(crate) async fn call_existing<R: Resource>(
+        &self,
+        provider: &impl ExistingProvider<R>,
+        g: &Grant,
+        resource: &crate::record::Record,
+        limit: usize,
+        start: Option<(&Map, bool, impl Future<Output = Result<(), Error>>)>,
+    ) -> Result<(Option<Vec<u8>>, bool), Error> {
+        let journal = self;
+        let entry = self.entry();
+        let target = self.correlation()?;
+        let p = self.approval().payload().map_err(Denied::from)?;
+        if field(p, "type")?.text().map_err(Denied::from)? != R::TYPE {
+            return Err(Denied::IntentMismatch.into());
+        }
+        if target.scope != provider.scope() {
+            return Err(Denied::ScopeChanged.into());
+        }
         let prior = field(p, "prior")?.map().map_err(Denied::from)?;
         let old: R = decode(prior, "props")?;
         let attrs: R::Attrs = decode(prior, "attrs")?;
@@ -526,7 +575,7 @@ impl Registry {
             stage: g.stage,
             operation: entry.operation,
             resource: entry.resource,
-            dispatch: c.dispatch,
+            dispatch: entry.dispatch,
             attempt: 1,
             intent: target.intent,
             action: target.action,
@@ -540,7 +589,7 @@ impl Registry {
             },
             prior: Some(&attrs),
         };
-        let address = c.binding.address();
+        let address = self.binding().address();
         let resource = resource.payload().map_err(Denied::from)?;
         let cx = Cx {
             address: address.clone(),
@@ -551,7 +600,7 @@ impl Registry {
             adopt: Adopt::No,
         };
         let evidence = request.correlation();
-        let result = if let Some((proposed, generation)) = start {
+        let result = if let Some((proposed, reduced, authorize)) = start {
             if g.mode != Mode::Active && target.action != "create_replacement" {
                 return Err(Error::RecoveryOnly);
             }
@@ -630,19 +679,10 @@ impl Registry {
             if provider.scope() != target.scope {
                 return Err(Denied::ScopeChanged.into());
             }
-            self.update(false, |s| {
-                s.check_writer(g, clock())?;
-                bound(s, g, c)?.journal.covers(entry.resource, generation)?;
-                let slot =
-                    edit(s, g)?.journal.slots.get_mut(&c.dispatch).ok_or(Denied::MissingObject)?;
-                if slot.entry != *entry || slot.attempt != 0 || entry.outcome != "pending" {
-                    return Err(Denied::DispatchConflict.into());
-                }
-                slot.admitted_by = Some(g.writer_generation);
-                slot.attempt = 1;
-                s.writer_changed = true;
-                Ok(())
-            })?;
+            authorize.await?;
+            if provider.scope() != target.scope {
+                return Err(Denied::ScopeChanged.into());
+            }
             if creating {
                 provider.create(&cx, &request).await.map(Recovery::Applied)
             } else if target.action == "update" {
@@ -651,7 +691,6 @@ impl Registry {
                 provider.delete_copy(&cx, &request).await.map(|()| Recovery::Deleted)
             }
         } else {
-            self.check_writer(g, &clock)?;
             provider.recover(&cx, request).await
         };
         if provider.scope() != target.scope {
@@ -667,7 +706,21 @@ impl Registry {
             Ok(Recovery::Inconclusive) | Err(_) => Recovery::Inconclusive,
         };
         let negative = matches!(proof, Recovery::NotAppliedFinal);
-        let frame = journal.settle(&evidence, proof)?;
+        Ok((journal.settle(&evidence, proof)?, negative))
+    }
+}
+
+impl Registry {
+    fn finish_existing(
+        &self,
+        g: &Grant,
+        c: &Existing<'_>,
+        journal: &dispatch::VerifiedJournal<'_>,
+        frame: Option<Vec<u8>>,
+        negative: bool,
+        clock: impl Fn() -> u64,
+    ) -> Result<Outcome, Error> {
+        let entry = journal.entry();
         let next = frame
             .map(|frame| -> Result<_, Denied> {
                 let index = JournalIndex::new(

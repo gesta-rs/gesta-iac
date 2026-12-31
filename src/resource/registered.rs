@@ -14,6 +14,14 @@ type Dispatch<'a, T> = LocalBoxFuture<'a, Result<T, Error>>;
 /// The same provider used for planning, with the resource type retained for registry calls.
 pub(crate) trait Registered: Erased {
     fn scope(&self) -> &[u8];
+    fn remote_existing<'a>(
+        &'a self,
+        journal: &'a crate::dispatch::VerifiedJournal<'_>,
+        grant: &'a Grant,
+        resource: &'a crate::record::Record,
+        limit: usize,
+        permit: Option<LocalBoxFuture<'a, bool>>,
+    ) -> Dispatch<'a, Option<Vec<u8>>>;
     fn remote_create<'a>(
         &'a self,
         journal: &'a crate::dispatch::VerifiedJournal<'_>,
@@ -84,6 +92,26 @@ pub(crate) trait Registered: Erased {
 }
 
 impl<R: Resource, P: ExistingProvider<R>> Registered for Typed<R, P> {
+    fn remote_existing<'a>(
+        &'a self,
+        journal: &'a crate::dispatch::VerifiedJournal<'_>,
+        grant: &'a Grant,
+        resource: &'a crate::record::Record,
+        limit: usize,
+        permit: Option<LocalBoxFuture<'a, bool>>,
+    ) -> Dispatch<'a, Option<Vec<u8>>> {
+        Box::pin(async move {
+            let approved = journal.approval().payload().map_err(Denied::from)?;
+            let send = permit.map(|permit| {
+                (approved, false, async move {
+                    if permit.await { Ok(()) } else { Err(Denied::StaleJournal.into()) }
+                })
+            });
+            let (frame, _) =
+                journal.call_existing::<R>(&self.provider, grant, resource, limit, send).await?;
+            Ok(frame)
+        })
+    }
     fn remote_create<'a>(
         &'a self,
         journal: &'a crate::dispatch::VerifiedJournal<'_>,

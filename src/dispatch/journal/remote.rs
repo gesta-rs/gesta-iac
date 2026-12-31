@@ -17,6 +17,49 @@ pub struct Settlement {
 }
 
 impl VerifiedJournal<'_> {
+    pub(crate) fn binding(&self) -> &crate::StageBinding {
+        self.reader.binding
+    }
+
+    /// Verify a previously published copy against the pinned resource, ownership
+    /// and evidence indexes. A missing permit only observes the current attempt.
+    pub async fn dispatch_existing(
+        &self,
+        batch: &crate::registered::Batch<'_>,
+        grant: &registry::Grant,
+        permit: Option<LocalBoxFuture<'_, bool>>,
+    ) -> Result<Settlement, registry::Error> {
+        let entry = self.entry;
+        let id = entry.dispatch;
+        let binding = self.binding();
+        if grant.store != binding.store()
+            || grant.stage != entry.stage
+            || grant.binding_generation != binding.generation()
+            || batch.approvals().plan().root() != self.reader.plan.root()
+            || batch.approvals().plan().operation() != entry.operation
+        {
+            return Err(registry::Error::StaleBinding);
+        }
+        if entry.outcome != "pending" && (permit.is_some() || entry.outcome != "unknown") {
+            return Err(Error::InvalidTransition.into());
+        }
+        let approved = self.approval.payload().map_err(Error::from)?;
+        let evidence = batch.evidence(id).ok_or(Error::MissingObject)?;
+        let (revision, resource) = batch
+            .basis()
+            .prior(entry.resource, evidence, |proof| {
+                proof.verify(self.reader.key, batch.predecessor(), approved)
+            })
+            .ok_or(Error::MissingObject)??;
+        if revision != entry.predecessor {
+            return Err(Error::StaleJournal.into());
+        }
+        let token = field(approved, "type")?.text().map_err(Error::from)?;
+        let provider = batch.providers().registered(token).ok_or(Error::IntentMismatch)?;
+        let frame = provider.remote_existing(self, grant, &resource, self.limit, permit).await?;
+        Ok(self.settlement(frame)?)
+    }
+
     /// Run preflight against the authenticated destination, then await the store's
     /// one-shot pending CAS. `authorize` must return true only on a fresh insert,
     /// never on replay of a successful receipt. An ambiguous answer requires recovery.
@@ -129,7 +172,10 @@ impl VerifiedJournal<'_> {
                 Recovery::Inconclusive
             }
         };
-        let frame = self.settle(&evidence, proof)?;
+        self.settlement(self.settle(&evidence, proof)?)
+    }
+    fn settlement(&self, frame: Option<Vec<u8>>) -> Result<Settlement, Error> {
+        let entry = self.entry;
         let outcome = if let Some(bytes) = &frame {
             let record = self
                 .reader
