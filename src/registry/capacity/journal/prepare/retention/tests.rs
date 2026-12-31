@@ -81,6 +81,24 @@ fn cleanup_crash_preserves_the_shared_branch_and_its_payload() {
     assert!(objects.keys().next().is_none() && r.nodes.is_empty());
 }
 #[test]
+fn retired_objects_stay_charged_until_the_last_edge_is_released() {
+    let stage = "00000000000000000000000000000005".parse().unwrap();
+    let mut p = Published::initial(stage).unwrap();
+    let input = &case(fixture!("publication.jsonl"), "shared-version")["input"];
+    let parents = input["parents"].as_array().unwrap();
+    let heads = parents.iter().map(|id| json!({"roots":{"resources":id}}));
+    for head in heads {
+        publish(&mut p.retention, &mut p.objects, &head);
+        p.retention.retire(hash(&head).unwrap(), head);
+    }
+    let objects: u64 =
+        p.objects.keys().map(|id| p.objects.read(id).unwrap().len() as u64 + 512).sum();
+    assert_eq!(p.retained_bytes().unwrap(), objects + 512 * parents.len() as u64);
+    drain(&mut p.retention, &mut p.objects, stage);
+    assert_eq!(p.retained_bytes().unwrap(), 0);
+}
+
+#[test]
 fn distinct_leaves_release_the_same_version_only_once_each() {
     let input = &case(fixture!("publication.jsonl"), "shared-version")["input"];
     let id = input["version"].as_str().unwrap();

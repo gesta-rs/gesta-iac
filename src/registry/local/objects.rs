@@ -34,6 +34,38 @@ impl Objects {
     pub(in crate::registry) fn keys(&self) -> impl Iterator<Item = &String> {
         self.edges.keys()
     }
+    // Count the committed catalog, not just the objects reachable from today's head.
+    // A missing object must not turn into a credit on reopen.
+    pub(in crate::registry) fn payload_bytes(&self, expected: usize) -> Result<u64, Error> {
+        if self.edges.len() != expected {
+            return Err(Error::Recovery);
+        }
+        let Some(dir) = &self.directory else {
+            if self.inline.len() != expected {
+                return Err(Error::Recovery);
+            }
+            // Unpadded base64url has exactly six bits per character before truncation.
+            return Ok(self.inline.values().map(|s| s.len() as u64 * 6 / 8).sum());
+        };
+        if expected == 0 {
+            return Ok(0);
+        }
+        if !private_dir(dir)? {
+            return Err(Error::Recovery);
+        }
+        self.edges.keys().try_fold(0u64, |total, id| {
+            let path = dir.join(id);
+            require_file(&path)?;
+            let len = File::open(path)
+                .and_then(|file| file.metadata())
+                .map_err(|_| Error::Recovery)?
+                .len();
+            if len == 0 || len > MAX_FRAME as u64 {
+                return Err(Error::Recovery);
+            }
+            total.checked_add(len).ok_or(Error::Recovery)
+        })
+    }
     pub(in crate::registry) fn edges(&self, id: &str) -> &[(String, bool)] {
         self.edges.get(id).map_or(&[], Vec::as_slice)
     }

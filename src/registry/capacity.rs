@@ -591,7 +591,7 @@ impl Registry {
             if let Some(result) = book.replay_release(g, operation, id, &step) {
                 return result;
             }
-            let free = book.free(g.stage)?;
+            let mut free = book.free(g.stage)?;
             let w = book.operations.get(&g.stage).ok_or(Refusal::MissingCharge)?;
             w.check(g, operation, id)?;
             if w.journal.prepared() {
@@ -623,6 +623,16 @@ impl Registry {
                 && (s.pending.contains_key(&g.stage) || w.journal.is_dirty())
             {
                 return Err(Error::Reserved);
+            }
+            // Refunding work credits does not reclaim immutable data. Leave room
+            // for this entire operation until its output joins the retained set.
+            if matches!(step, Step::Begin { .. })
+                && w.debit.is_none()
+                && !w.closing()
+                && let Some(published) = book.published.get(&g.stage)
+            {
+                let allowance = book.quota.stage.saturating_mul(4);
+                free.stage = free.stage.min(allowance.saturating_sub(published.retained_bytes()?));
             }
             let w = book.operations.get_mut(&g.stage).ok_or(Error::Recovery)?;
             let (receipt, changed) = w.advance(g, step, book.costs, free)?;

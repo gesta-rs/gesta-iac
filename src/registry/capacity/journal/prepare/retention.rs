@@ -131,6 +131,18 @@ impl Additions {
     }
 }
 
+impl Published {
+    pub(in crate::registry::capacity) fn retained_bytes(&self) -> Result<u64, Error> {
+        // Allow one row per immutable object for its digest and reference bookkeeping.
+        // A historical head can enqueue up to four edges when its last pin expires.
+        const ROW: u64 = 512;
+        let r = &self.retention;
+        let rows = r.nodes.len() as u64 + r.queue.len() as u64 + 4 * r.historical.len() as u64;
+        let bytes = self.objects.payload_bytes(r.nodes.len())?;
+        Ok(bytes.saturating_add(rows.saturating_mul(ROW)))
+    }
+}
+
 impl Retention {
     pub(super) fn accept(&mut self, readers: BTreeMap<PinId, ReadPin>) {
         self.pins.extend(readers);
