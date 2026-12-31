@@ -18,10 +18,38 @@ impl FrozenPlan {
         reservation: Reservation,
     ) -> Result<Vec<u8>, Error> {
         let approval = self.open_intent(binding, key, dispatch, intent)?;
-        let approved = approval.payload()?;
-        let step = self.dispatch(dispatch).ok_or(Error::MissingObject)?;
+        let reader = super::JournalReader { plan: self, binding, key, predecessor, reservation };
+        reader.seal_pending(dispatch, approval.payload()?)
+    }
+}
+
+impl super::Existing<'_> {
+    /// Seal an in-place update using only the approved props and predecessor
+    /// lookup. Admission still requires the confirmed release of the proposed copy.
+    pub fn pending_update(
+        &self,
+        predecessor: u64,
+        reservation: Reservation,
+    ) -> Result<Vec<u8>, Error> {
+        let proposed = self.reduction(super::ResolutionMode::Reduced)?;
+        super::JournalReader {
+            plan: self.plan,
+            binding: self.binding,
+            key: self.key,
+            predecessor,
+            reservation,
+        }
+        .seal_pending(self.dispatch, &proposed)
+    }
+}
+
+impl super::JournalReader<'_> {
+    fn seal_pending(&self, dispatch: DispatchId, approved: &Map) -> Result<Vec<u8>, Error> {
+        let predecessor = self.predecessor;
+        let reservation = self.reservation;
+        let step = self.plan.dispatch(dispatch).ok_or(Error::MissingObject)?;
         // A delete-first creation keeps the prior as history, not as a cleanup debt.
-        let (target, owes_prior) = match step.action() {
+        let (target, owes_prior) = match field(approved, "action")?.text()? {
             "delete" | "cleanup" | "replace_delete_first" => ("prior", true),
             "replace_create_first" => ("proposal", true),
             "create" | "update" | "create_replacement" => ("proposal", false),
@@ -53,9 +81,14 @@ impl FrozenPlan {
             payload.insert(name.into(), field(approved, name)?.clone());
         }
         let journal = Record::new("journal", payload, Map::new(), true)?;
-        let index =
-            JournalIndex::new(self.stage(), self.operation(), step.resource, dispatch, predecessor);
-        let frame = key.seal(&journal, &Slot::new("journal", step.resource, Some(&index))?)?;
+        let index = JournalIndex::new(
+            self.plan.stage(),
+            self.plan.operation(),
+            step.resource,
+            dispatch,
+            predecessor,
+        );
+        let frame = self.key.seal(&journal, &Slot::new("journal", step.resource, Some(&index))?)?;
         if frame.len() as u64 > field(bounds, "outcome_bytes")?.uint()? {
             return Err(Error::Capacity);
         }

@@ -1,27 +1,8 @@
 use super::*;
 use gesta_iac::{
-    dispatch::{InstanceRelease, ReleaseState},
-    record::{Map, Value as Field},
+    dispatch::{InstanceRelease, ReleaseState, ResolutionMode},
+    record::Map,
 };
-
-fn proposal(approval: &Record, diff: Diff) -> Map {
-    let mut fields = approval.payload().unwrap().clone();
-    fields.insert("instance".into(), fields["prior_instance"].clone());
-    fields.insert("order".into(), Field::Null);
-    fields.insert("destroys".into(), Field::Array(vec![]));
-    if diff == Diff::Noop {
-        fields.insert("action".into(), Field::Text("noop".into()));
-        fields.insert("proposal".into(), Field::Null);
-    } else {
-        fields.insert("action".into(), Field::Text("update".into()));
-        let mut update = fields["proposal"].map().unwrap().clone();
-        for key in ["instance", "lookup"] {
-            update.insert(key.into(), fields["prior"].map().unwrap()[key].clone());
-        }
-        fields.insert("proposal".into(), Field::Map(update));
-    }
-    fields
-}
 
 #[derive(Clone, Copy)]
 pub(super) enum Writer {
@@ -43,8 +24,10 @@ pub(super) fn check(
     let now = || 3000;
     let plan = c.plan;
     let approval = plan.open_intent(c.binding, c.key, c.dispatch, c.intent).unwrap();
-    let proposed = proposal(&approval, diff);
-    let other = proposal(&approval, if diff == Diff::Update { Diff::Noop } else { Diff::Update });
+    let reduced = c.reduction(ResolutionMode::Reduced).unwrap();
+    let satisfied = c.reduction(ResolutionMode::Satisfied).unwrap();
+    let (proposed, other) =
+        if diff == Diff::Update { (reduced, satisfied) } else { (satisfied, reduced) };
     let account = Account {
         approval,
         version: OBJECTS[plan.root().unwrap()]["entries"][0]["value"]["intent"]["version"]
@@ -169,6 +152,13 @@ fn update(
         Err(D::IntentMismatch.into())
     );
     let bytes = frame("reduce-update-pending");
+    let Step::Begin { reservation, .. } = reserve("reserve-capacity") else { panic!() };
+    let generated = c
+        .pending_update(
+            serde_json::from_slice::<Value>(c.prior.head).unwrap()["revision"].as_u64().unwrap(),
+            reservation,
+        )
+        .unwrap();
     let entry = a.record_existing(g, c, &bytes, generation, now).unwrap();
     assert_eq!(entry.version, ok("reduce-update-pending")["version"]);
     assert_eq!(b.record_existing(g, c, &bytes, generation, now), Ok(entry.clone()));
@@ -214,6 +204,10 @@ fn update(
         entry.predecessor,
     );
     let slot = Slot::new("journal", entry.resource, Some(&index)).unwrap();
+    assert!(
+        c.key.open(&generated, &slot).unwrap().payload().unwrap()
+            == c.key.open(&bytes, &slot).unwrap().payload().unwrap()
+    );
     let actual = c.key.open(&end.frame, &slot).unwrap();
     let expected = c.key.open(&frame("reduce-update-observed"), &slot).unwrap();
     assert!(actual.payload().unwrap() == expected.payload().unwrap());

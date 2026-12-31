@@ -8,6 +8,41 @@ pub enum ResolutionMode {
     Satisfied,
 }
 
+impl super::Existing<'_> {
+    /// Derive a smaller call from the frozen create-first replacement. This does
+    /// not release the reserved instance or authorize a provider call.
+    pub fn reduction(&self, mode: ResolutionMode) -> Result<Map, Error> {
+        let approval = self.plan.open_intent(self.binding, self.key, self.dispatch, self.intent)?;
+        let basis = approval.payload()?;
+        if super::field(basis, "action")?.text()? != "replace_create_first" {
+            return Err(Error::PlanCeiling);
+        }
+        let mut proposed = basis.clone();
+        let action = match mode {
+            ResolutionMode::Approved => return Err(Error::PlanCeiling),
+            ResolutionMode::Satisfied => {
+                proposed.insert("proposal".into(), Value::Null);
+                "noop"
+            }
+            ResolutionMode::Reduced => {
+                let prior = super::field(basis, "prior")?.map()?;
+                let Some(Value::Map(copy)) = proposed.get_mut("proposal") else {
+                    return Err(Error::IntentMismatch);
+                };
+                for key in ["instance", "lookup"] {
+                    copy.insert(key.into(), super::field(prior, key)?.clone());
+                }
+                "update"
+            }
+        };
+        proposed.insert("action".into(), Value::Text(action.into()));
+        proposed.insert("instance".into(), super::field(basis, "prior_instance")?.clone());
+        proposed.insert("order".into(), Value::Null);
+        proposed.insert("destroys".into(), Value::Array(Vec::new()));
+        Ok(proposed)
+    }
+}
+
 /// Check a provider re-diff against the opened `approved_intent` from the frozen plan.
 /// The caller must authenticate the slot and plan membership before using this decision.
 pub fn check_intent(approved: &Record, proposed: &Map) -> Result<ResolutionMode, Error> {
