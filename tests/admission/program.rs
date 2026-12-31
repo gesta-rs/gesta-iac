@@ -91,8 +91,10 @@ impl ExistingProvider<Queue> for Account {
         self.sends.set(self.sends.get() + 1);
         Ok(serde_json::json!({"delay":r.props.delay}))
     }
-    async fn delete_copy(&self, _: &Cx, _: &Request<'_>) -> Result<(), ProviderError> {
-        panic!("unexpected delete")
+    async fn delete_copy(&self, cx: &Cx, r: &Request<'_>) -> Result<(), ProviderError> {
+        assert_eq!(self.live.borrow_mut().remove(&r.instance).as_deref(), Some(cx.fqn()));
+        self.sends.set(self.sends.get() + 1);
+        Ok(())
     }
 }
 fn quote(d: Destination<'_>) -> Result<Quote, gesta_iac::registered::Error> {
@@ -223,6 +225,38 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
         let (next, _) = result.plan(&updated, &providers, BTreeMap::new()).unwrap();
         assert_eq!(next.steps()[0].action, gesta_iac::Action::Noop);
         assert_eq!(sends.get(), 2);
+        for remaining in [Some("new"), None] {
+            let mut desired = Stack::new(binding.address().clone());
+            if let Some(name) = remaining {
+                desired.add(name, Queue { delay: 4 });
+            }
+            let snapshot = a.deployment_snapshot(&binding, &key).unwrap();
+            let (plan, _) = snapshot.plan(&desired, &providers, BTreeMap::new()).unwrap();
+            let op = gesta_iac::identity::OperationId::candidate().unwrap();
+            let run = plan
+                .compile(&writer, op, quote)
+                .unwrap()
+                .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+                .unwrap();
+            run.admit(&writer).unwrap();
+            for &d in run.batch().approvals().order() {
+                let outcome = run.dispatch(&writer, d).block_on().unwrap();
+                assert!(matches!(
+                    outcome,
+                    gesta_iac::registered::Outcome::Observed
+                        | gesta_iac::registered::Outcome::Deleted
+                ));
+            }
+            run.checkpoint(&writer).block_on().unwrap().stage(&writer).unwrap();
+            b.finish_deployment(&active, op, writer.clock).unwrap();
+            let published = b.deployment_snapshot(&binding, &key).unwrap();
+            assert!(published.owner(id).is_none());
+            let (next, _) = published.plan(&desired, &providers, BTreeMap::new()).unwrap();
+            assert_eq!(next.steps().len(), usize::from(remaining.is_some()));
+            assert!(next.steps().iter().all(|s| s.action == gesta_iac::Action::Noop));
+            assert_eq!(free(a, &active), QUOTA);
+        }
+        assert_eq!(sends.get(), 5);
     });
 }
 

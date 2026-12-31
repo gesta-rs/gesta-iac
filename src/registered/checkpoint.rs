@@ -15,19 +15,6 @@ use crate::{
 use serde_json::json;
 use std::collections::BTreeMap;
 type Pages = BTreeMap<String, Vec<u8>>;
-struct Tree {
-    root: Json,
-    pages: Pages,
-}
-impl Tree {
-    fn path<'a, K: Copy + Ord + std::str::FromStr>(
-        &'a self,
-        key: K,
-        out: &mut Vec<&'a [u8]>,
-    ) -> Result<(), Error> {
-        Ok(proof_path(&self.root, key, &self.pages, out)?)
-    }
-}
 fn text(id: impl ToString) -> Value {
     Value::Text(id.to_string())
 }
@@ -156,12 +143,14 @@ pub struct Checkpoint<'a> {
     head: Vec<u8>,
     checkpoint: Vec<u8>,
     survivors: BTreeMap<ResourceId, Survivor<'a>>,
-    resources: Tree,
-    ownership: Tree,
+    deleted: Vec<Owner>,
+    resources: Json,
+    ownership: Json,
     journal: Index<ResourceId>,
-    evidence: Tree,
+    evidence: Json,
+    all_evidence: Json,
     delta: Option<Index<ResourceId>>,
-    prior: Pages,
+    pages: Pages,
 }
 impl Checkpoint<'_> {
     pub fn manifest(&self) -> &[u8] {
@@ -174,24 +163,36 @@ impl Checkpoint<'_> {
             w.registry.stage_inventory(w.grant, self.reader.plan, page, w.clock)?;
         }
         let mut paths = Vec::with_capacity(self.survivors.len());
-        let mut prior = self.prior.values();
-        let per = self.prior.len().div_ceil(self.survivors.len());
+        let mut covered = std::collections::BTreeSet::new();
         for (&id, copy) in &self.survivors {
             let mut pages = Vec::new();
-            self.resources.path(id, &mut pages)?;
-            self.ownership.path(id, &mut pages)?;
+            proof_path(&self.resources, id, &self.pages, &mut pages)?;
+            proof_path(&self.ownership, id, &self.pages, &mut pages)?;
             if copy.before.is_none() {
                 self.delta.as_ref().ok_or(Error::Inventory)?.path(id, &mut pages)?;
             }
             self.journal.path(id, &mut pages)?;
             copy.journal.path(copy.dispatch, &mut pages)?;
-            self.evidence.path(copy.evidence_id, &mut pages)?;
-            pages.extend(prior.by_ref().take(per).map(Vec::as_slice));
+            proof_path(&self.evidence, copy.evidence_id, &self.pages, &mut pages)?;
+            if self.all_evidence != self.evidence {
+                proof_path(&self.all_evidence, copy.evidence_id, &self.pages, &mut pages)?;
+            }
+            covered.extend(pages.iter().map(|p| p.as_ptr()));
             paths.push((
                 copy,
                 pages,
                 [CopyObservation { evidence: &copy.evidence, physical_id: &copy.physical }],
             ));
+        }
+        let mut extra = self
+            .pages
+            .values()
+            .filter(|v| !covered.contains(&v.as_ptr()))
+            .map(Vec::as_slice)
+            .collect::<Vec<_>>();
+        let per = extra.len().div_ceil(paths.len() + self.deleted.len());
+        for (_, pages, _) in &mut paths {
+            pages.extend(extra.drain(extra.len().saturating_sub(per)..));
         }
         let candidates: Vec<_> = paths
             .iter()
@@ -208,6 +209,37 @@ impl Checkpoint<'_> {
                 },
             })
             .collect();
+        if !self.deleted.is_empty() {
+            let delta = self.delta.as_ref().ok_or(Error::Inventory)?;
+            for owner in &self.deleted {
+                delta.path(owner.resource(), &mut extra)?;
+            }
+            let deleted = crate::dispatch::DeletionProof {
+                before: &self.deleted,
+                checkpoint: &self.checkpoint,
+                head: &self.head,
+                pages: &extra,
+            };
+            return Ok(if candidates.is_empty() {
+                w.registry.prepare_deleted(
+                    w.grant,
+                    &self.reader,
+                    self.predecessor,
+                    &self.manifest,
+                    deleted,
+                    w.clock,
+                )?
+            } else {
+                w.registry.prepare_mixed(
+                    w.grant,
+                    &self.reader,
+                    self.predecessor,
+                    &self.manifest,
+                    crate::dispatch::MixedProof { observed: &candidates, deleted },
+                    w.clock,
+                )?
+            });
+        }
         Ok(w.registry.prepare_observed(
             w.grant,
             &self.reader,
@@ -248,9 +280,29 @@ impl Deployment<'_> {
         })?;
         let bound: BTreeMap<_, _> = self.batch.bound.entries().map(|d| (d.resource, d)).collect();
         let mut survivors = BTreeMap::new();
+        let mut removals = BTreeMap::new();
+        let mut inner = BTreeMap::new();
+        let mut changes = BTreeMap::new();
+        let mut generations = BTreeMap::new();
         for &dispatch in graph.order() {
             let journal = graph.get(dispatch).ok_or(Error::Inventory)?;
             let id = journal.entry().resource;
+            if journal.entry().outcome == "deleted"
+                && field(journal.payload()?, "action")?.text()? == "delete"
+            {
+                let owner = self.batch.owners.get(&id).ok_or(Error::Inventory)?;
+                let [copy] = owner.instances() else { return Err(Error::Inventory) };
+                let disposition =
+                    crate::ownership::CopyDisposition::Deleted { dispatch, instance: copy.id };
+                changes.insert(id, json!({"before":owner,"after":null,"disposition":disposition}));
+                inner.insert(
+                    id,
+                    ordered_root([(dispatch, journal.entry())])?.ok_or(Error::Inventory)?,
+                );
+                generations.insert(id, owner.generation());
+                removals.insert(id, owner.clone());
+                continue;
+            }
             let row = bound.get(&id).ok_or(Error::Inventory)?;
             let physical = w.observe(binding, self.batch.providers, plan, dispatch).await?;
             if survivors
@@ -260,65 +312,77 @@ impl Deployment<'_> {
                 return Err(Error::Inventory);
             }
         }
-        if survivors.is_empty() {
-            return Err(Error::Inventory);
-        }
         let mut inventory = InventoryBuilder::default();
-        let creates = survivors.iter().filter(|(_, c)| c.before.is_none());
-        let delta = if creates.clone().next().is_some() {
-            Some(Index::build(
-                creates.map(|(&id, c)| {
-                    (id, json!({"before":null,"after":c.owner,"disposition":null}))
-                }),
-                Some((&mut inventory, Role::Delta)),
-            )?)
-        } else {
+        for (&id, c) in &survivors {
+            if c.before.is_none() {
+                changes.insert(id, json!({"before":null,"after":c.owner,"disposition":null}));
+            }
+            if inner.insert(id, c.journal.root.clone()).is_some() {
+                return Err(Error::Inventory);
+            }
+            generations.insert(id, c.owner.generation());
+        }
+        let delta = if changes.is_empty() {
             None
+        } else {
+            Some(Index::build(changes, Some((&mut inventory, Role::Delta)))?)
         };
-        let journal = Index::build(survivors.iter().map(|(&id, c)| (id, &c.journal.root)), None)?;
+        let journal = Index::build(inner, None)?;
         if Some(journal.root.as_str()) != roots.journal_root.as_deref() {
             return Err(Error::Stale);
         }
-        let affected = ordered_root(survivors.iter().map(|(&id, c)| (id, c.owner.generation())))?;
+        let affected = ordered_root(generations.iter().map(|(&id, &n)| (id, n)))?;
         let root = |name: &str| base.get("roots").and_then(|v| v.get(name)).and_then(Json::as_str);
-        let (resources, ownership, evidence, prior) =
+        let (resources, ownership, evidence, all_evidence, pages) =
             w.registry.with_predecessor(g, plan, w.clock, |read| {
-                let rows: Vec<_> =
-                    survivors.iter().map(|(&id, c)| (id, Some(c.resource.as_slice()))).collect();
+                let rows: Vec<_> = generations
+                    .keys()
+                    .map(|&id| (id, survivors.get(&id).map(|c| c.resource.as_slice())))
+                    .collect();
                 let resources = ResourceIndexPlan::build(root("resources"), &rows, read)?;
-                let owners: Vec<_> =
-                    survivors.iter().map(|(&id, c)| (id, Some(c.owner.generation()))).collect();
+                let owners: Vec<_> = generations
+                    .keys()
+                    .map(|&id| (id, survivors.get(&id).map(|c| c.owner.generation())))
+                    .collect();
                 let ownership = ownership_index(root("ownership"), &owners, read)?;
                 let mut observations: Vec<_> = survivors
                     .values()
                     .map(|c| (c.evidence_id, Some(c.evidence.as_ref())))
                     .collect();
                 observations.sort_unstable_by_key(|v| v.0);
+                let mut pages = Pages::new();
+                let mut all_evidence = None;
+                if !removals.is_empty() {
+                    let checkpoint = evidence_index(root("evidence"), &observations, read)?;
+                    all_evidence = checkpoint.root;
+                    pages.extend(checkpoint.pages);
+                    pages.extend(checkpoint.predecessor);
+                    observations.extend(
+                        removals.values().flat_map(|o| o.instances()).map(|c| (c.evidence, None)),
+                    );
+                    observations.sort_unstable_by_key(|v| v.0);
+                }
                 let evidence = evidence_index(root("evidence"), &observations, read)?;
                 for (hash, bytes) in resources.versions {
                     inventory.version(&hash, bytes)?;
                 }
-                let mut prior = Pages::new();
                 let mut tree = |name,
                                 role,
                                 after: Option<String>,
-                                mut pages: Pages,
+                                new: Pages,
                                 old: Pages|
-                 -> Result<Tree, crate::dispatch::Error> {
+                 -> Result<Json, crate::dispatch::Error> {
                     if let Some(role) = role {
                         inventory.index(
                             role,
                             root(name),
                             after.as_deref(),
-                            pages.iter().chain(&old).map(|(k, v)| (k.as_str(), v.as_slice())),
+                            new.iter().chain(&old).map(|(k, v)| (k.as_str(), v.as_slice())),
                         )?;
                     }
-                    if root(name) == after.as_deref() {
-                        pages.extend(old)
-                    } else {
-                        prior.extend(old)
-                    }
-                    Ok(Tree { root: json!(after), pages })
+                    pages.extend(old);
+                    pages.extend(new);
+                    Ok(json!(after))
                 };
                 let resources = tree(
                     "resources",
@@ -336,14 +400,16 @@ impl Deployment<'_> {
                 )?;
                 let evidence =
                     tree("evidence", None, evidence.root, evidence.pages, evidence.predecessor)?;
-                Ok((resources, ownership, evidence, prior))
+                let all_evidence =
+                    all_evidence.map(Json::String).unwrap_or_else(|| evidence.clone());
+                Ok((resources, ownership, evidence, all_evidence, pages))
             })?;
         let inventory = inventory.finish()?;
         let head = transport::canonical(
-            &json!({"stage":g.stage,"deployment":deployment+1,"revision":revision+1,"ownership_epoch":epoch+u64::from(delta.is_some()),"roots":{"resources":resources.root,"evidence":evidence.root,"ownership":ownership.root,"availability":null}}),
+            &json!({"stage":g.stage,"deployment":deployment+1,"revision":revision+1,"ownership_epoch":epoch+u64::from(delta.is_some()),"roots":{"resources":resources,"evidence":evidence,"ownership":ownership,"availability":null}}),
         )?;
         let checkpoint = transport::canonical(
-            &json!({"store":g.store,"stage":g.stage,"operation":plan.operation(),"binding_generation":g.binding_generation,"membership_generation":g.membership_generation,"graph_generation":g.graph_generation,"ownership_epoch":epoch,"predecessor_head":self.batch.base.head,"dirty":roots.dirty,"capacity":reader.reservation,"plan_root":plan.root(),"journal_root":roots.journal_root,"resolution_root":roots.resolution_root,"obligations_root":null,"result":"success","availability":null,"affected":affected,"evidence_root":evidence.root}),
+            &json!({"store":g.store,"stage":g.stage,"operation":plan.operation(),"binding_generation":g.binding_generation,"membership_generation":g.membership_generation,"graph_generation":g.graph_generation,"ownership_epoch":epoch,"predecessor_head":self.batch.base.head,"dirty":roots.dirty,"capacity":reader.reservation,"plan_root":plan.root(),"journal_root":roots.journal_root,"resolution_root":roots.resolution_root,"obligations_root":null,"result":"success","availability":null,"affected":affected,"evidence_root":all_evidence}),
         )?;
         let acks = if delta.is_some() { &["stage", "registry"][..] } else { &["stage"][..] };
         let manifest = transport::canonical(
@@ -357,7 +423,9 @@ impl Deployment<'_> {
             head,
             checkpoint,
             survivors,
-            prior,
+            deleted: removals.into_values().collect(),
+            pages,
+            all_evidence,
             resources,
             ownership,
             journal,
