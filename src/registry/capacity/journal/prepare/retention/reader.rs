@@ -48,6 +48,12 @@ fn binding_matches(s: &State, binding: &StageBinding) -> Result<(), Error> {
 
 impl Ledger {
     fn pin(&mut self, stage: StageId, base: &Base, now: u64) -> Result<ReadPin, Error> {
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.published.entry(stage) {
+            let initial = Published::initial(stage)?;
+            if initial.base.head == base.head {
+                slot.insert(initial);
+            }
+        }
         let p = self.published.get_mut(&stage);
         let journal = self.operations.get_mut(&stage).map(|w| &mut w.journal);
         let pending = journal.as_ref().and_then(|j| j.prepared.as_ref());

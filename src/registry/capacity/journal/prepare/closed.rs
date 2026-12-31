@@ -36,6 +36,43 @@ pub(in crate::registry::capacity) struct Published {
     completed: BTreeMap<OperationId, Completed>,
 }
 
+impl Published {
+    // A registration already determines every byte of revision zero. Only a reader
+    // pin needs to materialize it in the ledger before the first deployment.
+    pub(super) fn initial(stage: StageId) -> Result<Self, Error> {
+        let head = serde_json::json!({
+            "stage": stage, "deployment": 0, "revision": 0, "ownership_epoch": 0,
+            "roots": {"resources": null, "ownership": null, "evidence": null, "availability": null}
+        });
+        Ok(Self {
+            base: Base {
+                head: hash(&head)?,
+                gate_sequence: 0,
+                ownership_epoch: 0,
+                dirty: crate::capacity::Dirty { generation: 0, root: None },
+            },
+            head,
+            objects: Objects::default(),
+            retention: Default::default(),
+            declarations: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            retired: BTreeSet::new(),
+            completed: BTreeMap::new(),
+        })
+    }
+
+    fn valid_origin(&self, stage: StageId) -> Result<bool, Error> {
+        if !self.completed.is_empty() {
+            return Ok(self.head.get("revision").and_then(Value::as_u64).is_some_and(|n| n > 0));
+        }
+        Ok(self.base == Self::initial(stage)?.base
+            && self.declarations.is_empty()
+            && self.owners.is_empty()
+            && self.retired.is_empty()
+            && self.objects.keys().next().is_none())
+    }
+}
+
 impl Ledger {
     pub(in crate::registry::capacity::journal) fn completed_obligations(
         &self,
@@ -116,7 +153,7 @@ impl Ledger {
         let mut copies = BTreeSet::new();
         for (&stage, p) in &self.published {
             if !s.stages.contains_key(&stage)
-                || p.completed.is_empty()
+                || !p.valid_origin(stage)?
                 || hash(&p.head)? != p.base.head
                 || self.operations.get(&stage).is_some_and(|w| w.base != p.base)
             {

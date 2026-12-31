@@ -96,6 +96,38 @@ fn base() -> Base {
         dirty: Dirty { generation: 0, root: None },
     }
 }
+#[test]
+fn registration_publishes_an_empty_head_before_the_first_lease() {
+    let check = |a: &Registry, b: &Registry| {
+        let store =
+            a.initialize(from_value(registration("bootstrap-fresh")).unwrap()).unwrap().store;
+        let mut create = body("create-project");
+        create["request"] =
+            W["create-project"]["input"]["request"]["headers"]["gesta-request"].clone();
+        a.create_project(from_value(create).unwrap()).unwrap();
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        assert_eq!(b.current_base(&binding).unwrap(), base());
+        let mut lease: Lease = from_value(body("initial-lease")).unwrap();
+        lease.membership_generation -= 1;
+        assert_eq!(b.acquire(binding.stage(), lease.clone(), || 1000), Err(Error::StaleMembership));
+        assert_eq!(a.resolve(store, binding.address()).unwrap().as_ref(), Some(&binding));
+        a.configure_capacity(store, QUOTA, COSTS).unwrap();
+        let pin = b.pin_resources(&binding, &base(), || 1100).unwrap();
+        assert_eq!(pin.revision, 0);
+        lease.membership_generation += 1;
+        let grant = a.acquire(binding.stage(), lease, || 1200).unwrap();
+        assert_eq!(grant.token, 1);
+        a.open_operation(&grant, open(), base(), || 1300).unwrap();
+        let page = b.pinned_resources(&binding, &pin, None, 256, || 1400).unwrap();
+        assert!(page.entries.is_empty() && page.next.is_none());
+        assert_eq!(b.current_base(&binding).unwrap(), base());
+    };
+    let memory = Registry::memory();
+    check(&memory, &memory);
+    let root = TempDir::new("revision-zero");
+    check(&Registry::local(&*root), &Registry::local(&*root));
+}
+
 fn reserve(name: &str) -> Step<'static> {
     let mut req = body(name);
     Step::Begin {

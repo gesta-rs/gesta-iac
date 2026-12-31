@@ -213,6 +213,8 @@ impl Registry {
         })
     }
 
+    /// A registered stage starts at the canonical empty revision zero, even
+    /// before capacity configuration or the first successful lease.
     /// Sample the published head and live dirty set, including after capacity
     /// release. Recheck the sample before returning a current read. A closed gate
     /// refuses new samples without invalidating historical pins or recovery reads.
@@ -227,14 +229,13 @@ impl Registry {
         if s.resolve(binding.store(), binding.address())?.as_ref() != Some(binding) {
             return Err(Error::StaleBinding);
         }
-        let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
         let stage = binding.stage();
+        let initial = || Ok(super::Published::initial(stage)?.base);
+        let Some(book) = &s.ledger else {
+            return initial();
+        };
         let Some(w) = book.operations.get(&stage) else {
-            return book
-                .published
-                .get(&stage)
-                .map(|p| p.base.clone())
-                .ok_or(Refusal::BoundsPending.into());
+            return book.published.get(&stage).map_or_else(initial, |p| Ok(p.base.clone()));
         };
         if book.decisions.contains_key(&stage) {
             let dirty = w
