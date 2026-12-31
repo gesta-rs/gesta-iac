@@ -299,6 +299,50 @@ fn conflicting_registrations_stop_even_local_runs_before_sources() {
 }
 
 #[test]
+fn selected_project_reaches_sources_but_cannot_open_default_files() {
+    let place = Place::new("project");
+    let selected = place.selector();
+    let engine = place.world.engine_on(&selected);
+    let sources = |stage: &StageAddress| -> Vec<Box<dyn SecretSource>> {
+        assert_eq!(stage.to_string(), "bank/app/prod");
+        let address = stage.to_string();
+        vec![
+            gesta_iac::secrets::Env::from_fn(move |key| (key == "SOURCE").then(|| address.clone()))
+                .into(),
+        ]
+    };
+    let cli = Cli::new("app", &engine, &program)
+        .project("bank")
+        .selector(&selected)
+        .secrets(&sources)
+        .without_env();
+    let (code, out) = cli_run(&cli, "state list --stage prod --state archive:team", &[], "");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(place.root.join("remote.command")).unwrap(),
+        "archive archive:team list bank/app/prod"
+    );
+    let (code, out) = cli_run(&cli, "deploy --stage prod --state local --yes", &[], "");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("cannot address bank/app/prod outside the default project"), "{out}");
+    assert!(!place.root.join("local").exists());
+    assert!(place.world.cloud.calls.borrow().is_empty());
+}
+
+#[test]
+fn invalid_project_is_rejected_before_reading_sources() {
+    let world = World::default();
+    let engine = world.engine();
+    for name in ["", "bank/ops", "bad name"] {
+        let cli =
+            Cli::new("app", &engine, &program).project(name).secrets(&|_| panic!("read sources"));
+        let (code, out) = cli_run(&cli, "plan --stage prod", &[], "");
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("invalid_name"), "{out}");
+    }
+}
+
+#[test]
 fn backend_commands_use_stage_sources_and_dispatch_before_open() {
     let place = Place::new("backend");
     let sources = dotenv(&place.root, "GESTA_STATE=archive:team\nSOURCE=file\n");

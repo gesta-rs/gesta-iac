@@ -164,7 +164,7 @@ impl State {
         self.metadata = Some(response.clone());
         self.add_project(Project {
             membership_generation: 1,
-            name: "default".into(),
+            name: StageAddress::DEFAULT_PROJECT.into(),
             project: req.default_project,
         });
         self.record(req.request, Receipt::Initialize { request: req, response: response.clone() });

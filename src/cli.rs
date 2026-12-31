@@ -110,6 +110,7 @@ pub async fn run(stack: &str, providers: Providers, program: impl Fn(&mut Stack)
 /// provider call (after `unlock`, since the interrupted run could not release its lock).
 pub struct Runner {
     stack: String,
+    project: String,
     providers: Providers,
     sources: Option<Box<SourcesFn>>,
     keys: Option<Box<KeysFn>>,
@@ -121,12 +122,20 @@ impl Runner {
     pub fn new(stack: impl Into<String>, providers: Providers) -> Self {
         Self {
             stack: stack.into(),
+            project: StageAddress::DEFAULT_PROJECT.into(),
             providers,
             sources: None,
             keys: None,
             env_source: true,
             selector: SelectedStore::new(STATE_DIR),
         }
+    }
+
+    /// Select the stack's project, `default` unless set. This does not create
+    /// a project. Legacy stage commands refuse any other project.
+    pub fn project(mut self, project: impl Into<String>) -> Self {
+        self.project = project.into();
+        self
     }
 
     /// Where state lives when neither `--state` nor `GESTA_STATE` says: `local` unless set.
@@ -183,6 +192,7 @@ impl Runner {
         let engine = Engine::new(&self.selector, self.providers);
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut cli = Cli::new(&self.stack, &engine, &program)
+            .project(&self.project)
             .terminal(std::io::stdout().is_terminal())
             .selector(&self.selector);
         if let Some(sources) = &self.sources {
@@ -218,6 +228,7 @@ pub type PromptFn<'a> = dyn Fn(&str) -> std::io::Result<String> + 'a;
 /// embedding in a larger tool).
 pub struct Cli<'a, S> {
     stack: &'a str,
+    project: &'a str,
     engine: &'a Engine<S>,
     program: &'a dyn Fn(&mut Stack),
     terminal: bool,
@@ -233,6 +244,7 @@ impl<'a, S> Cli<'a, S> {
     pub fn new(stack: &'a str, engine: &'a Engine<S>, program: &'a dyn Fn(&mut Stack)) -> Self {
         Self {
             stack,
+            project: StageAddress::DEFAULT_PROJECT,
             engine,
             program,
             terminal: false,
@@ -242,6 +254,13 @@ impl<'a, S> Cli<'a, S> {
             prompt: None,
             selector: None,
         }
+    }
+
+    /// Select the project before resolving stage-specific sources and keys.
+    /// See [`Runner::project`].
+    pub fn project(mut self, project: &'a str) -> Self {
+        self.project = project;
+        self
     }
 
     /// Choose the store with `--state`, `GESTA_STATE` and `selector`'s default, once the
@@ -662,7 +681,7 @@ impl<S: StateStore> Cli<'_, S> {
             let _ = writeln!(out, "no stage: pass --stage, or set GESTA_STAGE\n\n{USAGE}");
             return 2;
         };
-        let stage = match StageAddress::in_default(self.stack, stage) {
+        let stage = match StageAddress::in_project(self.project, self.stack, &stage) {
             Ok(stage) => stage,
             Err(e) => {
                 let _ = writeln!(out, "{e}");

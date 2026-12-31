@@ -90,6 +90,14 @@ pub struct StageAddress {
 }
 
 impl StageAddress {
+    /// The project provisioned at bootstrap and selected by two-name programs.
+    pub const DEFAULT_PROJECT: &'static str = "default";
+
+    /// Validate the three names separately. A slash cannot change the project.
+    pub fn in_project(project: &str, stack: &str, stage: &str) -> Result<Self, AddressError> {
+        Self::new(StackAddress::new(project, stack)?, stage)
+    }
+
     pub fn new(stack: StackAddress, stage: &str) -> Result<Self, AddressError> {
         Ok(Self { stack, stage: name(stage)? })
     }
@@ -99,7 +107,7 @@ impl StageAddress {
         stack: impl AsRef<str>,
         stage: impl AsRef<str>,
     ) -> Result<Self, AddressError> {
-        Self::new(StackAddress::new("default", stack.as_ref())?, stage.as_ref())
+        Self::in_project(Self::DEFAULT_PROJECT, stack.as_ref(), stage.as_ref())
     }
 
     pub fn project(&self) -> &str {

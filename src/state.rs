@@ -184,7 +184,7 @@ pub enum StoreError {
 impl StageAddress {
     /// Refuse to drop the project when calling a two-name store or provider.
     pub fn require_default(&self) -> Result<(), StoreError> {
-        if self.project() == "default" {
+        if self.project() == Self::DEFAULT_PROJECT {
             Ok(())
         } else {
             Err(StoreError::UnsupportedProject { stage: self.to_string() })

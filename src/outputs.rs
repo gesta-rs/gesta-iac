@@ -179,7 +179,7 @@ pub(crate) fn group<'j>(
         let name = reference.fqn.strip_prefix('@').unwrap_or(&reference.fqn);
         let address = match name.split_once('/') {
             Some((stack, stage)) if !stage.contains('/') => {
-                crate::StackAddress::new(project, stack).and_then(|s| StageAddress::new(s, stage))
+                StageAddress::in_project(project, stack, stage)
             }
             _ => name.parse(),
         };
