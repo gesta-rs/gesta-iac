@@ -17,7 +17,7 @@ fn case(rows: &str, name: &str) -> Value {
         .find(|v| v["case"] == name)
         .unwrap()
 }
-fn publish(r: &mut Retention, objects: &mut BTreeMap<String, String>, head: &Value) {
+fn publish(r: &mut Retention, objects: &mut Objects, head: &Value) {
     let mut pins = BTreeMap::new();
     let mut stack: Vec<_> = roots(head).map(|s| (s.to_owned(), true)).collect();
     while let Some((id, page)) = stack.pop() {
@@ -31,7 +31,7 @@ fn publish(r: &mut Retention, objects: &mut BTreeMap<String, String>, head: &Val
     }
     Additions::build(Some((r, objects)), head, &pins).unwrap().install(r, objects, pins);
 }
-fn drain(r: &mut Retention, objects: &mut BTreeMap<String, String>, stage: StageId) {
+fn drain(r: &mut Retention, objects: &mut Objects, stage: StageId) {
     for _ in 0..16 {
         let Some(t) = r.begin(stage, 1000).unwrap() else {
             return;
@@ -53,7 +53,7 @@ fn cleanup_crash_preserves_the_shared_branch_and_its_payload() {
     let new_id=case(fixture!("wire.jsonl"),"shared-prepare")["input"]["request"]["body"]["manifest"]["candidate_head"].clone();
     let new = &PAGES[new_id.as_str().unwrap()];
     let mut r = Retention::default();
-    let mut objects = BTreeMap::new();
+    let mut objects = Objects::default();
     publish(&mut r, &mut objects, old);
     publish(&mut r, &mut objects, new);
     r.retire(hash(old).unwrap(), old.clone());
@@ -74,14 +74,14 @@ fn cleanup_crash_preserves_the_shared_branch_and_its_payload() {
     }
     r.retire(hash(new).unwrap(), new.clone());
     drain(&mut r, &mut objects, stage);
-    assert!(objects.is_empty() && r.nodes.is_empty());
+    assert!(objects.keys().next().is_none() && r.nodes.is_empty());
 }
 #[test]
 fn distinct_leaves_release_the_same_version_only_once_each() {
     let input = &case(fixture!("publication.jsonl"), "shared-version")["input"];
     let id = input["version"].as_str().unwrap();
     let mut r = Retention::default();
-    let mut objects = BTreeMap::new();
+    let mut objects = Objects::default();
     let heads: Vec<_> = input["parents"]
         .as_array()
         .unwrap()
@@ -96,8 +96,11 @@ fn distinct_leaves_release_the_same_version_only_once_each() {
     r.retire(hash(&heads[0]).unwrap(), heads[0].clone());
     drain(&mut r, &mut objects, stage);
     assert_eq!(r.nodes[id].references, 1);
-    assert_eq!(objects[id], VERSIONS[id]);
+    assert_eq!(
+        objects.read(id).unwrap(),
+        transport::decode(VERSIONS[id].as_str().unwrap()).unwrap()
+    );
     r.retire(hash(&heads[1]).unwrap(), heads[1].clone());
     drain(&mut r, &mut objects, stage);
-    assert!(objects.is_empty());
+    assert!(objects.keys().next().is_none());
 }

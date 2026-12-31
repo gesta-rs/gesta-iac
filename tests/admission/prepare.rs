@@ -497,6 +497,10 @@ pub(super) fn check(
         let page = a.pinned_resources(binding, &pin, None, 256, || pin.expires_ms - 1).unwrap();
         assert_eq!(page.entries[0].1, resource);
         assert_eq!(
+            b.pinned_resources(binding, &pin, None, 1, || pin.expires_ms),
+            Err(Error::Restart)
+        );
+        assert_eq!(
             b.pinned_resource(binding, &pin, after.resource(), || pin.expires_ms - 1).unwrap(),
             resource
         );

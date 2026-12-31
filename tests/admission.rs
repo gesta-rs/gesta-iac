@@ -71,12 +71,15 @@ fn setup(r: &Registry, quota: Quota, two: bool) -> Grant {
     r.acquire(stage, lease, || 1000).unwrap()
 }
 fn both(quota: Quota, test: impl Fn(&Registry, &Registry, Grant)) {
+    both_roots(quota, |a, b, g, _| test(a, b, g));
+}
+fn both_roots(quota: Quota, test: impl Fn(&Registry, &Registry, Grant, Option<&std::path::Path>)) {
     let m = Registry::memory();
-    test(&m, &m, setup(&m, quota, false));
+    test(&m, &m, setup(&m, quota, false), None);
     let dir = TempDir::new("capacity");
     let a = Registry::local(&*dir);
     let b = Registry::local(&*dir);
-    test(&a, &b, setup(&a, quota, false));
+    test(&a, &b, setup(&a, quota, false), Some(&dir));
 }
 fn open() -> Open {
     let mut value = body("first-open");

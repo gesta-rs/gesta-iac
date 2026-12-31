@@ -202,6 +202,9 @@ impl Registry {
     pub fn memory() -> Self {
         Self(Backend::Memory(Box::default()))
     }
+    /// Open a local registry. The committed catalog selects stage-local immutable
+    /// pages and frames. Under the root lock, the next access finishes interrupted
+    /// file changes before serving a read or accepting a write.
     pub fn local(root: impl Into<PathBuf>) -> Self {
         Self(Backend::Local(root.into()))
     }

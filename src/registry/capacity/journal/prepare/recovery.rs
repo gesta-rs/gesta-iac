@@ -8,8 +8,7 @@ use crate::{
 
 impl Published {
     pub(super) fn object(&self, id: &str) -> Result<Vec<u8>, Denied> {
-        let encoded = self.objects.get(id).ok_or(Denied::MissingObject)?;
-        Ok(transport::decode(encoded)?)
+        self.objects.read(id)
     }
     fn frame(&self, entry: &Value) -> Result<Vec<u8>, Denied> {
         frame(entry, |id| self.object(id))

@@ -209,7 +209,7 @@ fn publish_prior(a: &Registry, b: &Registry, g: &Grant, binding: &gesta_iac::Sta
 }
 
 fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
-    both(QUOTA, |a, b, mut g| {
+    both_roots(QUOTA, |a, b, mut g, local| {
         let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
         let fresh = name == "replacement" && lose_reply;
         if fresh {
@@ -552,8 +552,15 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
             let mut wrong = ticket.clone();
             wrong.edge = live.head.clone();
             assert_eq!(a.release_edge(&binding, &wrong), Err(Error::AckMismatch));
+            let files = local.map(|dir| dir.join(".registry").join(format!("objects-{}", g.stage)));
+            if let Some(dir) = &files {
+                assert!(dir.join(&ticket.edge).is_file());
+            }
             let effect = b.release_edge(&binding, &ticket).unwrap();
             assert_eq!(effect.remaining, 0);
+            if let Some(dir) = &files {
+                assert!(!dir.join(&ticket.edge).exists());
+            }
             assert_eq!(a.begin_reclamation(&binding, expired), Ok(Some(ticket.clone())));
             assert_eq!(a.release_edge(&binding, &ticket), Ok(effect));
             b.acknowledge_reclamation(&binding, &ticket).unwrap();
@@ -566,6 +573,15 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
                 b.acknowledge_reclamation(&binding, &next).unwrap();
             }
             assert_eq!(a.begin_reclamation(&binding, expired), Ok(None));
+            if let Some(dir) = files {
+                let old_version =
+                    root("resources")["entries"][0]["value"]["version"].as_str().unwrap();
+                assert!(!dir.join(old_version).exists());
+                assert_eq!(
+                    b.pinned_resources(&binding, &live, None, 1, expired).unwrap().entries[0].1,
+                    new
+                );
+            }
             assert_eq!(b.pinned_resource(&binding, &live, row().resource(), expired), Ok(new));
             b.unpin_resources(&binding, live.id, expired).unwrap();
             assert_eq!(
@@ -574,6 +590,87 @@ fn replacement(name: &str, lose_reply: bool, short_budget: bool) {
             );
         }
     });
+}
+
+#[test]
+fn local_ranges_follow_the_committed_catalog_after_a_move_and_interrupted_cleanup() {
+    use std::fs;
+    let dir = TempDir::new("published-files");
+    fs::create_dir(&*dir).unwrap();
+    let root = dir.join("original");
+    let a = Registry::local(&root);
+    let g = setup(&a, QUOTA, false);
+    let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+    publish_prior(&a, &a, &g, &binding);
+    let base = a.current_base(&binding).unwrap();
+    let moved = dir.join("moved");
+    fs::rename(&root, &moved).unwrap();
+    let admin = moved.join(".registry");
+    let files = admin.join(format!("objects-{}", g.stage));
+    let roots = &OBJECTS[&base.head]["roots"];
+    let leaf = roots["resources"].as_str().unwrap();
+    let entry = &OBJECTS[leaf]["entries"][0]["value"];
+    let version = entry["version"].as_str().unwrap();
+    let bytes = frame(entry);
+    let path = files.join(version);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert_eq!(fs::read(files.join(leaf)).unwrap(), canonical(&OBJECTS[leaf]).unwrap());
+    for file in fs::read_dir(&admin).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_some_and(|ext| ext == "json") {
+            assert!(
+                !fs::read_to_string(file).unwrap().contains(VERSIONS[version].as_str().unwrap())
+            );
+        }
+    }
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(&path).unwrap();
+        assert_eq!(meta.mode() & 0o077, 0);
+        meta.ino()
+    };
+    let b = Registry::local(&moved);
+    let pin = b.pin_resources(&binding, &base, || 3000).unwrap();
+    let journal = admin.join("object-changes");
+    let orphan = "f".repeat(64);
+    let lost = "a".repeat(64);
+    let changes = BTreeMap::from([(g.stage, [version, &orphan, &lost])]);
+    let write_private = |path: &std::path::Path, bytes: &[u8]| {
+        use std::io::Write;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path).unwrap().write_all(bytes).unwrap();
+    };
+    // A live file, an interrupted write and an already completed unlink.
+    write_private(&journal, &serde_json::to_vec(&changes).unwrap());
+    write_private(&files.join(&orphan), b"partial");
+    let read = || b.pinned_resources(&binding, &pin, None, 1, || 3001);
+    assert_eq!(read().unwrap().entries[0].1, bytes);
+    assert!(!journal.exists() && !files.join(&orphan).exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
+        let saved = moved.join("saved");
+        fs::rename(&path, &saved).unwrap();
+        symlink(&saved, &path).unwrap();
+        assert!(read().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::rename(saved, &path).unwrap();
+    }
+    let unrelated = files.join(roots["evidence"].as_str().unwrap());
+    fs::remove_file(unrelated).unwrap();
+    assert_eq!(read().unwrap().entries[0].1, bytes);
+    fs::write(&path, vec![0; bytes.len()]).unwrap();
+    assert_eq!(read(), Err(D::InvalidIndex.into()));
+    fs::remove_file(&path).unwrap();
+    assert!(read().is_err());
 }
 
 #[test]

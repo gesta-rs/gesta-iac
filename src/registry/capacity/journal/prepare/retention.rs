@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     identity::{PinId, ResourceId, StageBinding, StageId, TicketId},
-    registry::{EdgeRelease, ReadPin, ReleaseTicket, State},
+    registry::{EdgeRelease, ReadPin, ReleaseTicket, State, local::Objects},
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -65,17 +65,21 @@ fn children(node: &Node, encoded: Option<&String>) -> Result<Vec<(String, bool)>
 }
 
 // Compute the fallible part before taking the operation out of the memory ledger.
-pub(super) struct Additions(BTreeMap<String, Node>);
+pub(super) struct Additions {
+    nodes: BTreeMap<String, Node>,
+    edges: BTreeMap<String, Vec<(String, bool)>>,
+}
 impl Additions {
     pub(super) fn plan(prior: Option<&Published>, candidate: &Prepared) -> Result<Self, Error> {
         Self::build(prior.map(|p| (&p.retention, &p.objects)), &candidate.head, &candidate.pins)
     }
     fn build(
-        prior: Option<(&Retention, &BTreeMap<String, String>)>,
+        prior: Option<(&Retention, &Objects)>,
         head: &Value,
         pins: &BTreeMap<String, String>,
     ) -> Result<Self, Error> {
         let mut added = BTreeMap::<String, Node>::new();
+        let mut edges = BTreeMap::new();
         let mut pending: Vec<_> = roots(head).map(|id| (id.to_owned(), true)).collect();
         while let Some((id, page)) = pending.pop() {
             let old = prior.and_then(|(r, _)| r.nodes.get(&id));
@@ -93,22 +97,26 @@ impl Additions {
             if !first || prior.is_some_and(|(_, objects)| objects.contains_key(&id)) {
                 continue;
             }
-            pending.extend(children(node, pins.get(&id))?);
+            if let Some(bytes) = pins.get(&id) {
+                let outgoing = children(node, Some(bytes))?;
+                pending.extend(outgoing.iter().cloned());
+                edges.insert(id, outgoing);
+            }
         }
-        Ok(Self(added))
+        Ok(Self { nodes: added, edges })
     }
     pub(super) fn install(
         self,
         r: &mut Retention,
-        objects: &mut BTreeMap<String, String>,
+        objects: &mut Objects,
         mut pins: BTreeMap<String, String>,
     ) {
-        for (id, node) in self.0 {
-            if !objects.contains_key(&id)
-                && let Some(payload) = pins.remove(&id)
-            {
-                objects.insert(id.clone(), payload);
+        for (id, edges) in self.edges {
+            if let Some(bytes) = pins.remove(&id) {
+                objects.insert(id, bytes, edges);
             }
+        }
+        for (id, node) in self.nodes {
             r.nodes.insert(id, node);
         }
     }
@@ -183,11 +191,18 @@ impl Retention {
             *incoming.entry(id.to_owned()).or_default() += 1;
         }
         for (id, node) in &self.nodes {
-            for (child, page) in children(node, p.objects.get(id))? {
-                if self.nodes.get(&child).is_none_or(|n| n.page != page) {
+            if !transport::valid_hash(id) {
+                return Err(Error::Recovery);
+            }
+            let edges = p.objects.edges(id);
+            if !node.page && !edges.is_empty() {
+                return Err(Error::Recovery);
+            }
+            for (child, page) in edges {
+                if self.nodes.get(child).is_none_or(|n| n.page != *page) {
                     return Err(Error::Recovery);
                 }
-                *incoming.entry(child).or_default() += 1;
+                *incoming.entry(child.clone()).or_default() += 1;
             }
         }
         if incoming.len() != self.nodes.len()
@@ -216,7 +231,7 @@ impl Retention {
     }
     fn apply(
         &mut self,
-        objects: &mut BTreeMap<String, String>,
+        objects: &mut Objects,
         request: &ReleaseTicket,
     ) -> Result<EdgeRelease, Error> {
         let (_, receipt) =
@@ -231,8 +246,7 @@ impl Retention {
         let node = self.nodes.get_mut(id).ok_or(Error::Recovery)?;
         let remaining = node.references.checked_sub(1).ok_or(Error::Recovery)?;
         let enqueue = if remaining == 0 {
-            let outgoing = children(node, objects.get(id))?;
-            objects.remove(id);
+            let outgoing = objects.remove(id);
             self.nodes.remove(id);
             let id = id.clone();
             self.queue.extend(outgoing.into_iter().map(|(edge, _)| (id.clone(), edge)));

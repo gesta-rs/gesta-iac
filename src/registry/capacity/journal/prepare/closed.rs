@@ -1,4 +1,5 @@
-use super::{Error, Grant, Refusal, Registry, Value, hash, transport, version};
+use super::{Error, Grant, Refusal, Registry, Value, hash};
+use crate::registry::local::Objects;
 use crate::{
     capacity::{Base, Open, Phase, Receipt, Release, Step},
     identity::{CapacityId, InstanceId, OperationId, ResourceId, StageId},
@@ -22,7 +23,7 @@ struct Completed {
 pub(in crate::registry::capacity) struct Published {
     pub(super) base: Base,
     pub(super) head: Value,
-    pub(super) objects: BTreeMap<String, String>,
+    pub(super) objects: Objects,
     pub(super) retention: super::retention::Retention,
     declarations: BTreeMap<ResourceId, Row>,
     owners: BTreeMap<ResourceId, Owner>,
@@ -30,6 +31,17 @@ pub(in crate::registry::capacity) struct Published {
 }
 
 impl Ledger {
+    pub(in crate::registry) fn objects(&self, stage: StageId) -> Option<&Objects> {
+        self.published.get(&stage).map(|p| &p.objects)
+    }
+    pub(in crate::registry) fn object_sets(&self) -> impl Iterator<Item = (StageId, &Objects)> {
+        self.published.iter().map(|(&id, p)| (id, &p.objects))
+    }
+    pub(in crate::registry) fn attach_files(&mut self, dir: &std::path::Path) {
+        for (&stage, p) in &mut self.published {
+            p.objects.attach(dir, stage);
+        }
+    }
     pub(in crate::registry) fn terminal(&self, stage: StageId) -> Option<Value> {
         let p = self.operations.get(&stage)?.journal.prepared.as_ref()?;
         if let Some(swap) = &p.swap {
@@ -102,11 +114,6 @@ impl Ledger {
                 }
             }
             p.retention.validate(p, stage)?;
-            for (id, bytes) in &p.objects {
-                if version(&transport::decode(bytes).map_err(|_| Error::Recovery)?) != *id {
-                    return Err(Error::Recovery);
-                }
-            }
         }
         Ok(())
     }

@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     capacity::Base,
     record::MAX_FRAME,
+    registry::{Grant, Mode, ResourceCursor, ResourcePage, capacity::Ledger},
 };
 use std::ops::Bound::{Excluded, Unbounded};
 #[cfg(test)]

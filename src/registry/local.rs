@@ -1,8 +1,10 @@
 //! The directory lock covers inspection, the conditional mutation and pointer publication.
 //! Only `current` commits a record. Never infer a winner from the contents of the directory.
 
+mod objects;
 use super::{Error, State};
 use crate::LocalFileStore;
+pub(super) use objects::Objects;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -100,10 +102,11 @@ fn load(root: &Path, dir: &Path) -> Result<(State, Option<PathBuf>), Error> {
     if digest != pointer.sha256 {
         return Err(Error::Recovery);
     }
-    let state: State = serde_json::from_slice(&bytes).map_err(|_| Error::Recovery)?;
+    let mut state: State = serde_json::from_slice(&bytes).map_err(|_| Error::Recovery)?;
     if state.generation() == 0 {
         return Err(Error::Recovery);
     }
+    objects::open(dir, &mut state)?;
     Ok((state, Some(path)))
 }
 
@@ -149,6 +152,7 @@ fn publish(dir: &Path, state: &State, previous: Option<PathBuf>) -> Result<(), E
     if let Some(current) = &previous {
         discard_unpublished(dir, current)?;
     }
+    let changes = objects::prepare(dir, state)?;
     let bytes = serde_json::to_vec(state).map_err(|_| Error::Io)?;
     let mut record = [0; 16];
     getrandom::fill(&mut record).map_err(|_| Error::Io)?;
@@ -158,6 +162,9 @@ fn publish(dir: &Path, state: &State, previous: Option<PathBuf>) -> Result<(), E
     write_new(&pending, &serde_json::to_vec(&pointer).map_err(|_| Error::Io)?)?;
     fs::rename(pending, dir.join(CURRENT)).map_err(|_| Error::Io)?;
     directory.sync_all().map_err(|_| Error::Io)?;
+    if let Some(changes) = changes {
+        objects::finish(dir, state, &changes)?;
+    }
     if let Some(old) = previous {
         // Readers hold the same lock. Cleanup failure cannot undo a durable commit.
         let _ = fs::remove_file(old);
