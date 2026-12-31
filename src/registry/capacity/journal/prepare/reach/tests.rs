@@ -76,7 +76,7 @@ fn interleaved_deletions_and_update_share_one_inventory() {
     let members = owners.iter().map(|o| o.resource()).collect();
     let affected = |before: &[Owner]| {
         Candidates {
-            unchanged: None,
+            registered: None,
             observed: &observed,
             deleted: Some(DeletionProof { before, head: &[], checkpoint: &[], pages: &[] }),
         }
@@ -87,7 +87,7 @@ fn interleaved_deletions_and_update_share_one_inventory() {
     let expected = ordered_root(owners.iter().map(|o| (o.resource(), o.generation()))).unwrap();
     let deleted = [left, right];
     assert_eq!(affected(&deleted), Ok(expected));
-    let reach = collect(&base, &p, &observed, &deleted, None).unwrap();
+    let reach = collect(&base, &p, &observed, &deleted, &BTreeMap::new(), None).unwrap();
     let mut pages = [new_resources, new_ownership, delta].map(|id| id.as_str().unwrap().to_owned());
     pages.sort();
     assert_eq!(reach.pages, pages);
@@ -96,11 +96,14 @@ fn interleaved_deletions_and_update_share_one_inventory() {
         let saved = p.head["roots"][name].take();
         p.head["roots"][name] = base["roots"][name].clone();
         assert!(matches!(
-            collect(&base, &p, &observed, &deleted, None),
+            collect(&base, &p, &observed, &deleted, &BTreeMap::new(), None),
             Err(Denied::InventoryMismatch)
         ));
         p.head["roots"][name] = saved;
     }
     p.checkpoint["evidence_root"] = new_evidence;
-    assert!(matches!(collect(&base, &p, &observed, &deleted, None), Err(Denied::EvidenceMismatch)));
+    assert!(matches!(
+        collect(&base, &p, &observed, &deleted, &BTreeMap::new(), None),
+        Err(Denied::EvidenceMismatch)
+    ));
 }

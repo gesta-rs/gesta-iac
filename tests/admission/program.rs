@@ -12,6 +12,8 @@ mod budget;
 mod edges;
 #[path = "program/pending.rs"]
 mod pending;
+#[path = "program/policy.rs"]
+mod policy;
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 struct Queue {

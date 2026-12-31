@@ -53,6 +53,9 @@ impl Checkpoint<'_> {
             sent: BTreeSet::new(),
             uploads: Vec::new(),
         };
+        for (_, frame) in self.policies.values() {
+            order.uploads.push(Upload::Resource(frame));
+        }
         for s in self.survivors.values() {
             if let Cow::Owned(frame) = &s.resource {
                 order.uploads.push(Upload::Resource(frame))

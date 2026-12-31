@@ -84,7 +84,7 @@ impl PriorProof<'_> {
         let prior = field(approved, "prior")?;
         let action = field(approved, "action")?.text()?;
         let matches_copy = match action {
-            "update" | "delete" => field(payload, "current")? == prior,
+            "update" => field(payload, "current")? == prior,
             "retain" => {
                 if field(approved, "recorded_basis")?.text()? != base.head {
                     return Err(Error::IntentMismatch);
@@ -97,7 +97,11 @@ impl PriorProof<'_> {
                 field(payload, "current")? == prior
                     || field(payload, "old")?.array()?.contains(prior)
             }
-            "cleanup" | "replace_create_first" | "replace_delete_first" | "create_replacement" => {
+            "delete"
+            | "cleanup"
+            | "replace_create_first"
+            | "replace_delete_first"
+            | "create_replacement" => {
                 if field(approved, "recorded_basis")?.text()? != base.head {
                     return Err(Error::IntentMismatch);
                 }
@@ -108,13 +112,16 @@ impl PriorProof<'_> {
                 ] {
                     let policy = policy.map()?;
                     if field(policy, "protect")? != &crate::record::Value::Bool(false)
-                        || field(policy, "removal")?.text()? != "destroy"
+                        || (action != "replace_create_first"
+                            && field(policy, "removal")?.text()? != "destroy")
                     {
                         return Err(Error::Preflight);
                     }
                 }
                 let old = field(payload, "old")?.array()?;
-                if action == "cleanup" {
+                if action == "delete" {
+                    old.is_empty() && field(payload, "current")? == prior
+                } else if action == "cleanup" {
                     old.contains(prior)
                 } else {
                     if action == "replace_create_first" {

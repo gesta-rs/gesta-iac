@@ -157,7 +157,12 @@ impl Prepared {
             "success"
         };
         let (affected, evidence) = if frozen.plan_root.is_none() {
-            (None, head_roots.get("evidence").ok_or(Denied::InvalidIndex)?.as_str())
+            let affected = if cp.get("affected") == Some(&Value::Null) {
+                None
+            } else {
+                Some(digest(cp, "affected")?)
+            };
+            (affected, head_roots.get("evidence").ok_or(Denied::InvalidIndex)?.as_str())
         } else {
             let evidence = if partial && cp.get("evidence_root") == Some(&Value::Null) {
                 None
@@ -325,10 +330,12 @@ fn verify_satisfied(
     Ok(())
 }
 
-type Unchanged<'a> = (&'a [u8], &'a [u8], &'a [&'a [u8]]);
+type Header<'a> = (&'a [u8], &'a [u8], &'a [&'a [u8]]);
+type Policies = BTreeMap<crate::identity::ResourceId, (u64, Vec<u8>)>;
+type Effects<'a> = (&'a [ObservedCandidate<'a>], Option<dispatch::DeletionProof<'a>>, &'a Policies);
 
 struct Candidates<'a> {
-    unchanged: Option<Unchanged<'a>>,
+    registered: Option<(Header<'a>, &'a Policies)>,
     observed: &'a [ObservedCandidate<'a>],
     deleted: Option<dispatch::DeletionProof<'a>>,
 }
@@ -341,13 +348,6 @@ impl Candidates<'_> {
     ) -> Result<Option<String>, Denied> {
         let mut observed = self.observed.iter().map(|c| c.after).peekable();
         let mut deleted = self.deleted.iter().flat_map(|proof| proof.before).peekable();
-        if outstanding.len()
-            + self.observed.len()
-            + self.deleted.as_ref().map_or(0, |proof| proof.before.len())
-            != members.len()
-        {
-            return Err(Denied::Blocked);
-        }
         let root = dispatch::ordered_root(members.iter().map_while(|&id| {
             if let Some(&generation) = outstanding.get(&id) {
                 return Some((id, generation));
@@ -389,7 +389,7 @@ impl Registry {
             reader,
             predecessor,
             manifest,
-            Candidates { observed: candidates, deleted: None, unchanged: None },
+            Candidates { observed: candidates, deleted: None, registered: None },
             clock,
         )
     }
@@ -411,7 +411,7 @@ impl Registry {
             reader,
             predecessor,
             manifest,
-            Candidates { observed: &[], deleted: Some(proof), unchanged: None },
+            Candidates { observed: &[], deleted: Some(proof), registered: None },
             clock,
         )
     }
@@ -436,18 +436,18 @@ impl Registry {
             reader,
             predecessor,
             manifest,
-            Candidates { observed: proof.observed, deleted: Some(proof.deleted), unchanged: None },
+            Candidates { observed: proof.observed, deleted: Some(proof.deleted), registered: None },
             clock,
         )
     }
 
-    pub(crate) fn prepare_unchanged(
+    pub(crate) fn prepare_registered(
         &self,
         g: &Grant,
         reader: &JournalReader<'_>,
-        predecessor: &[u8],
-        manifest: &[u8],
-        unchanged: Unchanged<'_>,
+        (predecessor, manifest): (&[u8], &[u8]),
+        header: Header<'_>,
+        (observed, deleted, policies): Effects<'_>,
         clock: impl FnOnce() -> u64,
     ) -> Result<Value, Error> {
         self.prepare_success(
@@ -455,7 +455,7 @@ impl Registry {
             reader,
             predecessor,
             manifest,
-            Candidates { observed: &[], deleted: None, unchanged: Some(unchanged) },
+            Candidates { observed, deleted, registered: Some((header, policies)) },
             clock,
         )
     }
@@ -503,14 +503,22 @@ impl Registry {
                 outstanding.insert(id,generation);
             }
             if accounted!=reader.plan.dispatch_count() || members.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
-            let affected=inputs.affected(&members,&outstanding)?;
+            let removed=inputs.deleted.as_ref().map_or(0,|proof|proof.before.len());
+            if inputs.observed.len()+removed+outstanding.len()!=members.len(){
+                return Err(Denied::Blocked.into());
+            }
+            let empty = Policies::new();
+            let policies = inputs.registered.map_or(&empty, |(_, edits)| edits);
             let candidates=inputs.observed;
-            let (checkpoint,head,epoch)=if let Some((checkpoint,head,_))=inputs.unchanged{
+            let (checkpoint,head,epoch)=if let Some(((checkpoint,head,_),_))=inputs.registered && candidates.is_empty() && inputs.deleted.is_none(){
                 if w.base.dirty.root.is_some() || partial!=j.dirty.is_some() || partial!=reader.plan.root().is_some() || outstanding.len()!=members.len(){return Err(Denied::Blocked.into())}
                 let mut roots=base.get("roots").ok_or(Denied::InvalidIndex)?.clone();
                 *roots.get_mut("availability").ok_or(Denied::InvalidIndex)?=if partial{
                     object(checkpoint)?.get("availability").ok_or(Denied::InvalidIndex)?.clone()
                 }else{Value::Null};
+                if !policies.is_empty() {
+                    *roots.get_mut("resources").ok_or(Denied::InvalidIndex)? = object(head)?.pointer("/roots/resources").ok_or(Denied::InvalidIndex)?.clone();
+                }
                 let expected=json!({"stage":g.stage,"revision":reader.predecessor+1,"deployment":counter(&base,"deployment")?+u64::from(!partial),"ownership_epoch":w.base.ownership_epoch,"roots":roots});
                 if object(head)?!=expected{return Err(Denied::IntentMismatch.into())}
                 (checkpoint,head,w.base.ownership_epoch)
@@ -525,13 +533,28 @@ impl Registry {
             };
             let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),verified:None,swap:None,installed:None,published_dirty:None,prior_owners:BTreeMap::new(),retained:BTreeMap::new(),manifest:m,checkpoint:object(checkpoint)?,head:object(head)?,pins:Default::default(),readers:BTreeMap::new()};
             p.validate(w,g.stage)?;
-            if j.dirty.is_none() && (!j.satisfied_only(w) || ["resources","ownership","evidence"].iter().any(|k|p.head.get("roots").and_then(|r|r.get(k))!=base.get("roots").and_then(|r|r.get(k)))){
+            if j.dirty.is_none() && (!j.satisfied_only(w) || ["ownership","evidence","resources"].iter().any(|k|
+                (*k!="resources" || policies.is_empty()) && p.head.get("roots").and_then(|r|r.get(k))!=base.get("roots").and_then(|r|r.get(k)))){
                 return Err(Denied::InventoryMismatch.into());
             }
             let mut remaining=w.engine_remaining()?;
-            if let Some((_,_,pages))=inputs.unchanged{
-                if pages.len()>members.len().saturating_mul(16){return Err(Denied::TooLarge.into())}
-                for page in pages{p.pin(page,&mut remaining)?;}
+            // Metadata edits are authenticated against the published owner, not
+            // counted as dirty dispatches, journal outcomes or ownership changes.
+            for (&id, (generation, frame)) in policies {
+                let owner = book.published_owner(id).ok_or(Denied::StaleOwner)?;
+                if owner.stage()!=g.stage || owner.generation()!=*generation || !members.to_mut().insert(id) {
+                    return Err(Denied::StaleOwner.into());
+                }
+                outstanding.insert(id,*generation);
+                p.pin(frame, &mut remaining)?;
+            }
+            let affected=inputs.affected(&members,&outstanding)?;
+            if let Some(((_,_,pages),_))=inputs.registered{
+                if pages.len()>members.len().saturating_mul(9*16){return Err(Denied::TooLarge.into())}
+                for page in pages{
+                    if page.len()>65536{return Err(Denied::TooLarge.into());}
+                    p.pin(page,&mut remaining)?;
+                }
             }
             let graph=graph::Graph::open(reader,j,&mut remaining)?;
             let mut slots=BTreeMap::new();
@@ -578,7 +601,7 @@ impl Registry {
             if candidates.iter().flat_map(|c|c.after.instances()).any(|copy|p.retained.contains_key(&copy.evidence)||book.published.get(&g.stage).is_some_and(|prior|prior.retention.copies.contains_key(&copy.evidence))){
                 return Err(Denied::EvidenceMismatch.into());
             }
-            let reach=reach::collect(&base,&p,candidates,deleted,partial.then_some((&j.members,&delta)))?;
+            let reach=reach::collect(&base,&p,candidates,deleted,policies,partial.then_some((&j.members,&delta)))?;
             let delta_root=if partial && !delta.is_empty(){Some(digest(&p.manifest,"delta_root")?.to_owned())}else{dispatch::ordered_root(delta)?};
             let acks=if delta_root.is_none(){vec!["stage"]}else{vec!["stage","registry"]};
             let revision=reader.predecessor.checked_add(1).ok_or(Denied::InvalidIndex)?;

@@ -101,6 +101,7 @@ pub(super) fn collect(
     p: &Prepared,
     candidates: &[ObservedCandidate<'_>],
     deleted: &[Owner],
+    policies: &super::Policies,
     partial: Option<Partial<'_>>,
 ) -> Result<Reach, Denied> {
     evidence(base, p, candidates, deleted)?;
@@ -118,7 +119,9 @@ pub(super) fn collect(
             (roots(base, name)?, roots(&p.head, name)?)
         };
         if root == prior && !(partial.is_some() && name == "availability") {
-            if !deleted.is_empty() && matches!(name, "resources" | "ownership") {
+            if (!deleted.is_empty() && matches!(name, "resources" | "ownership"))
+                || (name == "resources" && !policies.is_empty())
+            {
                 return Err(Denied::InventoryMismatch);
             }
             continue;
@@ -151,6 +154,17 @@ pub(super) fn collect(
         for owner in deleted {
             if expected.remove(&owner.resource()).is_none() && name != "availability" {
                 return Err(Denied::MissingObject);
+            }
+        }
+        if name == "resources" {
+            for (&id, (_, frame)) in policies {
+                let slot = expected.get_mut(&id).ok_or(Denied::MissingObject)?;
+                let hash = version(frame);
+                if slot.get("version").and_then(Value::as_str) == Some(hash.as_str()) {
+                    return Err(Denied::InventoryMismatch);
+                }
+                *slot = serde_json::json!({"length":frame.len(),"version":hash});
+                versions.insert(hash);
             }
         }
         for c in candidates {

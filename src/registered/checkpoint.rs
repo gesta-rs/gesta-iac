@@ -266,6 +266,7 @@ pub struct Checkpoint<'a> {
     head: Vec<u8>,
     checkpoint: Vec<u8>,
     survivors: BTreeMap<ResourceId, Survivor<'a>>,
+    policies: &'a BTreeMap<ResourceId, (u64, Vec<u8>)>,
     deleted: Vec<Owner>,
     resources: Json,
     ownership: Json,
@@ -291,17 +292,6 @@ impl Checkpoint<'_> {
         for page in &self.inventory.pages {
             w.registry.stage_inventory(w.grant, self.reader.plan, page, w.clock)?;
         }
-        if self.survivors.is_empty() && self.deleted.is_empty() {
-            let pages: Vec<_> = self.pages.values().map(Vec::as_slice).collect();
-            return Ok(w.registry.prepare_unchanged(
-                w.grant,
-                &self.reader,
-                self.predecessor,
-                &self.manifest,
-                (&self.checkpoint, &self.head, &pages),
-                w.clock,
-            )?);
-        }
         let mut paths = Vec::with_capacity(self.survivors.len());
         let mut covered = std::collections::BTreeSet::new();
         let prior = transport::parse(self.predecessor)?;
@@ -319,10 +309,16 @@ impl Checkpoint<'_> {
                     journal.path(id, &mut pages)?;
                 }
             }
-            if copy.cleanup.is_some() {
-                let root =
-                    prior.get("roots").and_then(|r| r.get("resources")).ok_or(Error::Inventory)?;
-                proof_path(root, id, &self.pages, &mut pages)?;
+            let satisfied = copy.cleanup.is_none() && copy.journal.is_none();
+            let roots = prior.get("roots").ok_or(Error::Inventory)?;
+            let old_resources = roots.get("resources").ok_or(Error::Inventory)?;
+            let old_ownership = roots.get("ownership").ok_or(Error::Inventory)?;
+            let old_evidence = roots.get("evidence").ok_or(Error::Inventory)?;
+            if copy.cleanup.is_some() || (satisfied && *old_resources != self.resources) {
+                proof_path(old_resources, id, &self.pages, &mut pages)?;
+            }
+            if satisfied && *old_ownership != self.ownership {
+                proof_path(old_ownership, id, &self.pages, &mut pages)?;
             }
             let mut observations = Vec::with_capacity(1 + copy.old.len());
             for (eid, bytes, physical) in
@@ -333,21 +329,20 @@ impl Checkpoint<'_> {
                 if self.all_evidence != self.evidence {
                     proof_path(&self.all_evidence, eid, &self.pages, &mut pages)?;
                 }
+                if satisfied && *old_evidence != self.all_evidence {
+                    proof_path(old_evidence, eid, &self.pages, &mut pages)?;
+                }
                 observations.push(CopyObservation { evidence: bytes, physical_id: physical });
             }
             covered.extend(pages.iter().map(|p| p.as_ptr()));
             paths.push((copy, pages, observations));
         }
-        let mut extra = self
+        let extra = self
             .pages
             .values()
             .filter(|v| !covered.contains(&v.as_ptr()))
             .map(Vec::as_slice)
             .collect::<Vec<_>>();
-        let per = extra.len().div_ceil(paths.len() + self.deleted.len());
-        for (_, pages, _) in &mut paths {
-            pages.extend(extra.drain(extra.len().saturating_sub(per)..));
-        }
         let candidates: Vec<_> = paths
             .iter()
             .map(|(copy, pages, observations)| ObservedCandidate {
@@ -363,43 +358,27 @@ impl Checkpoint<'_> {
                 },
             })
             .collect();
-        if !self.deleted.is_empty() {
+        let mut deletion_pages = Vec::new();
+        let deleted = if self.deleted.is_empty() {
+            None
+        } else {
             let delta = self.delta.as_ref().ok_or(Error::Inventory)?;
             for owner in &self.deleted {
-                delta.path(owner.resource(), &mut extra)?;
+                delta.path(owner.resource(), &mut deletion_pages)?;
             }
-            let deleted = crate::dispatch::DeletionProof {
+            Some(crate::dispatch::DeletionProof {
                 before: &self.deleted,
                 checkpoint: &self.checkpoint,
                 head: &self.head,
-                pages: &extra,
-            };
-            return Ok(if candidates.is_empty() {
-                w.registry.prepare_deleted(
-                    w.grant,
-                    &self.reader,
-                    self.predecessor,
-                    &self.manifest,
-                    deleted,
-                    w.clock,
-                )?
-            } else {
-                w.registry.prepare_mixed(
-                    w.grant,
-                    &self.reader,
-                    self.predecessor,
-                    &self.manifest,
-                    crate::dispatch::MixedProof { observed: &candidates, deleted },
-                    w.clock,
-                )?
-            });
-        }
-        Ok(w.registry.prepare_observed(
+                pages: &deletion_pages,
+            })
+        };
+        Ok(w.registry.prepare_registered(
             w.grant,
             &self.reader,
-            self.predecessor,
-            &self.manifest,
-            &candidates,
+            (self.predecessor, &self.manifest),
+            (&self.checkpoint, &self.head, &extra),
+            (&candidates, deleted, self.policies),
             w.clock,
         )?)
     }
@@ -504,8 +483,17 @@ impl Deployment<'_> {
         let graph = reader.open_present(
             &mut entries,
             roots.journal_root.as_deref(),
-            |id| plan.dispatch(id).is_some_and(|step| outstanding.get(&step.resource).is_some_and(|o|o.dispatch.is_none())),
-            |id| self.no_call(id) && plan.dispatch(id).is_some_and(|step| !outstanding.contains_key(&step.resource)),
+            |id| {
+                plan.dispatch(id).is_some_and(|step| {
+                    outstanding.get(&step.resource).is_some_and(|o| o.dispatch.is_none())
+                })
+            },
+            |id| {
+                self.no_call(id)
+                    && plan
+                        .dispatch(id)
+                        .is_some_and(|step| !outstanding.contains_key(&step.resource))
+            },
             |id| self.reductions.get(&id) == Some(&crate::dispatch::ResolutionMode::Reduced),
             |id| match &mut source {
                 Source::Local(w) => w.registry.read_dispatch(g, plan, id, w.clock),
@@ -729,10 +717,16 @@ impl Deployment<'_> {
                 });
         let remote = matches!(source, Source::Remote { .. });
         let build = |read: &ReadPage<'_>| {
-            let rows: Vec<_> = generations
+            let mut rows: Vec<_> = generations
                 .keys()
                 .map(|&id| (id, survivors.get(&id).map(|c| c.resource.as_ref())))
                 .collect();
+            if !self.batch.policies.is_empty() {
+                rows.extend(
+                    self.batch.policies.iter().map(|(&id, (_, v))| (id, Some(v.as_slice()))),
+                );
+                rows.sort_unstable_by_key(|row| row.0);
+            }
             let resources = ResourceIndexPlan::build(root("resources"), &rows, read)?;
             let owners: Vec<_> = generations
                 .keys()
@@ -828,6 +822,12 @@ impl Deployment<'_> {
                 build(read)?
             }
         };
+        // Policy edits affect an existing slot, but do not dirty a producer.
+        for (&id, &(generation, _)) in &self.batch.policies {
+            if generations.insert(id, generation).is_some() {
+                return Err(Error::Inventory);
+            }
+        }
         let mut affected_pages = remote.then(BTreeMap::new);
         let affected = crate::dispatch::ordered_pages(
             generations.iter().map(|(&id, &n)| (id, n)),
@@ -852,6 +852,7 @@ impl Deployment<'_> {
             head,
             checkpoint,
             survivors,
+            policies: &self.batch.policies,
             deleted: removals.into_values().collect(),
             pages,
             affected: affected_pages,

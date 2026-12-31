@@ -57,6 +57,8 @@ pub struct Batch<'a> {
     pub(super) bound: BoundPlan<'a>,
     pub(super) approvals: Approvals,
     pub(super) basis: DispatchBasis,
+    // Existing owner generation and a sealed resource version, never a provider intent.
+    pub(super) policies: BTreeMap<ResourceId, (u64, Vec<u8>)>,
     pub(super) copies: BTreeMap<DispatchId, EvidenceId>,
     pub(super) owners: BTreeMap<ResourceId, crate::ownership::Owner>,
     pub(super) prior_resources: u64,
@@ -293,6 +295,7 @@ impl<'a> Plan<'a> {
             )?
         };
         let mut work = Vec::new();
+        let mut policy_changes = Vec::new();
         for step in &self.steps {
             if maintenance
                 && (step.props.is_some()
@@ -334,7 +337,18 @@ impl<'a> Plan<'a> {
             };
             let current = old.map(|p| field(p, "current")).transpose()?;
             match step.action {
-                Action::Noop => {}
+                Action::Noop => {
+                    let previous = self.previous.get(&id).ok_or(Error::Inventory)?;
+                    if previous.row.removal != step.removal || previous.safeguard != step.removal {
+                        let owner = snapshot.owner(id).ok_or(Error::Inventory)?;
+                        let live = owner.instances().first().ok_or(Error::Inventory)?;
+                        if live.id != instance(current.ok_or(Error::Inventory)?)? {
+                            return Err(Error::Stale);
+                        }
+                        targets.push((id, live.evidence));
+                        policy_changes.push((id, live.evidence, step.removal));
+                    }
+                }
                 Action::Create => push("create", None)?,
                 Action::Update => push("update", current)?,
                 Action::Replace { delete_first } => push(
@@ -364,6 +378,20 @@ impl<'a> Plan<'a> {
             return Err(Error::Inventory);
         }
         let basis = load(&snapshot, &base, &targets, &mut work.iter().map(|row| row.2))?;
+        let mut policies = BTreeMap::new();
+        for (id, evidence, removal) in policy_changes {
+            let (frame, _) = basis.frames(id, evidence).ok_or(Error::Inventory)?;
+            let slot = Slot::new("resource", id, None)?;
+            let prior = key.open(frame, &slot)?;
+            let mut payload = prior.payload()?.clone();
+            let Some(Value::Map(current)) = payload.get_mut("current") else {
+                return Err(Error::Inventory);
+            };
+            current.insert("safeguard".into(), policy(removal));
+            payload.insert("policy".into(), policy(removal));
+            let frame = key.seal(&prior.with_payload(payload)?, &slot)?;
+            policies.insert(id, (basis.generation(id).ok_or(Error::Inventory)?, frame));
+        }
         let mut records = Vec::with_capacity(work.len());
         let mut copies = BTreeMap::new();
         let mut last = BTreeMap::new();
@@ -511,6 +539,7 @@ impl<'a> Plan<'a> {
             bound,
             approvals,
             basis,
+            policies,
             copies,
         })
     }

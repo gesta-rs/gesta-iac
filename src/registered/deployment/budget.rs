@@ -55,6 +55,11 @@ impl Batch<'_> {
         }
         let mut publication = HEADERS;
         let mut updates_only = true;
+        for (&resource, (_, frame)) in &self.policies {
+            key.open(frame, &crate::record::Slot::new("resource", resource, None)?)?;
+            pin(&mut publication, frame)?;
+            add(&mut publication, INDEX_ROW)?;
+        }
         for &id in self.approvals.order() {
             let intent = self.approvals.intent(id).ok_or(Error::Inventory)?;
             let record = plan.open_intent(&self.pin.binding, key, id, intent)?;
