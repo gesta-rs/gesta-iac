@@ -149,6 +149,10 @@ pub(super) async fn probe(
         prior: prior.map(|copy| field(copy, "attrs")).transpose()?,
     };
     let physical = provider.observe_copy(&cx, request).await?;
+    let bounds = field(approved, "provider_bounds")?.map()?;
+    if physical.len() as u64 > field(bounds, "locator_bytes")?.uint()? {
+        return Err(Denied::Capacity.into());
+    }
     // An update keeps the old copy. A create-first replacement coexists with it.
     if matches!(action, "update" | "replace_create_first") {
         let before = field(field(approved, "preflight")?.map()?, "physical_id")?.text()?;

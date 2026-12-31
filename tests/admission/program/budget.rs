@@ -2,6 +2,48 @@ use super::*;
 use gesta_iac::registered::{Budget, Error as Preparation};
 
 #[test]
+fn a_physical_id_must_fit_the_locator_quote_even_after_retry() {
+    use pollster::FutureExt;
+    both(QUOTA, |a, b, g| {
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        let secret = Key::generate().unwrap();
+        let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+        let sends = Rc::new(Cell::new(0));
+        let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
+        let mut stack = Stack::new(binding.address().clone());
+        stack.add("mail", queue(1));
+        let (plan, _) = a
+            .deployment_snapshot(&binding, &key)
+            .unwrap()
+            .plan(&stack, &providers, BTreeMap::new())
+            .unwrap();
+        let w = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
+        let run = plan
+            .compile(&w, open().operation, |d| {
+                let mut q = quote(d)?;
+                q.locator_bytes = q.lookup.len() as u64;
+                Ok(q)
+            })
+            .unwrap()
+            .prepare(&w, Budget { publication_bytes: 131072, emergency_bytes: 4096 })
+            .unwrap();
+        for registry in [a, b] {
+            assert!(matches!(
+                run.execute(&Writer { registry, ..w }).block_on(),
+                Err(Preparation::Dispatch(gesta_iac::dispatch::Error::Capacity))
+            ));
+            assert_eq!(sends.get(), 1);
+            let approvals = run.batch().approvals();
+            let saved = registry
+                .read_dispatch(&g, approvals.plan(), approvals.order()[0], w.clock)
+                .unwrap();
+            assert_eq!(saved.entry.outcome, "observed");
+            assert_eq!(registry.current_base(&binding).unwrap().head, base().head);
+        }
+    });
+}
+
+#[test]
 fn underfunded_deployments_never_open_or_send() {
     both(QUOTA, |a, b, g| {
         let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
