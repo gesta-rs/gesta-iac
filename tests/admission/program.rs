@@ -36,6 +36,16 @@ impl Provider<Queue> for Account {
     async fn delete(&self, _: &Cx, _: &Queue, _: Option<&Value>) -> Result<(), ProviderError> {
         panic!("legacy delete")
     }
+    async fn recover(
+        &self,
+        cx: &Cx,
+        r: Request<'_>,
+    ) -> Result<gesta_iac::dispatch::Recovery<Value>, ProviderError> {
+        assert_eq!(cx.resource_id(), Some(r.resource));
+        assert_eq!(self.0.get(), 1);
+        assert_eq!(r.lookup, r.instance.to_string().as_bytes());
+        Ok(gesta_iac::dispatch::Recovery::Applied(serde_json::json!({"delay":r.props.delay})))
+    }
 }
 impl CreateProvider<Queue> for Account {
     fn scope(&self) -> &[u8] {
@@ -49,6 +59,9 @@ impl CreateProvider<Queue> for Account {
         assert_eq!(cx.address().stage(), cx.stage());
         assert_eq!(r.lookup, r.instance.to_string().as_bytes());
         self.0.set(self.0.get() + 1);
+        if r.props.delay == 9 {
+            return Err(ProviderError::new("lost create reply"));
+        }
         Ok(serde_json::json!({"delay":r.props.delay}))
     }
 }
@@ -132,15 +145,13 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
         assert_eq!(balance.stage, QUOTA.stage - deployment.reservation().stage_bytes);
         assert_eq!(balance.index, QUOTA.index - deployment.reservation().index_bytes);
         assert_eq!(sends.get(), 0);
-        let write = JournalWrite {
-            frame: deployment.pending(dispatch).unwrap(),
-            expected: None,
-            dirty_generation: Some(dirty.generation),
-        };
-        a.record_create(&g, &c, write, writer.clock).unwrap();
         assert_eq!(
-            driver.create(&c, approved, dirty.generation).block_on().unwrap(),
-            CreateResult::Observed
+            deployment.dispatch(&writer, dispatch).block_on().unwrap(),
+            gesta_iac::registered::Outcome::Observed
+        );
+        assert_eq!(
+            deployment.dispatch(&Writer { registry: b, ..writer }, dispatch).block_on().unwrap(),
+            gesta_iac::registered::Outcome::Observed
         );
         assert_eq!(driver.recover_create(&c).block_on().unwrap(), CreateResult::Observed);
         assert!(driver.create(&c, approved, dirty.generation).block_on().is_err());
@@ -149,6 +160,52 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
             a.read_dispatch(&g, plan, dispatch, writer.clock).unwrap().entry.outcome,
             "observed"
         );
+    });
+}
+
+#[test]
+fn a_successor_needs_no_program_to_settle_a_lost_create_reply() {
+    use gesta_iac::registered::{Budget, Outcome};
+    use pollster::FutureExt;
+    both(QUOTA, |a, b, g| {
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        let secret = Key::generate().unwrap();
+        let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+        let sends = Rc::new(Cell::new(0));
+        let providers = Providers::new().with_registered::<Queue>(Account(sends.clone()));
+        let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
+        let dispatch = {
+            let mut stack = Stack::new(binding.address().clone());
+            stack.add("mail", Queue { delay: 9 });
+            let (preview, _) = a
+                .deployment_snapshot(&binding, &key)
+                .unwrap()
+                .plan(&stack, &providers, BTreeMap::new())
+                .unwrap();
+            let deployment = preview
+                .compile(&writer, open().operation, quote)
+                .unwrap()
+                .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+                .unwrap();
+            let id = deployment.batch().approvals().order()[0];
+            deployment.admit(&writer).unwrap();
+            assert_eq!(deployment.dispatch(&writer, id).block_on().unwrap(), Outcome::Unknown);
+            id
+        };
+        let later = || g.expires_ms;
+        let successor = b.acquire(g.stage, from_value(body("takeover")).unwrap(), later).unwrap();
+        let next = Writer { registry: b, grant: &successor, key: &key, clock: &later };
+        let plan = b.recover_plan(&successor, later).unwrap();
+        assert!(writer.recover(&binding, &providers, &plan, dispatch).block_on().is_err());
+        assert_eq!(
+            next.recover(&binding, &providers, &plan, dispatch).block_on().unwrap(),
+            Outcome::Observed
+        );
+        assert_eq!(
+            a.read_dispatch(&successor, &plan, dispatch, later).unwrap().entry.outcome,
+            "observed"
+        );
+        assert_eq!(sends.get(), 1);
     });
 }
 

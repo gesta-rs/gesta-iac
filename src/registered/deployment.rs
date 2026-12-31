@@ -31,7 +31,7 @@ fn add(total: &mut u64, amount: u64) -> Result<(), Error> {
     Ok(())
 }
 impl<'a> Batch<'a> {
-    fn check(&self, w: &Writer<'_>) -> Result<(), Error> {
+    pub(super) fn check(&self, w: &Writer<'_>) -> Result<(), Error> {
         let binding = &self.pin.binding;
         let g = w.grant;
         if binding.store() != g.store
@@ -207,8 +207,15 @@ impl<'a> Deployment<'a> {
                 .ok_or(Error::Inventory)??;
         }
         let members: Vec<_> = members.into_iter().collect();
-        let mut dirty = self.batch.base.dirty.clone();
-        for (n, chunk) in members.chunks(256).enumerate() {
+        let mut dirty = registry.dispatch_roots(g, plan, clock)?.dirty;
+        let completed =
+            dirty.generation.checked_sub(self.batch.base.dirty.generation).ok_or(Error::Stale)?;
+        if completed > members.len().div_ceil(256) as u64
+            || dirty.root != dirty_root(members.iter().copied().take((completed as usize) * 256))?
+        {
+            return Err(Error::Stale);
+        }
+        for (n, chunk) in members.chunks(256).enumerate().skip(completed as usize) {
             let root = dirty_root(members.iter().copied().take(n * 256 + chunk.len()))?
                 .ok_or(Error::Inventory)?;
             dirty = registry.mark_dirty(g, plan, dirty.generation, chunk, &root, clock)?;

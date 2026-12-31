@@ -41,6 +41,7 @@ pub struct Quote {
 pub struct Batch<'a> {
     pub(super) base: Base,
     pub(super) pin: reservation::Pin,
+    pub(super) providers: &'a super::Providers,
     pub(super) declarations: Vec<Row>,
     pub(super) bound: BoundPlan<'a>,
     pub(super) approvals: Approvals,
@@ -378,6 +379,15 @@ impl<'a> Plan<'a> {
             }
         }
         let approvals = Approvals::seal(binding, writer.key, operation, records)?;
-        Ok(Batch { base, pin: self.pin.clone(), declarations, bound, approvals, basis, copies })
+        Ok(Batch {
+            base,
+            pin: self.pin.clone(),
+            providers: self.providers,
+            declarations,
+            bound,
+            approvals,
+            basis,
+            copies,
+        })
     }
 }
