@@ -7,6 +7,7 @@ mod deployment;
 pub use deployment::{Budget, Deployment};
 mod dispatcher;
 pub use dispatcher::Dispatcher;
+mod observe;
 mod previous;
 mod resolution;
 mod run;

@@ -1,7 +1,10 @@
-use super::{Erased, Resource, Typed};
+use super::{Cx, Erased, Owner, Resource, Typed};
 use crate::{
-    dispatch::{Create, CreateResult, Existing, ExistingProvider, ExistingResult, Retry},
-    record::Map,
+    dispatch::{
+        Create, CreateResult, Error as Denied, Existing, ExistingProvider, ExistingResult,
+        RecoveryRequest, Retry,
+    },
+    record::{Map, Value},
     registry::{Error, Grant, Registry},
 };
 use futures_util::future::LocalBoxFuture;
@@ -11,6 +14,16 @@ type Dispatch<'a, T> = LocalBoxFuture<'a, Result<T, Error>>;
 /// The same provider used for planning, with the resource type retained for registry calls.
 pub(crate) trait Registered: Erased {
     fn scope(&self) -> &[u8];
+
+    /// Decode the settled copy's props and the original prior attrs for a read-only probe.
+    fn observe_copy<'a>(
+        &'a self,
+        registry: &'a Registry,
+        grant: &'a Grant,
+        cx: &'a Cx,
+        request: RecoveryRequest<'a, Value, Value>,
+        clock: &'a dyn Fn() -> u64,
+    ) -> Dispatch<'a, String>;
 
     fn execute_create<'a>(
         &'a self,
@@ -61,6 +74,52 @@ pub(crate) trait Registered: Erased {
 impl<R: Resource, P: ExistingProvider<R>> Registered for Typed<R, P> {
     fn scope(&self) -> &[u8] {
         self.provider.scope()
+    }
+
+    fn observe_copy<'a>(
+        &'a self,
+        registry: &'a Registry,
+        grant: &'a Grant,
+        cx: &'a Cx,
+        request: RecoveryRequest<'a, Value, Value>,
+        clock: &'a dyn Fn() -> u64,
+    ) -> Dispatch<'a, String> {
+        fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Result<T, Denied> {
+            serde_json::from_slice(value.bytes()?).map_err(|_| Denied::InvalidProps)
+        }
+
+        Box::pin(async move {
+            let props: R = decode(request.props)?;
+            let prior: Option<R::Attrs> = request.prior.map(decode).transpose()?;
+            let request = RecoveryRequest {
+                stage: request.stage,
+                operation: request.operation,
+                resource: request.resource,
+                dispatch: request.dispatch,
+                attempt: request.attempt,
+                intent: request.intent,
+                action: request.action,
+                instance: request.instance,
+                scope: request.scope,
+                lookup: request.lookup,
+                props: &props,
+                prior: prior.as_ref(),
+            };
+            if self.provider.scope() != request.scope {
+                return Err(Denied::ScopeChanged.into());
+            }
+            registry.check_writer(grant, clock)?;
+            let result = self.provider.observe_copy(cx, &request).await;
+            registry.check_writer(grant, clock)?;
+            if self.provider.scope() != request.scope {
+                return Err(Denied::ScopeChanged.into());
+            }
+            let (owner, physical) = result.map_err(|_| Denied::Preflight)?;
+            if owner != Owner::Ours || physical.is_empty() {
+                return Err(Denied::ForeignOwner.into());
+            }
+            Ok(physical)
+        })
     }
 
     fn execute_create<'a>(

@@ -68,10 +68,15 @@ impl CreateProvider<Queue> for Account {
 impl ExistingProvider<Queue> for Account {
     async fn observe_copy(
         &self,
-        _: &Cx,
-        _: &Request<'_>,
+        cx: &Cx,
+        r: &Request<'_>,
     ) -> Result<(Owner, String), ProviderError> {
-        panic!("unexpected prior copy")
+        assert_eq!(cx.resource_id(), Some(r.resource));
+        assert_eq!(cx.instance_id(), r.instance.to_string());
+        assert_eq!(r.lookup, cx.instance_id().as_bytes());
+        assert_eq!(cx.fqn(), "mail");
+        assert_eq!(self.0.get(), 1);
+        Ok((Owner::Ours, format!("queue-{}", r.instance)))
     }
     async fn update_copy(&self, _: &Cx, _: &Request<'_>) -> Result<Value, ProviderError> {
         panic!("unexpected update")
@@ -154,6 +159,10 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
             gesta_iac::registered::Outcome::Observed
         );
         assert_eq!(driver.recover_create(&c).block_on().unwrap(), CreateResult::Observed);
+        assert_eq!(
+            writer.observe(&binding, &providers, plan, dispatch).block_on().unwrap(),
+            format!("queue-{}", batch.declarations()[0].instance().unwrap())
+        );
         assert!(driver.create(&c, approved, dirty.generation).block_on().is_err());
         assert_eq!(sends.get(), 1);
         assert_eq!(
@@ -196,6 +205,7 @@ fn a_successor_needs_no_program_to_settle_a_lost_create_reply() {
         let successor = b.acquire(g.stage, from_value(body("takeover")).unwrap(), later).unwrap();
         let next = Writer { registry: b, grant: &successor, key: &key, clock: &later };
         let plan = b.recover_plan(&successor, later).unwrap();
+        assert!(next.observe(&binding, &providers, &plan, dispatch).block_on().is_err());
         assert!(writer.recover(&binding, &providers, &plan, dispatch).block_on().is_err());
         assert_eq!(
             next.recover(&binding, &providers, &plan, dispatch).block_on().unwrap(),
@@ -204,6 +214,12 @@ fn a_successor_needs_no_program_to_settle_a_lost_create_reply() {
         assert_eq!(
             a.read_dispatch(&successor, &plan, dispatch, later).unwrap().entry.outcome,
             "observed"
+        );
+        assert!(
+            next.observe(&binding, &providers, &plan, dispatch)
+                .block_on()
+                .unwrap()
+                .starts_with("queue-")
         );
         assert_eq!(sends.get(), 1);
     });

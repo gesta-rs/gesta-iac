@@ -37,6 +37,39 @@ pub(in crate::registry::capacity) struct Published {
 }
 
 impl Registry {
+    /// Resolve a provider's context from the exact journaled declaration, not its
+    /// display name. A reservation from another operation cannot supply the context.
+    pub fn dispatch_declaration(
+        &self,
+        g: &Grant,
+        plan: &crate::capacity::FrozenPlan,
+        id: crate::identity::DispatchId,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Row, Error> {
+        self.read(|s| {
+            s.check_writer(g, clock())?;
+            g.authorize(crate::registry::Action::Observe, plan.operation(), None, None)?;
+            let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+            let work = book.checked(g, plan)?;
+            let step = plan.dispatch(id).ok_or(Error::OutsideScope)?;
+            if work.journal.slots.get(&id).is_none_or(|slot| slot.entry.resource != step.resource) {
+                return Err(Error::OutsideScope);
+            }
+            let row = if step.action() == "create" {
+                s.pending
+                    .get(&g.stage)
+                    .filter(|p| p.operation() == plan.operation())
+                    .and_then(|p| p.by_resource(step.resource))
+            } else {
+                book.published
+                    .get(&g.stage)
+                    .filter(|p| p.base == work.base)
+                    .and_then(|p| p.declarations.get(&step.resource))
+            };
+            row.cloned().ok_or(Error::ReservationMismatch)
+        })
+    }
+
     /// Read a clean graph in one critical section. A local preview writes neither
     /// pins nor leases. Provider code runs only after releasing the read lock.
     pub fn deployment_snapshot(
