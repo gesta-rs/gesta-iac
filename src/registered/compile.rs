@@ -59,6 +59,8 @@ pub struct Batch<'a> {
     pub(super) basis: DispatchBasis,
     pub(super) copies: BTreeMap<DispatchId, EvidenceId>,
     pub(super) owners: BTreeMap<ResourceId, crate::ownership::Owner>,
+    pub(super) prior_resources: u64,
+    pub(super) prior_copies: u64,
     pub(super) maintenance: bool,
 }
 impl<'a> Batch<'a> {
@@ -200,9 +202,16 @@ impl<'a> Plan<'a> {
         let snapshot = registry.deployment_snapshot(binding, writer.key)?;
         self.check_scope(registry, writer.grant, &snapshot.pin, operation, writer.clock)?;
         let base = registry.current_base(binding)?;
-        self.compile_from(snapshot, base, writer.key, operation, quote, |_, base, targets| {
-            registry.dispatch_basis(binding, base, targets)
-        })
+        self.compile_from(
+            snapshot,
+            base,
+            writer.key,
+            operation,
+            quote,
+            |_, base, targets, affected| {
+                registry.deployment_basis(binding, base, targets, affected)
+            },
+        )
     }
 
     /// Compile from a fresh snapshot acquired after the lease. Recheck the
@@ -228,8 +237,8 @@ impl<'a> Plan<'a> {
             writer.key,
             operation,
             quote,
-            |s, base, targets| {
-                DispatchBasis::from_pinned(writer.head, base, s, targets, writer.read)
+            |s, base, targets, affected| {
+                DispatchBasis::from_pinned(writer.head, base, s, targets, affected, writer.read)
             },
         )
     }
@@ -245,6 +254,7 @@ impl<'a> Plan<'a> {
             &super::Snapshot,
             &Base,
             &[(ResourceId, EvidenceId)],
+            &mut dyn Iterator<Item = ResourceId>,
         ) -> Result<DispatchBasis, crate::registry::Error>,
     ) -> Result<Batch<'a>, Error> {
         let binding = &self.pin.binding;
@@ -349,7 +359,7 @@ impl<'a> Plan<'a> {
         if maintenance && work.is_empty() {
             return Err(Error::Inventory);
         }
-        let basis = load(&snapshot, &base, &targets)?;
+        let basis = load(&snapshot, &base, &targets, &mut work.iter().map(|row| row.2))?;
         let mut records = Vec::with_capacity(work.len());
         let mut copies = BTreeMap::new();
         let mut last = BTreeMap::new();
@@ -486,6 +496,11 @@ impl<'a> Plan<'a> {
             base,
             pin: self.pin.clone(),
             owners,
+            prior_resources: self.previous.len() as u64,
+            prior_copies: snapshot.owners.values().try_fold(0u64, |n, owner| {
+                n.checked_add(owner.instances().len() as u64)
+                    .ok_or(crate::registry::Error::Capacity(crate::capacity::Error::Overflow))
+            })?,
             maintenance,
             providers: self.providers,
             declarations,

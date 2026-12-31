@@ -6,6 +6,9 @@ use gesta_iac::{
 };
 use std::{cell::Cell, rc::Rc};
 
+#[path = "program/budget.rs"]
+mod budget;
+
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 struct Queue {
     delay: gesta_iac::Input<u32>,

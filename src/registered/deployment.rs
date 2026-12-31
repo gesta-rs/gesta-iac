@@ -3,13 +3,16 @@ use crate::{
     capacity::{Bounds, Dirty, Error as Limit, OPENING_BYTES, Open, Receipt, Reservation, Step},
     dispatch::{Existing, ReleaseState, ResolutionMode, dirty_root, field},
     identity::{CapacityId, DispatchId, OperationId},
-    record::{MAX_FRAME, transport},
+    record::transport,
     registry::{self, Action},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Additional space for checkpoint records, the publication walk and emergency recovery.
-/// Frozen pages, dispatch records, provider outcomes and store overhead are charged separately.
+mod budget;
+
+/// Allowances for the checkpoint and a reusable unknown-effect slot. Preparation
+/// rejects either shortfall before opening the operation. Frozen pages, predecessor
+/// index paths, dispatch records, provider outcomes and store overhead cost extra.
 pub struct Budget {
     pub publication_bytes: u64,
     pub emergency_bytes: u64,
@@ -27,10 +30,6 @@ pub struct Deployment<'a> {
     pub(super) reductions: BTreeMap<DispatchId, ResolutionMode>,
 }
 
-fn add(total: &mut u64, amount: u64) -> Result<(), Error> {
-    *total = total.checked_add(amount).ok_or(registry::Error::Capacity(Limit::Overflow))?;
-    Ok(())
-}
 impl<'a> Batch<'a> {
     fn check_binding(
         &self,
@@ -90,35 +89,7 @@ impl<'a> Batch<'a> {
             CapacityId::candidate().map_err(|_| super::reservation::Error::Allocation)?;
         let request =
             OperationId::candidate().map_err(|_| super::reservation::Error::Allocation)?;
-        let mut bounds = Bounds {
-            engine_bytes: budget.publication_bytes,
-            emergency_bytes: budget.emergency_bytes,
-            provider_outcomes: 0,
-            recovery_locators: 0,
-            index: costs.required(plan.resources()).map_err(registry::Error::from)?,
-        };
-        if budget.emergency_bytes == 0 {
-            return Err(registry::Error::Capacity(Limit::InvalidQuote).into());
-        }
-        for page in plan.pages.values() {
-            add(&mut bounds.engine_bytes, page.len() as u64 + 64)?;
-        }
-        for &id in self.approvals.order() {
-            let intent = self.approvals.intent(id).ok_or(Error::Inventory)?;
-            let record = plan.open_intent(binding, key, id, intent)?;
-            let limits = field(record.payload()?, "provider_bounds")?.map()?;
-            let outcome = field(limits, "outcome_bytes")?.uint()?;
-            let locator = field(limits, "locator_bytes")?.uint()?;
-            if outcome > MAX_FRAME as u64 || locator > MAX_FRAME as u64 {
-                return Err(registry::Error::Capacity(Limit::TooLarge).into());
-            }
-            add(&mut bounds.provider_outcomes, outcome)?;
-            add(&mut bounds.recovery_locators, locator)?;
-            add(
-                &mut bounds.engine_bytes,
-                4 * ((intent.len() as u64).div_ceil(3) + outcome.div_ceil(3)),
-            )?;
-        }
+        let bounds = self.preflight(key, budget, costs)?;
         let reservation =
             bounds.quote(capacity, costs.stage_overhead).map_err(registry::Error::from)?;
         if free.is_some_and(|f| {
@@ -182,6 +153,11 @@ impl<'a> Batch<'a> {
                 }
             }
             pending.insert(id, plan.pending(binding, key, id, intent, predecessor, reservation)?);
+        }
+        // Pending and unknown carry identical data and equal-length outcome labels.
+        // One slot suffices: each immutable version is also charged to provider_outcomes.
+        if pending.values().any(|frame| frame.len() as u64 > bounds.emergency_bytes) {
+            return Err(registry::Error::Capacity(Limit::Underquoted).into());
         }
         let opening = Open {
             operation: plan.operation(),
