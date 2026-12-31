@@ -1,6 +1,8 @@
 //! Read-only planning against a registered stage. Paths identify declarations, never
 //! provider copies. Only the reservation transaction binds new paths to durable ids.
 
+mod dispatcher;
+pub use dispatcher::Dispatcher;
 mod previous;
 mod resolution;
 

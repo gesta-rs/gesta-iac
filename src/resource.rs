@@ -15,6 +15,9 @@ use crate::names::{clean, physical_name};
 use crate::plan::Action;
 use crate::state::ResourceState;
 
+mod registered;
+pub(crate) use registered::Registered;
+
 /// A kind of infrastructure. The implementing type is the resource's *props*: what you declare.
 /// [`Resource::Attrs`] is what the provider reports back once it exists (ids, URLs, ...), and
 /// what other resources can reference with [`Handle::output`](crate::Handle::output).
@@ -699,6 +702,20 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
     }
 }
 
+enum Entry {
+    Ordinary(Box<dyn Erased>),
+    Registered(Box<dyn Registered>),
+}
+
+impl Entry {
+    fn erased(&self) -> &dyn Erased {
+        match self {
+            Self::Ordinary(provider) => provider.as_ref(),
+            Self::Registered(provider) => provider.as_ref(),
+        }
+    }
+}
+
 /// The providers a run can use, keyed by [`Resource::TYPE`]. Destroy and orphan deletes find
 /// providers from the type stored in state, so a provider must stay registered for as long as
 /// any resource of its type may exist.
@@ -706,7 +723,7 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
 /// The engine's own resource types are registered from the start:
 /// [`GeneratedSecret`](crate::GeneratedSecret).
 pub struct Providers {
-    by_type: BTreeMap<&'static str, Box<dyn Erased>>,
+    by_type: BTreeMap<&'static str, Entry>,
     duplicates: Vec<&'static str>,
 }
 
@@ -723,21 +740,44 @@ impl Providers {
     }
 
     /// Register the provider for `R`. Registering a type twice is reported when planning.
-    pub fn with<R: Resource>(mut self, provider: impl Provider<R>) -> Self {
-        let erased = Typed { provider, _resource: PhantomData };
-        if self.by_type.insert(R::TYPE, Box::new(erased)).is_some() {
-            self.duplicates.push(R::TYPE);
+    pub fn with<R: Resource>(self, provider: impl Provider<R>) -> Self {
+        let typed = Typed::<R, _> { provider, _resource: PhantomData };
+        self.insert(R::TYPE, Entry::Ordinary(Box::new(typed)))
+    }
+
+    /// Register one provider for both ordinary calls and journaled dispatch.
+    /// Use this instead of [`Self::with`] for the same resource type.
+    pub fn with_registered<R: Resource>(
+        self,
+        provider: impl crate::dispatch::ExistingProvider<R>,
+    ) -> Self {
+        let typed = Typed::<R, _> { provider, _resource: PhantomData };
+        self.insert(R::TYPE, Entry::Registered(Box::new(typed)))
+    }
+
+    fn insert(mut self, token: &'static str, entry: Entry) -> Self {
+        if self.by_type.insert(token, entry).is_some() {
+            self.duplicates.push(token);
         }
         self
     }
 
     pub(crate) fn get(&self, resource_type: &str) -> Option<&dyn Erased> {
-        self.by_type.get(resource_type).map(|p| &**p)
+        self.by_type.get(resource_type).map(Entry::erased)
+    }
+
+    pub(crate) fn registered(&self, token: &str) -> Option<&dyn Registered> {
+        match self.by_type.get(token)? {
+            Entry::Registered(provider) if !self.duplicates.contains(&token) => {
+                Some(provider.as_ref())
+            }
+            _ => None,
+        }
     }
 
     /// Every provider, by type.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&'static str, &dyn Erased)> {
-        self.by_type.iter().map(|(t, p)| (*t, &**p))
+        self.by_type.iter().map(|(t, p)| (*t, p.erased()))
     }
 
     pub(crate) fn duplicates(&self) -> &[&'static str] {

@@ -238,6 +238,27 @@ fn prepared(action: &str, test: impl Fn(&Registry, &Registry, Grant, Existing<'_
 }
 
 #[test]
+fn dispatch_by_token_requires_one_journaled_provider() {
+    use gesta_iac::{Providers, registered::Dispatcher};
+    prepared("update", |a, b, g, c, account| {
+        let now = || 3000;
+        let ordinary = Providers::new().with::<Queue>(account);
+        assert!(Dispatcher::new(&ordinary, Queue::TYPE, a, &g, &now).is_err());
+        assert!(!b.read_dispatch(&g, c.plan, c.dispatch, now).unwrap().admitted);
+    });
+    prepared("update", |a, b, g, c, account| {
+        let now = || 3000;
+        let approved = account.approved.clone();
+        let registered = Providers::new().with_registered::<Queue>(account);
+        let driver = Dispatcher::new(&registered, Queue::TYPE, a, &g, &now).unwrap();
+        assert_eq!(driver.scope(), approved["scope"].bytes().unwrap());
+        assert_eq!(driver.existing(&c, &approved, 1).block_on().unwrap(), Outcome::Observed);
+        assert!(driver.existing(&c, &approved, 1).block_on().is_err());
+        assert_eq!(b.read_dispatch(&g, c.plan, c.dispatch, now).unwrap().entry.outcome, "observed");
+    });
+}
+
+#[test]
 fn only_the_observed_owned_copy_can_be_updated_or_deleted() {
     for action in ["update", "delete", "cleanup"] {
         prepared(action, |a, b, g, c, mut account| {
