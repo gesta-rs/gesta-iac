@@ -1,7 +1,6 @@
 //! The memory and file backends share a lock, but commit one participant transition
 //! at a time. No debit is rolled back just because the next transaction failed.
 mod journal;
-pub(super) use journal::{InventoryPage, version};
 use super::{Error, Grant, Mode, Registry, State};
 use crate::{
     capacity::{
@@ -13,6 +12,8 @@ use crate::{
     record::MAX_COUNTER,
     reservation::Row,
 };
+pub use journal::DispatchBasis;
+pub(super) use journal::{InventoryPage, version};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};

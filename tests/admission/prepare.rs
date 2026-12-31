@@ -593,6 +593,23 @@ pub(super) fn check(
         }
         let snapshot = b.deployment_snapshot(binding, key).unwrap();
         let id = after.resource();
+        let copy = after.instances()[0].evidence;
+        let base = b.current_base(binding).unwrap();
+        let basis = b.dispatch_basis(binding, &base, &[(id, copy), (id, copy)]).unwrap();
+        assert_eq!(basis.generation(id), Some(after.generation()));
+        basis
+            .prior(id, copy, |proof| {
+                assert_eq!(proof.resource, resource);
+                assert_eq!(proof.evidence, evidence[0]);
+                assert_eq!(proof.pages.len(), 3);
+                assert_eq!(digest(&serde_json::from_slice(proof.head).unwrap()), base.head);
+            })
+            .unwrap();
+        let other = gesta_iac::identity::EvidenceId::candidate().unwrap();
+        assert!(matches!(
+            b.dispatch_basis(binding, &base, &[(id, other)]),
+            Err(Error::Dispatch(D::StaleOwner))
+        ));
         assert_eq!(
             snapshot.declarations().rows().find(|r| r.resource() == id).unwrap().instance(),
             Some(after.instances()[0].id)

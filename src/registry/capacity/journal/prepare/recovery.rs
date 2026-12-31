@@ -1,6 +1,6 @@
 use super::{
-    Action, Denied, Error, Grant, Published, Refusal, Registry, Value, counter, digest, dispatch,
-    transport, version,
+    Action, Denied, Error, Grant, Published, Refusal, Registry, Value, counter, digest, transport,
+    version,
 };
 use crate::{
     capacity::FrozenPlan, dispatch::RecoveredExisting, identity::DispatchId, record::MAX_FRAME,
@@ -9,9 +9,6 @@ use crate::{
 impl Published {
     pub(super) fn object(&self, id: &str) -> Result<Vec<u8>, Denied> {
         self.objects.read(id)
-    }
-    fn frame(&self, entry: &Value) -> Result<Vec<u8>, Denied> {
-        frame(entry, |id| self.object(id))
     }
 }
 
@@ -100,34 +97,9 @@ impl Registry {
             if prior.base != w.base {
                 return Err(Refusal::StalePlan.into());
             }
-            let owner = book.published_owner(step.resource).ok_or(Denied::StaleOwner)?;
             let evidence_id = binding.evidence;
-            if owner.stage() != g.stage
-                || !owner.instances().iter().any(|copy| copy.evidence == evidence_id)
-            {
-                return Err(Denied::StaleOwner.into());
-            }
-            let roots = prior.head.get("roots").ok_or(Denied::InvalidIndex)?;
-            let root = |name: &str| roots.get(name).ok_or(Denied::InvalidIndex);
-            let mut pages = Vec::new();
-            let read = |hash: &str| prior.object(hash);
-            let resource = prior.frame(&dispatch::read_path(
-                root("resources")?,
-                step.resource,
-                read,
-                Some(&mut pages),
-            )?)?;
-            let generation =
-                dispatch::read_path(root("ownership")?, step.resource, read, Some(&mut pages))?;
-            if generation.as_u64() != Some(owner.generation()) {
-                return Err(Denied::StaleOwner.into());
-            }
-            let evidence = prior.frame(&dispatch::read_path(
-                root("evidence")?,
-                evidence_id,
-                read,
-                Some(&mut pages),
-            )?)?;
+            let super::basis::PriorFrames { pages, resource, evidence } =
+                prior.prior_frames(book, g.stage, step.resource, evidence_id)?;
             Ok(RecoveredExisting {
                 intent,
                 head: transport::canonical(&prior.head).map_err(Denied::from)?,

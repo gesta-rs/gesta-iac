@@ -2,8 +2,9 @@ mod execution;
 mod existing;
 mod obligations;
 mod prepare;
-pub(super) use prepare::Published;
+pub use prepare::DispatchBasis;
 pub(in crate::registry) use prepare::InventoryPage;
+pub(super) use prepare::Published;
 mod replacement;
 use super::{Error, Grant, Ledger, Mode, Phase, Refusal, Registry, State, Work};
 use crate::{

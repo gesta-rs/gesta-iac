@@ -107,6 +107,14 @@ fn registration_publishes_an_empty_head_before_the_first_lease() {
         a.create_project(from_value(create).unwrap()).unwrap();
         let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
         assert_eq!(b.current_base(&binding).unwrap(), base());
+        let empty = b.dispatch_basis(&binding, &base(), &[]).unwrap();
+        assert_eq!(prepare::digest(&serde_json::from_slice(empty.head()).unwrap()), base().head);
+        let mut stale = base();
+        stale.gate_sequence += 1;
+        assert!(matches!(
+            b.dispatch_basis(&binding, &stale, &[]),
+            Err(Error::Capacity(C::StalePlan))
+        ));
         let secret = Key::generate().unwrap();
         let key = RecordKey::new(binding.stack(), binding.stage(), "preview", &secret).unwrap();
         let stack = gesta_iac::Stack::new(binding.address().clone());
@@ -129,6 +137,7 @@ fn registration_publishes_an_empty_head_before_the_first_lease() {
         a.open_operation(&grant, open(), base(), || 1300).unwrap();
         let page = b.pinned_resources(&binding, &pin, None, 256, || 1400).unwrap();
         assert!(matches!(b.deployment_snapshot(&binding, &key), Err(Error::Recovery)));
+        assert!(matches!(b.dispatch_basis(&binding, &base(), &[]), Err(Error::Recovery)));
         assert!(page.entries.is_empty() && page.next.is_none());
         assert_eq!(b.current_base(&binding).unwrap(), base());
     };

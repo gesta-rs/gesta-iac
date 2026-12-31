@@ -1,0 +1,171 @@
+use super::{Denied, Error, Published, Refusal, Registry, dispatch, recovery, transport};
+use crate::{
+    capacity::Base,
+    dispatch::PriorProof,
+    identity::{EvidenceId, ResourceId, StageBinding, StageId},
+    registry::capacity::Ledger,
+};
+use std::collections::{BTreeMap, btree_map::Entry};
+
+/// Sealed inputs from one clean predecessor. A dispatch must still authenticate
+/// the records against its approved intent and obtain a permit.
+pub struct DispatchBasis {
+    head: Vec<u8>,
+    resources: BTreeMap<ResourceId, ResourceProof>,
+}
+
+struct ResourceProof {
+    generation: u64,
+    resource: Vec<u8>,
+    pages: Vec<Vec<u8>>,
+    copies: BTreeMap<EvidenceId, EvidenceProof>,
+}
+
+struct EvidenceProof {
+    evidence: Vec<u8>,
+    pages: Vec<Vec<u8>>,
+}
+
+impl DispatchBasis {
+    pub fn head(&self) -> &[u8] {
+        &self.head
+    }
+
+    pub fn generation(&self, id: ResourceId) -> Option<u64> {
+        Some(self.resources.get(&id)?.generation)
+    }
+
+    pub fn prior<T>(
+        &self,
+        id: ResourceId,
+        evidence: EvidenceId,
+        with: impl FnOnce(PriorProof<'_>) -> T,
+    ) -> Option<T> {
+        let resource = self.resources.get(&id)?;
+        let copy = resource.copies.get(&evidence)?;
+        let pages: Vec<_> = resource.pages.iter().chain(&copy.pages).map(Vec::as_slice).collect();
+        Some(with(PriorProof {
+            head: &self.head,
+            pages: &pages,
+            resource: &resource.resource,
+            evidence: &copy.evidence,
+            evidence_id: evidence,
+        }))
+    }
+}
+
+impl Registry {
+    /// Read only the requested held copies, sharing resource and ownership paths
+    /// across copies of the same resource. No reader pin survives this read.
+    pub fn dispatch_basis(
+        &self,
+        binding: &StageBinding,
+        base: &Base,
+        targets: &[(ResourceId, EvidenceId)],
+    ) -> Result<DispatchBasis, Error> {
+        self.read(|s| {
+            if s.resolve(binding.store(), binding.address())?.as_ref() != Some(binding) {
+                return Err(Error::StaleBinding);
+            }
+            let stage = binding.stage();
+            let book = s.ledger.as_ref();
+            if s.pending.contains_key(&stage)
+                || book.is_some_and(|b| b.operations.contains_key(&stage))
+            {
+                return Err(Error::Recovery);
+            }
+            let initial;
+            let prior = match book.and_then(|b| b.published.get(&stage)) {
+                Some(p) => p,
+                None => {
+                    initial = Published::initial(stage)?;
+                    &initial
+                }
+            };
+            if &prior.base != base {
+                return Err(Refusal::StalePlan.into());
+            }
+            if base.dirty.root.is_some() || !prior.root("availability")?.is_null() {
+                return Err(Error::Recovery);
+            }
+            let mut resources = BTreeMap::new();
+            for &(id, evidence) in targets {
+                let generation =
+                    held_generation(book.ok_or(Denied::StaleOwner)?, stage, id, evidence)?;
+                let proof = match resources.entry(id) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => entry.insert(prior.resource_proof(id, generation)?),
+                };
+                if let Entry::Vacant(entry) = proof.copies.entry(evidence) {
+                    entry.insert(prior.evidence_proof(evidence)?);
+                }
+            }
+            Ok(DispatchBasis {
+                head: transport::canonical(&prior.head).map_err(Denied::from)?,
+                resources,
+            })
+        })
+    }
+}
+
+fn held_generation(
+    book: &Ledger,
+    stage: StageId,
+    id: ResourceId,
+    evidence: EvidenceId,
+) -> Result<u64, Denied> {
+    let owner = book.published_owner(id).ok_or(Denied::StaleOwner)?;
+    if owner.stage() != stage || !owner.instances().iter().any(|copy| copy.evidence == evidence) {
+        return Err(Denied::StaleOwner);
+    }
+    Ok(owner.generation())
+}
+
+pub(super) struct PriorFrames {
+    pub(super) pages: Vec<Vec<u8>>,
+    pub(super) resource: Vec<u8>,
+    pub(super) evidence: Vec<u8>,
+}
+
+impl Published {
+    fn root(&self, name: &str) -> Result<&super::Value, Denied> {
+        self.head.get("roots").and_then(|roots| roots.get(name)).ok_or(Denied::InvalidIndex)
+    }
+
+    fn resource_proof(&self, id: ResourceId, expected: u64) -> Result<ResourceProof, Denied> {
+        let mut pages = Vec::new();
+        let read = |hash: &str| self.object(hash);
+        let entry = dispatch::read_path(self.root("resources")?, id, read, Some(&mut pages))?;
+        let generation = dispatch::read_path(self.root("ownership")?, id, read, Some(&mut pages))?;
+        if generation.as_u64() != Some(expected) {
+            return Err(Denied::StaleOwner);
+        }
+        Ok(ResourceProof {
+            generation: expected,
+            resource: recovery::frame(&entry, read)?,
+            pages,
+            copies: BTreeMap::new(),
+        })
+    }
+
+    fn evidence_proof(&self, evidence: EvidenceId) -> Result<EvidenceProof, Denied> {
+        let mut pages = Vec::new();
+        let read = |hash: &str| self.object(hash);
+        let entry = dispatch::read_path(self.root("evidence")?, evidence, read, Some(&mut pages))?;
+        Ok(EvidenceProof { evidence: recovery::frame(&entry, read)?, pages })
+    }
+
+    pub(super) fn prior_frames(
+        &self,
+        book: &Ledger,
+        stage: StageId,
+        id: ResourceId,
+        evidence: EvidenceId,
+    ) -> Result<PriorFrames, Denied> {
+        let generation = held_generation(book, stage, id, evidence)?;
+        let ResourceProof { mut pages, resource, .. } = self.resource_proof(id, generation)?;
+        let copy = self.evidence_proof(evidence)?;
+        pages.extend(copy.pages);
+        Ok(PriorFrames { pages, resource, evidence: copy.evidence })
+    }
+}

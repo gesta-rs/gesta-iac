@@ -11,6 +11,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+mod basis;
+pub use basis::DispatchBasis;
 mod batches;
 mod closed;
 pub(in crate::registry::capacity) use closed::Published;
