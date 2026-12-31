@@ -323,6 +323,65 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
 }
 
 #[test]
+fn deleting_a_replaced_resource_releases_its_old_copy_in_a_separate_revision() {
+    use gesta_iac::{
+        identity::OperationId,
+        registered::{Budget, Execution},
+    };
+    use pollster::FutureExt;
+    both(QUOTA, |a, b, g| {
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        let secret = Key::generate().unwrap();
+        let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+        let sends = Rc::new(Cell::new(0));
+        let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
+        let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
+        let mut current = None;
+        for (revision, delay) in [(1, Some(1)), (2, Some(11)), (3, None), (4, None)] {
+            let mut stack = Stack::new(binding.address().clone());
+            if let Some(delay) = delay {
+                stack.add("mail", Queue { delay });
+            } else {
+                stack.add("other", Queue { delay: 1 });
+            }
+            let (plan, _) = a
+                .deployment_snapshot(&binding, &key)
+                .unwrap()
+                .plan(&stack, &providers, BTreeMap::new())
+                .unwrap();
+            let batch = plan.compile(&writer, OperationId::candidate().unwrap(), quote).unwrap();
+            assert_eq!(batch.maintenance(), revision == 3);
+            if revision == 3 {
+                assert!(batch.declarations().is_empty());
+            }
+            let run = batch
+                .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+                .unwrap();
+            let outcome = run.execute(&writer).block_on().unwrap();
+            assert_eq!(matches!(outcome, Execution::Maintenance(_)), revision == 3);
+            assert_eq!(run.execute(&writer).block_on().unwrap(), outcome);
+            let snapshot = b.deployment_snapshot(&binding, &key).unwrap();
+            assert_eq!(snapshot.declarations().rows().count(), 1);
+            let row = snapshot.declarations().rows().next().unwrap();
+            let copies = snapshot.owner(row.resource()).unwrap().instances();
+            if revision == 2 {
+                assert_eq!(copies.len(), 2);
+                current = Some(copies[0]);
+            }
+            if revision == 3 {
+                assert_eq!(copies, std::slice::from_ref(current.as_ref().unwrap()));
+                assert_eq!(row.key().segment.name.as_str(), "mail");
+                assert_eq!(sends.get(), 3);
+            }
+            if revision == 4 {
+                assert_eq!(row.key().segment.name.as_str(), "other");
+            }
+        }
+        assert_eq!(sends.get(), 5);
+    });
+}
+
+#[test]
 fn no_op_deployments_advance_revisions_without_rewriting_the_graph() {
     use gesta_iac::{
         identity::OperationId,

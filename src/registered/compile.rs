@@ -48,8 +48,15 @@ pub struct Batch<'a> {
     pub(super) basis: DispatchBasis,
     pub(super) copies: BTreeMap<DispatchId, EvidenceId>,
     pub(super) owners: BTreeMap<ResourceId, crate::ownership::Owner>,
+    pub(super) maintenance: bool,
 }
 impl<'a> Batch<'a> {
+    /// This batch releases old copies only. Replan against the resulting head
+    /// before deploying new changes or removing the current copy.
+    pub fn maintenance(&self) -> bool {
+        self.maintenance
+    }
+
     pub fn approvals(&self) -> &Approvals {
         &self.approvals
     }
@@ -165,6 +172,8 @@ impl Call<'_> {
 impl<'a> Plan<'a> {
     /// Recheck the authenticated preview and allocate candidates under the current writer.
     /// Only literal inputs can be frozen. A dependency on a future value needs a later plan.
+    /// When old copies remain, first compile one maintenance layer in reverse dependency
+    /// order. A disposition describes one copy per owner and cannot also delete its successor.
     pub fn compile<'p>(
         &'p self,
         writer: &Writer<'_>,
@@ -181,23 +190,42 @@ impl<'a> Plan<'a> {
         }
         let mut targets = Vec::new();
         let mut owners = BTreeMap::new();
+        let mut maintenance = false;
+        let mut blocked = std::collections::BTreeSet::new();
         for (&id, old) in &self.previous {
             if snapshot.resource(id).ok_or(Error::Stale)?.payload()? != old.record.payload()? {
                 return Err(Error::Stale);
             }
+            if !old.row.old.is_empty() {
+                maintenance = true;
+                blocked.extend(old.upstream.iter().copied());
+            }
         }
         let mut declarations = Vec::new();
-        let bound = self.declarations(&snapshot.index)?.reserve(
-            &mut snapshot.index,
-            &self.pin,
-            operation,
-            |r| {
-                declarations.push(r.clone());
-                Ok(())
-            },
-        )?;
+        let bound = if maintenance {
+            BoundPlan::maintenance()
+        } else {
+            self.declarations(&snapshot.index)?.reserve(
+                &mut snapshot.index,
+                &self.pin,
+                operation,
+                |r| {
+                    declarations.push(r.clone());
+                    Ok(())
+                },
+            )?
+        };
         let mut work = Vec::new();
         for step in &self.steps {
+            if maintenance
+                && (step.props.is_some()
+                    || !step.existing.is_some_and(|id| {
+                        !blocked.contains(&id)
+                            && self.previous.get(&id).is_some_and(|p| !p.row.old.is_empty())
+                    }))
+            {
+                continue;
+            }
             if !step.unknown.is_empty() {
                 return Err(Error::Invalid(format!("{}: unresolved provider input", step.path)));
             }
@@ -244,17 +272,19 @@ impl<'a> Plan<'a> {
                             .stack
                             .declared(&step.path)
                             .is_some_and(|d| d.removal == Removal::Retain);
-                    for copy in field(old, "old")?.array()? {
+                    if let Some(copy) = field(old, "old")?.array()?.first() {
                         let captured = field(copy.map()?, "safeguard")?.map()?;
                         let forget = retain || field(captured, "removal")?.text()? == "retain";
                         push(if forget { "retain" } else { "cleanup" }, Some(copy))?;
-                    }
-                    if !matches!(step.action, Action::Cleanup { .. }) {
+                    } else if !matches!(step.action, Action::Cleanup { .. }) {
                         push(if retain { "retain" } else { "delete" }, current)?;
                     }
                 }
                 Action::Adopt => return Err(Error::Ceiling(step.path.clone())),
             }
+        }
+        if maintenance && work.is_empty() {
+            return Err(Error::Inventory);
         }
         let basis = registry.dispatch_basis(binding, &base, &targets)?;
         let mut records = Vec::with_capacity(work.len());
@@ -395,6 +425,7 @@ impl<'a> Plan<'a> {
             base,
             pin: self.pin.clone(),
             owners,
+            maintenance,
             providers: self.providers,
             declarations,
             bound,

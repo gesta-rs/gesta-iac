@@ -114,7 +114,12 @@ impl Writer<'_> {
 #[non_exhaustive]
 pub enum Execution {
     Published(super::Json),
-    Stopped { dispatch: DispatchId, outcome: Outcome },
+    /// Only old copies were released. Plan again before issuing further work.
+    Maintenance(super::Json),
+    Stopped {
+        dispatch: DispatchId,
+        outcome: Outcome,
+    },
 }
 impl Deployment<'_> {
     /// Run the approved batch under an active writer. Retry this same deployment after
@@ -140,7 +145,11 @@ impl Deployment<'_> {
             self.checkpoint(w).await?.stage(w)?;
         }
         let (_, receipt) = w.registry.finish_deployment(w.grant, operation, w.clock)?;
-        Ok(Execution::Published(receipt))
+        Ok(if self.batch.maintenance() {
+            Execution::Maintenance(receipt)
+        } else {
+            Execution::Published(receipt)
+        })
     }
 
     /// Run one frozen dispatch. Re-entering after admission is observation only, including

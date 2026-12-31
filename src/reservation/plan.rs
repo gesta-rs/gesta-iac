@@ -176,6 +176,10 @@ fn identity(
 }
 
 impl<'a> BoundPlan<'a> {
+    pub(crate) fn maintenance() -> Self {
+        Self { entries: BTreeMap::new() }
+    }
+
     pub fn get(&self, path: &ResourcePath) -> Option<&BoundDeclaration<'a>> {
         self.entries.get(path)
     }
