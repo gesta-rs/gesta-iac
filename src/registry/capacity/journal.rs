@@ -687,6 +687,19 @@ impl Registry {
         })
     }
 
+    pub(crate) fn dispatch_generation(
+        &self,
+        g: &Grant,
+        plan: &FrozenPlan,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<u64, Error> {
+        self.read(|s| {
+            s.check_writer(g, clock())?;
+            let w = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?.checked(g, plan)?;
+            Ok(w.journal.dirty.as_ref().ok_or(Denied::MissingDirty)?.generation)
+        })
+    }
+
     /// Read the current roots without exposing a sealed payload or granting authority.
     pub fn dispatch_roots(
         &self,

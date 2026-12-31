@@ -138,6 +138,94 @@ fn quote(d: Destination<'_>) -> Result<Quote, gesta_iac::registered::Error> {
     })
 }
 #[test]
+#[ignore = "release-mode deployment and retention measurement"]
+fn deployment_scale() {
+    use gesta_iac::{
+        identity::OperationId,
+        registered::{Budget, Execution},
+    };
+    use pollster::FutureExt;
+    use std::time::Instant;
+    let count =
+        std::env::var("GESTA_SCALE_RESOURCES").map_or(10_000, |s| s.parse::<usize>().unwrap());
+    let registry = Registry::memory();
+    let quota = Quota { opening: 4096, stage: 1 << 30, index: 1 << 29 };
+    let grant = setup(&registry, quota, false);
+    let binding = registry.register(from_value(registration("register-first")).unwrap()).unwrap();
+    let secret = Key::generate().unwrap();
+    let key = RecordKey::new(binding.stack(), grant.stage, "scale", &secret).unwrap();
+    let sends = Rc::new(Cell::new(0));
+    let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
+    let writer = Writer { registry: &registry, grant: &grant, key: &key, clock: &|| 2000 };
+    let deploy = |update: bool| {
+        let start = Instant::now();
+        let mut stack = Stack::new(binding.address().clone());
+        for i in 0..count {
+            stack.add(&format!("queue-{i}"), queue(if update && i == 0 { 2 } else { 1 }));
+        }
+        let (plan, _) = registry
+            .deployment_snapshot(&binding, &key)
+            .unwrap()
+            .plan(&stack, &providers, BTreeMap::new())
+            .unwrap();
+        let run = plan
+            .compile(&writer, OperationId::candidate().unwrap(), quote)
+            .unwrap()
+            .prepare(
+                &writer,
+                Budget {
+                    publication_bytes: 64 * 1024 * if update { 64 } else { count as u64 },
+                    emergency_bytes: 8192,
+                },
+            )
+            .unwrap();
+        let prepared = start.elapsed();
+        let reservation = run.reservation();
+        assert!(matches!(run.execute(&writer).block_on().unwrap(), Execution::Published(_)));
+        let elapsed = start.elapsed();
+        assert_eq!(free(&registry, &grant), quota);
+        assert_eq!(sends.get(), count + usize::from(update));
+        eprintln!(
+            "resources={count} update={update} stage_quote={} index_quote={} prepare={prepared:?} total={elapsed:?}",
+            reservation.stage_bytes, reservation.index_bytes
+        );
+        registry.current_base(&binding).unwrap()
+    };
+    let first = deploy(false);
+    let pin = registry.pin_resources(&binding, &first, writer.clock).unwrap();
+    let second = deploy(true);
+    assert_eq!(first.ownership_epoch, second.ownership_epoch);
+    assert_eq!(first.gate_sequence, second.gate_sequence);
+    let start = Instant::now();
+    let mut cursor = None;
+    let (mut rows, mut pages, mut bytes) = (0, 0, 0);
+    loop {
+        let page = registry.pinned_resources(&binding, &pin, cursor, 256, writer.clock).unwrap();
+        assert!(page.unavailable.is_empty());
+        pages += 1;
+        rows += page.entries.len();
+        bytes += page.entries.iter().map(|(_, v)| v.len()).sum::<usize>();
+        cursor = page.next;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(rows, count);
+    registry.unpin_resources(&binding, pin.id, writer.clock).unwrap();
+    let mut edges = 0;
+    while let Some(ticket) = registry.begin_reclamation(&binding, writer.clock).unwrap() {
+        registry.release_edge(&binding, &ticket).unwrap();
+        registry.acknowledge_reclamation(&binding, &ticket).unwrap();
+        edges += 1;
+    }
+    assert!(edges > 0);
+    eprintln!(
+        "historical_pages={pages} resource_bytes={bytes} release_edges={edges} read_and_reclaim={:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
 fn a_stale_program_cannot_take_the_next_writer_slot() {
     use gesta_iac::{
         identity::OperationId,

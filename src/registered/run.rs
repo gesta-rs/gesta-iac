@@ -256,7 +256,7 @@ impl Deployment<'_> {
         }
         let frame = self.pending(id).ok_or(Error::Inventory)?;
         let load = || w.registry.read_dispatch(w.grant, plan, id, w.clock);
-        let dirty = w.registry.dispatch_roots(w.grant, plan, w.clock)?.dirty;
+        let generation = w.registry.dispatch_generation(w.grant, plan, w.clock)?;
         let stored = match load() {
             Ok(stored) => stored,
             Err(registry::Error::Dispatch(dispatch::Error::MissingObject)) => {
@@ -272,11 +272,7 @@ impl Deployment<'_> {
                     w.registry.record_create(
                         w.grant,
                         &c,
-                        JournalWrite {
-                            frame,
-                            expected: None,
-                            dirty_generation: Some(dirty.generation),
-                        },
+                        JournalWrite { frame, expected: None, dirty_generation: Some(generation) },
                         w.clock,
                     )?;
                 } else {
@@ -286,13 +282,7 @@ impl Deployment<'_> {
                         .prior(step.resource, evidence, |prior| {
                             let c =
                                 Existing { binding, key: w.key, plan, intent, dispatch: id, prior };
-                            w.registry.record_existing(
-                                w.grant,
-                                &c,
-                                frame,
-                                dirty.generation,
-                                w.clock,
-                            )
+                            w.registry.record_existing(w.grant, &c, frame, generation, w.clock)
                         })
                         .ok_or(Error::Inventory)??;
                 }
@@ -300,7 +290,7 @@ impl Deployment<'_> {
             }
             Err(e) => return Err(e.into()),
         };
-        let start = (!stored.admitted).then_some(dirty.generation);
+        let start = (!stored.admitted).then_some(generation);
         w.drive(binding, self.batch.providers, plan, &stored, start).await
     }
 }
