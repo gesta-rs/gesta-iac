@@ -170,9 +170,8 @@ impl CheckpointProof<'_> {
         if let Some((head, frame)) = self.cleanup_prior {
             let prior = pinned(head, super::digest(predecessor)?)?;
             let roots = prior.get("roots").ok_or(Error::InvalidIndex)?;
-            if roots.get("evidence") != Some(evidence_root) {
-                return Err(Error::EvidenceMismatch);
-            }
+            // A mixed deployment can add observations to the checkpoint.
+            // The stage checks the complete evidence transition across all resources.
             prove(
                 &pages,
                 roots.get("resources").ok_or(Error::InvalidIndex)?,

@@ -1,6 +1,6 @@
 use super::{
-    CopyDisposition, Denied, Error, JournalReader, Prepared, Value, Work, counter, digest, field,
-    json, open,
+    CopyDisposition, Denied, Error, JournalReader, Prepared, Value, Work, counter, field, json,
+    open,
 };
 use crate::{dispatch::DeletionProof, identity::ResourceId, registry::capacity::Ledger};
 
@@ -15,14 +15,11 @@ impl Prepared {
         remaining: &mut u64,
     ) -> Result<Vec<(ResourceId, Value)>, Error> {
         let roots = self.head.get("roots").ok_or(Denied::InvalidIndex)?;
-        let old = base.get("roots").ok_or(Denied::InvalidIndex)?;
         if self.head.as_object().is_none_or(|o| o.len() != 5)
             || roots.as_object().is_none_or(|o| o.len() != 4)
             || self.head.get("stage") != Some(&json!(reader.binding.stage()))
             || counter(&self.head, "revision")? != reader.predecessor + 1
             || counter(base, "ownership_epoch")? != w.base.ownership_epoch
-            || digest(&self.checkpoint, "evidence_root")? != digest(old, "evidence")?
-            || proof.before.len() != w.journal.slots.len()
         {
             return Err(Denied::IntentMismatch.into());
         }

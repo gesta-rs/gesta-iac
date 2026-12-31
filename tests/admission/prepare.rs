@@ -65,9 +65,13 @@ pub(super) fn check(
     manifest["checkpoint"] = json!(digest(&cp));
     let old = &page(&manifest["predecessor_head"])["roots"];
     let mut pages = vec![canonical(&outer).unwrap(), canonical(&inner).unwrap()];
-    for id in
-        [&roots["ownership"], &roots["evidence"], &cp["evidence_root"], &manifest["delta_root"]]
-    {
+    for id in [
+        &roots["ownership"],
+        &roots["evidence"],
+        &old["evidence"],
+        &cp["evidence_root"],
+        &manifest["delta_root"],
+    ] {
         if !id.is_null() {
             pages.push(canonical(page(id)).unwrap());
         }

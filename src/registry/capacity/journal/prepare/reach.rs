@@ -1,5 +1,10 @@
 use super::{Denied, ObservedCandidate, Prepared, Value, digest, transport, version};
-use crate::identity::ResourceId;
+use crate::{
+    identity::{EvidenceId, ResourceId},
+    ownership::Owner,
+};
+#[cfg(test)]
+mod tests;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -93,7 +98,9 @@ pub(super) fn collect(
     base: &Value,
     p: &Prepared,
     candidates: &[ObservedCandidate<'_>],
+    deleted: &[Owner],
 ) -> Result<Reach, Denied> {
+    evidence(base, p, candidates, deleted)?;
     let mut pages = BTreeSet::new();
     let mut versions = BTreeSet::new();
     for name in ["resources", "ownership", "availability", "delta_root"] {
@@ -103,6 +110,9 @@ pub(super) fn collect(
             (roots(base, name)?, roots(&p.head, name)?)
         };
         if root == prior {
+            if !deleted.is_empty() && matches!(name, "resources" | "ownership") {
+                return Err(Denied::InventoryMismatch);
+            }
             continue;
         }
         let old = Tree::<ResourceId>::load(p, prior)?;
@@ -115,6 +125,11 @@ pub(super) fn collect(
             continue;
         } // The stage already reconstructed the exact delta digest.
         let mut expected = old.rows;
+        for owner in deleted {
+            if expected.remove(&owner.resource()).is_none() && name != "availability" {
+                return Err(Denied::MissingObject);
+            }
+        }
         for c in candidates {
             let id = c.after.resource();
             let value = match name {
@@ -143,65 +158,63 @@ pub(super) fn collect(
     Ok(Reach { pages: pages.into_iter().collect(), versions: versions.into_iter().collect() })
 }
 
-fn subtract<K: Copy + Ord + std::str::FromStr>(
+// Checkpoint evidence includes copies that this operation retired. Only
+// surviving copies reach the head. Neither tree belongs in the resource inventory.
+fn evidence(
     base: &Value,
     p: &Prepared,
-    name: &str,
-    ids: impl Iterator<Item = K>,
-    pages: &mut BTreeSet<String>,
+    candidates: &[ObservedCandidate<'_>],
+    deleted: &[Owner],
 ) -> Result<(), Denied> {
-    let mut old = Tree::<K>::load(p, roots(base, name)?)?;
-    let new = Tree::<K>::load(p, roots(&p.head, name)?)?;
-    if old.opaque != new.opaque {
+    let mut prior = Tree::<EvidenceId>::load(p, roots(base, "evidence")?)?;
+    let checkpoint = Tree::load(p, p.checkpoint.get("evidence_root").ok_or(Denied::InvalidIndex)?)?;
+    if prior.opaque != checkpoint.opaque {
         return Err(Denied::MissingObject);
     }
-    for id in ids {
-        if old.rows.remove(&id).is_none() && name != "availability" {
-            return Err(Denied::MissingObject);
+    let mut active = BTreeSet::new();
+    for candidate in candidates {
+        for (copy, proof) in candidate.after.instances().iter().zip(candidate.proof.observations) {
+            if !active.insert(copy.evidence) {
+                return Err(Denied::EvidenceMismatch);
+            }
+            let reference = serde_json::json!({"length":proof.evidence.len(),"version":version(proof.evidence)});
+            if let Some(previous) = prior.rows.get(&copy.evidence) {
+                if previous != &reference
+                    || !candidate.before.is_some_and(|owner| owner.instances().contains(copy))
+                {
+                    return Err(Denied::EvidenceMismatch);
+                }
+            } else {
+                prior.rows.insert(copy.evidence, reference);
+            }
         }
     }
-    if old.rows != new.rows {
-        return Err(Denied::InventoryMismatch);
+    if prior.rows != checkpoint.rows {
+        return Err(Denied::EvidenceMismatch);
     }
-    pages.extend(new.pages.difference(&old.pages).cloned());
-    Ok(())
-}
-
-pub(super) fn cleanup(
-    base: &Value,
-    p: &Prepared,
-    ids: impl Iterator<Item = crate::identity::EvidenceId>,
-) -> Result<(), Denied> {
-    if roots(base, "ownership")? != roots(&p.head, "ownership")?
-        || roots(base, "availability")? != roots(&p.head, "availability")?
+    for (owner, survivor) in deleted
+        .iter()
+        .map(|o| (o, None))
+        .chain(candidates.iter().filter_map(|c| c.before.map(|o| (o, Some(c.after)))))
     {
-        return Err(Denied::InventoryMismatch);
+        for copy in owner.instances() {
+            if survivor.is_some_and(|o| o.instances().contains(copy)) {
+                continue;
+            }
+            if active.contains(&copy.evidence) {
+                return Err(Denied::EvidenceMismatch);
+            }
+            if prior.rows.remove(&copy.evidence).is_none() {
+                return Err(Denied::MissingObject);
+            }
+        }
     }
-    // Evidence paths are checkpoint proofs, not resource inventory uploads.
-    subtract(base, p, "evidence", ids, &mut BTreeSet::new())
-}
-
-pub(super) fn deleted(
-    base: &Value,
-    p: &Prepared,
-    owners: &[crate::ownership::Owner],
-) -> Result<Reach, Denied> {
-    let mut pages = BTreeSet::new();
-    for name in ["resources", "ownership", "availability"] {
-        subtract(base, p, name, owners.iter().map(|o| o.resource()), &mut pages)?;
-    }
-    subtract(
-        base,
-        p,
-        "evidence",
-        owners.iter().flat_map(|o| o.instances().iter().map(|c| c.evidence)),
-        &mut pages,
-    )?;
-    let delta =
-        Tree::<ResourceId>::load(p, p.manifest.get("delta_root").ok_or(Denied::InvalidIndex)?)?;
-    if !delta.opaque.is_empty() {
+    let head = Tree::load(p, roots(&p.head, "evidence")?)?;
+    if prior.opaque != head.opaque {
         return Err(Denied::MissingObject);
     }
-    pages.extend(delta.pages);
-    Ok(Reach { pages: pages.into_iter().collect(), versions: Vec::new() })
+    if prior.rows != head.rows {
+        return Err(Denied::InventoryMismatch);
+    }
+    Ok(())
 }

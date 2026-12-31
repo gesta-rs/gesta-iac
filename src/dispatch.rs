@@ -167,6 +167,13 @@ pub struct DeletionProof<'a> {
     pub pages: &'a [&'a [u8]],
 }
 
+/// A single deployment with surviving and deleted resources. Each slice is
+/// strictly ordered by resource id. Both commit to the same head and checkpoint.
+pub struct MixedProof<'a> {
+    pub observed: &'a [ObservedCandidate<'a>],
+    pub deleted: DeletionProof<'a>,
+}
+
 /// Conditional progress request. Only the stage stores the frontier and visited set.
 #[derive(serde::Deserialize, serde::Serialize, Clone)]
 #[serde(deny_unknown_fields)]
