@@ -11,6 +11,8 @@ mod dispatcher;
 pub use dispatcher::Dispatcher;
 mod observe;
 mod previous;
+mod remote;
+pub use remote::{Calls, RemoteStep};
 mod resolution;
 mod run;
 pub use run::{Execution, Outcome};

@@ -17,6 +17,11 @@ pub struct Settlement {
 }
 
 impl VerifiedJournal<'_> {
+    /// A smaller action pins the resolution ledger at each journal write.
+    pub fn reduced(&self) -> Result<bool, Error> {
+        Ok(field(self.approval.payload()?, "action")?.text()? != self.correlation()?.action)
+    }
+
     pub(crate) fn binding(&self) -> &crate::StageBinding {
         self.reader.binding
     }

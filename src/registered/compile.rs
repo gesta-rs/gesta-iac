@@ -68,7 +68,8 @@ impl<'a> Batch<'a> {
         self.maintenance
     }
 
-    pub(crate) fn providers(&self) -> &crate::Providers {
+    /// Provider instances used to approve this batch, including their original scopes.
+    pub fn providers(&self) -> &crate::Providers {
         self.providers
     }
     pub fn approvals(&self) -> &Approvals {

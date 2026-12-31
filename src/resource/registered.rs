@@ -102,8 +102,19 @@ impl<R: Resource, P: ExistingProvider<R>> Registered for Typed<R, P> {
     ) -> Dispatch<'a, Option<Vec<u8>>> {
         Box::pin(async move {
             let approved = journal.approval().payload().map_err(Denied::from)?;
+            let reduced = journal.reduced()?;
+            let smaller;
+            let proposed = if reduced {
+                smaller = crate::dispatch::reduction(
+                    journal.approval(),
+                    crate::dispatch::ResolutionMode::Reduced,
+                )?;
+                &smaller
+            } else {
+                approved
+            };
             let send = permit.map(|permit| {
-                (approved, false, async move {
+                (proposed, reduced, async move {
                     if permit.await { Ok(()) } else { Err(Denied::StaleJournal.into()) }
                 })
             });
