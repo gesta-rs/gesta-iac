@@ -234,6 +234,18 @@ impl<'a> Plan<'a> {
         Ok(index.plan(&self.pin, self.stack)?)
     }
 
+    /// Acquire a session only if the evaluated program still names the same stage,
+    /// membership generation, head and ownership epoch. The comparison and lease
+    /// acquisition share one transaction. A recovery grant cannot compile a new batch.
+    pub fn acquire<'r>(
+        &self,
+        registry: &'r Registry,
+        lease: registry::Lease,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<registry::RegisteredSession<'r>, Error> {
+        Ok(registry.acquire_plan(self.stack, &self.pin, lease, clock)?)
+    }
+
     /// Fence a fresh deployment. The dispatch transaction must still validate its own
     /// grant and frozen intent. Recovery grants cannot approve a new plan.
     pub fn check_scope(

@@ -153,6 +153,19 @@ impl RegisteredSession<'_> {
         &self.grant
     }
 
+    /// Borrow this session for compilation, dispatch or recovery. Renew between
+    /// calls, then borrow a new writer with the confirmed grant.
+    pub fn writer<'a>(
+        &'a self,
+        key: &'a crate::record::RecordKey<'a>,
+        clock: &'a dyn Fn() -> u64,
+    ) -> Result<crate::registered::Writer<'a>, Error> {
+        if !key.bound_to(self.binding.stack(), self.binding.stage()) {
+            return Err(Error::StaleBinding);
+        }
+        Ok(crate::registered::Writer { registry: self.registry, grant: &self.grant, key, clock })
+    }
+
     /// Replace the session's grant only after the registry confirms renewal.
     pub fn renew(&mut self, ttl_ms: u64, clock: impl FnOnce() -> u64) -> Result<(), Error> {
         self.grant = self.registry.renew(&self.grant, ttl_ms, clock)?;
@@ -188,6 +201,35 @@ impl Registry {
     ) -> Result<(), Error> {
         let targets = Targets::collect(stack)?;
         self.read(|state| targets.recheck(state, expected).map(drop))
+    }
+
+    pub(crate) fn acquire_plan(
+        &self,
+        stack: &Stack,
+        pin: &crate::reservation::Pin,
+        lease: Lease,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<RegisteredSession<'_>, Error> {
+        use crate::record::transport;
+        let targets = Targets::collect(stack)?;
+        self.update(false, |state| {
+            let current = targets.bind(state, lease.store)?;
+            if current.consumer.metadata.membership_generation != pin.membership_generation {
+                return Err(Error::StaleMembership);
+            }
+            let binding = current.consumer.binding.ok_or(Error::UnknownStage)?;
+            if binding != pin.binding {
+                return Err(Error::StaleBinding);
+            }
+            let base = Self::sample(state, &binding)?;
+            if !transport::matches_digest(&base.head, &pin.head)
+                || base.ownership_epoch != pin.ownership_epoch
+            {
+                return Err(crate::capacity::Error::StalePlan.into());
+            }
+            let grant = state.acquire_writer(binding.stage(), lease, clock)?;
+            Ok(RegisteredSession { registry: self, binding, producers: current.producers, grant })
+        })
     }
 
     /// Recheck the preview and acquire its registered consumer in one transaction.

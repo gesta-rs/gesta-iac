@@ -138,6 +138,57 @@ fn quote(d: Destination<'_>) -> Result<Quote, gesta_iac::registered::Error> {
     })
 }
 #[test]
+fn a_stale_program_cannot_take_the_next_writer_slot() {
+    use gesta_iac::{
+        identity::OperationId,
+        registered::{Budget, Execution},
+    };
+    use pollster::FutureExt;
+    both(QUOTA, |a, b, g| {
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        let secret = Key::generate().unwrap();
+        let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+        let sends = Rc::new(Cell::new(0));
+        let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
+        let mut stack = Stack::new(binding.address().clone());
+        stack.add("mail", queue(3));
+        let preview = || {
+            a.deployment_snapshot(&binding, &key)
+                .unwrap()
+                .plan(&stack, &providers, BTreeMap::new())
+                .unwrap()
+                .0
+        };
+        let plan = preview();
+        let lease = || Lease {
+            nonce: OperationId::candidate().unwrap(),
+            ..from_value(body("initial-lease")).unwrap()
+        };
+        let clock = || 2000;
+        b.release(&g, clock).unwrap();
+        let session = plan.acquire(b, lease(), clock).unwrap();
+        let writer = session.writer(&key, &clock).unwrap();
+        let run = plan
+            .compile(&writer, open().operation, quote)
+            .unwrap()
+            .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+            .unwrap();
+        assert!(matches!(run.execute(&writer).block_on().unwrap(), Execution::Published(_)));
+        let closed = session.release(clock).unwrap();
+        assert!(matches!(
+            plan.acquire(a, lease(), clock),
+            Err(gesta_iac::registered::Error::Registry(Error::Capacity(
+                gesta_iac::capacity::Error::StalePlan
+            )))
+        ));
+        let fresh = preview().acquire(b, lease(), clock).unwrap();
+        assert_eq!(fresh.grant().writer_generation, closed + 1);
+        fresh.release(clock).unwrap();
+        assert_eq!(sends.get(), 1);
+    });
+}
+
+#[test]
 fn a_program_reserves_before_its_create_and_recovers_the_result() {
     use gesta_iac::{
         dispatch::CreateResult,

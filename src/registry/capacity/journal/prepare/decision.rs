@@ -222,7 +222,7 @@ impl Registry {
         self.read(|s| Self::sample(s, binding))
     }
 
-    pub(super) fn sample(
+    pub(in crate::registry) fn sample(
         s: &crate::registry::State,
         binding: &StageBinding,
     ) -> Result<Base, Error> {
