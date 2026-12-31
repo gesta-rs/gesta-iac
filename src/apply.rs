@@ -232,8 +232,8 @@ impl<S: StateStore> Run<'_, S> {
     /// how far the call may take over what it finds under the resource's name.
     fn cx(&self, fqn: &str, instance_id: &str, fresh: bool, adopt: Adopt) -> Cx {
         Cx {
-            stack: self.stage.stack_name().to_owned(),
-            stage: self.stage.stage().to_owned(),
+            address: self.stage.clone(),
+            resource: None,
             fqn: fqn.to_owned(),
             instance_id: instance_id.to_owned(),
             fresh,

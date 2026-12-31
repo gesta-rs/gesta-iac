@@ -446,8 +446,8 @@ pub(crate) async fn plan(
 /// The context for one found resource: a row's copy, or (`fqn` its name) one only listed.
 fn cx(stage: &StageAddress, fqn: &str, instance_id: &str) -> Cx {
     Cx {
-        stack: stage.stack_name().to_owned(),
-        stage: stage.stage().to_owned(),
+        address: stage.clone(),
+        resource: None,
         fqn: fqn.to_owned(),
         instance_id: instance_id.to_owned(),
         fresh: false,

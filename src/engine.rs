@@ -505,8 +505,8 @@ impl<S: StateStore> Session<'_, S> {
                     return (probe, Err(e));
                 };
                 let cx = Cx {
-                    stack: self.stage.stack_name().to_owned(),
-                    stage: self.stage.stage().to_owned(),
+                    address: self.stage.clone(),
+                    resource: None,
                     fqn: probe.fqn.clone(),
                     instance_id: probe.instance_id.clone(),
                     fresh: probe.fresh,

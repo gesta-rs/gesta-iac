@@ -163,8 +163,8 @@ impl Registry {
                 .ok_or(Error::ReservationMismatch)?;
             let address = c.binding.address();
             let cx = Cx {
-                stack: address.stack_name().into(),
-                stage: address.stage().into(),
+                address: address.clone(),
+                resource: Some(entry.resource),
                 fqn: row.key().segment.name.as_str().into(),
                 instance_id: slot.resolution.instance.to_string(),
                 fresh: false,

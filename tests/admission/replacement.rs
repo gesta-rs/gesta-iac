@@ -40,6 +40,7 @@ struct Account {
 
 impl Account {
     fn check(&self, cx: &Cx, r: &Request<'_>, target: &str) {
+        assert_eq!(cx.resource_id(), Some(r.resource));
         let p = self.approval.payload().unwrap();
         let copy = p[target].map().unwrap();
         let prior = p["prior"].map().unwrap();

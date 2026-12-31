@@ -163,8 +163,8 @@ pub(crate) enum Adopt {
 /// What a provider call is about: which stack, stage and resource, and which copy of it.
 #[derive(Clone, Debug)]
 pub struct Cx {
-    pub(crate) stack: String,
-    pub(crate) stage: String,
+    pub(crate) address: crate::StageAddress,
+    pub(crate) resource: Option<crate::identity::ResourceId>,
     pub(crate) fqn: String,
     pub(crate) instance_id: String,
     pub(crate) fresh: bool,
@@ -172,12 +172,22 @@ pub struct Cx {
 }
 
 impl Cx {
+    /// The project, stack and stage names for this call. Not an ownership marker.
+    pub fn address(&self) -> &crate::StageAddress {
+        &self.address
+    }
+
+    /// Stable across replacements. Legacy rows and discovery probes have no logical id.
+    pub fn resource_id(&self) -> Option<crate::identity::ResourceId> {
+        self.resource
+    }
+
     pub fn stack(&self) -> &str {
-        &self.stack
+        self.address.stack_name()
     }
 
     pub fn stage(&self) -> &str {
-        &self.stage
+        self.address.stage()
     }
 
     /// The resource's fully qualified name in the stack (its id, with any `/` namespaces).
@@ -196,7 +206,7 @@ impl Cx {
     /// at most `max_len` characters. Derived from the instance id, so it survives a crash: use it
     /// to find a resource a crashed run may already have created, instead of creating another.
     pub fn physical_name(&self, max_len: usize) -> String {
-        physical_name(&self.stack, &self.stage, &self.fqn, &self.instance_id, max_len)
+        physical_name(self.stack(), self.stage(), &self.fqn, &self.instance_id, max_len)
     }
 
     /// The instance id is new: no earlier call used it, so nothing named after it can exist. A
@@ -815,8 +825,8 @@ mod tests {
 
     fn cx(adopt: Adopt) -> Cx {
         Cx {
-            stack: "app".into(),
-            stage: "test".into(),
+            address: crate::StageAddress::in_default("app", "test").unwrap(),
+            resource: None,
             fqn: "photos".into(),
             instance_id: "i0001".into(),
             fresh: false,

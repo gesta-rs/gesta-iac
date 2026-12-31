@@ -30,6 +30,7 @@ struct Account {
 }
 fn correlation(cx: &Cx, r: &Request<'_>) -> Value {
     assert!(!cx.fresh());
+    assert_eq!(cx.resource_id(), Some(r.resource));
     assert_eq!(cx.instance_id(), r.instance.to_string());
     assert_eq!(r.action, "create");
     assert!(r.prior.is_none());

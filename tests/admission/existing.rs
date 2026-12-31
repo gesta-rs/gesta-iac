@@ -51,6 +51,7 @@ impl Account {
         assert_eq!(r.operation.to_string(), p["operation"].text().unwrap());
         assert_eq!(r.dispatch.to_string(), p["dispatch"].text().unwrap());
         assert_eq!(r.resource, row().resource());
+        assert_eq!(cx.resource_id(), Some(r.resource));
         assert_eq!(r.action, p["action"].text().unwrap());
         assert_eq!(cx.instance_id(), r.instance.to_string());
         assert!(r.instance.to_string() == prior["instance"].text().unwrap());

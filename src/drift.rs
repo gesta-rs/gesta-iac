@@ -289,8 +289,8 @@ async fn judge(
 /// The context for reading a row's current copy.
 pub(crate) fn read_cx(stage: &StageAddress, row: &ResourceState) -> Cx {
     Cx {
-        stack: stage.stack_name().to_owned(),
-        stage: stage.stage().to_owned(),
+        address: stage.clone(),
+        resource: None,
         fqn: row.fqn.clone(),
         instance_id: row.instance_id.clone(),
         fresh: false,

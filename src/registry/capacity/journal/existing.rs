@@ -440,8 +440,8 @@ impl Registry {
         let address = c.binding.address();
         let resource = resource.payload().map_err(Denied::from)?;
         let cx = Cx {
-            stack: address.stack_name().into(),
-            stage: address.stage().into(),
+            address: address.clone(),
+            resource: Some(entry.resource),
             fqn: field(resource, "name")?.text().map_err(Denied::from)?.into(),
             instance_id: target.instance.to_string(),
             fresh: false,
