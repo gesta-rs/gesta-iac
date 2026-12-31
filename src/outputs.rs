@@ -169,14 +169,10 @@ impl Externals {
     }
 }
 
-/// Read every stage that the references in `json` point into, opening each outputs record with
-/// `wrappers`. Every problem is returned, so a plan reports them together.
-pub(crate) async fn read<'j, S: StateStore>(
-    store: &S,
+pub(crate) fn group<'j>(
     project: &str,
     json: impl Iterator<Item = &'j Json>,
-    wrappers: &[&dyn KeyWrapper],
-) -> (Externals, Vec<String>) {
+) -> (BTreeMap<StageAddress, Vec<Reference>>, Vec<String>) {
     let mut by_stage: BTreeMap<StageAddress, Vec<Reference>> = BTreeMap::new();
     let mut errors = Vec::new();
     for reference in json.flat_map(references).filter(is_external) {
@@ -198,6 +194,18 @@ pub(crate) async fn read<'j, S: StateStore>(
             refs.push(reference);
         }
     }
+    (by_stage, errors)
+}
+
+/// Read every stage that the references in `json` point into, opening each outputs record with
+/// `wrappers`. Every problem is returned, so a plan reports them together.
+pub(crate) async fn read<'j, S: StateStore>(
+    store: &S,
+    project: &str,
+    json: impl Iterator<Item = &'j Json>,
+    wrappers: &[&dyn KeyWrapper],
+) -> (Externals, Vec<String>) {
+    let (by_stage, mut errors) = group(project, json);
     let mut externals = Externals::default();
     for (stage, refs) in by_stage {
         match read_stage(store, stage, &refs, wrappers).await {

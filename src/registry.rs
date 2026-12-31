@@ -5,6 +5,8 @@
 mod capacity;
 mod grant;
 mod local;
+mod references;
+pub use references::{Producer, ReferenceBindings};
 mod retention;
 pub use retention::{EdgeRelease, ReadPin, ReleaseTicket, ResourceCursor, ResourcePage};
 mod stage;

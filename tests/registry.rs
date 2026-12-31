@@ -200,6 +200,39 @@ fn equal_stack_and_stage_names_in_distinct_projects_resolve_independently() {
         assert_eq!(shop.address(), expected.address());
         assert_eq!(shop.locator(), expected.locator());
         assert_ne!(shop.locator(), bank.locator());
+        let mut program = gesta_iac::Stack::new("bank/ops/test".parse().unwrap());
+        let local = program.reference("backend", "prod");
+        let explicit = program.project("bank").reference("backend", "prod");
+        let foreign = program.project("shop").reference("backend", "prod");
+        program.add("thumbs", support::Function { bucket: local.output("bucket.id"), memory: 128 });
+        program.output("same", local.output::<String>("bucket.id"));
+        program.output("qualified", explicit.output::<String>("bucket.id"));
+        program.output("access", foreign.output::<gesta_iac::Secret>("key"));
+        let snapshot = other.bind_references(store, &program).unwrap();
+        assert_eq!(snapshot.consumer.binding, None);
+        assert_eq!(snapshot.consumer.project, Some(bank.project()));
+        assert_eq!(snapshot.consumer.metadata.membership_generation, shop.registered_at());
+        let [first, second] = snapshot.producers.as_slice() else { panic!() };
+        assert_eq!(first.binding, bank);
+        assert_eq!(second.binding, shop);
+        assert_eq!(
+            first.references.iter().map(|r| r.fqn.as_str()).collect::<Vec<_>>(),
+            ["@backend/prod", "@bank/backend/prod"]
+        );
+        assert_eq!(first.references[0].path, ["bucket", "id"]);
+        assert!(second.references[0].secret);
+        assert_eq!(reg.check_references(&snapshot, &program), Ok(()));
+        let mut reordered = gesta_iac::Stack::new(program.stage().clone());
+        reordered.output("a", explicit.output::<String>("bucket.id"));
+        reordered.output("b", local.output::<String>("bucket.id"));
+        reordered.output("c", foreign.output::<gesta_iac::Secret>("key"));
+        assert_eq!(reg.check_references(&snapshot, &reordered), Ok(()));
+        let mut redirected = snapshot.clone();
+        redirected.producers[0].binding = shop.clone();
+        assert_eq!(other.check_references(&redirected, &program), Err(Error::StaleBinding));
+        program.output("extra", foreign.output::<String>("region"));
+        assert_eq!(reg.check_references(&snapshot, &program), Err(Error::StaleBinding));
+        assert_eq!(reg.resolve(store, program.stage()), Ok(None));
         for binding in [shop, bank] {
             let address = binding.address();
             assert_eq!(other.resolve(store, address).unwrap().as_ref(), Some(&binding));
@@ -287,6 +320,39 @@ fn preview_of_a_new_stage_observes_its_stack_without_registering_it() {
         let newer = other.lookup(prod.store(), prod.address()).unwrap();
         assert_eq!(newer.metadata.membership_generation, test.registered_at());
         assert_eq!(newer.binding, Some(prod));
+    });
+}
+
+#[test]
+fn binding_references_never_registers_missing_producers_or_trusts_old_membership() {
+    both(|reg, other| {
+        with_bank(reg);
+        let prod = reg.register(request("register-first")).unwrap();
+        let store = prod.store();
+        let mut stack = gesta_iac::Stack::new("bank/backend/test".parse().unwrap());
+        let source = stack.reference("backend", "prod");
+        stack.output("region", source.output::<String>("region"));
+        let snapshot = reg.bind_references(store, &stack).unwrap();
+        assert_eq!(snapshot.consumer.stack, Some(prod.stack()));
+        assert_eq!(snapshot.consumer.binding, None);
+        let wrong = request::<Initialize>("bootstrap-competing").store;
+        assert_eq!(other.bind_references(wrong, &stack), Err(Error::PinMismatch));
+        for (project, error) in
+            [("unknown", Error::MissingProject), ("default", Error::UnknownStage)]
+        {
+            let mut consumer = gesta_iac::Stack::new(prod.address().clone());
+            let missing = consumer.project(project).reference("backend", "prod");
+            consumer.output("key", missing.output::<String>("key"));
+            assert_eq!(other.bind_references(store, &consumer), Err(error));
+        }
+        assert_eq!(reg.project(store, "unknown"), Ok(None));
+        assert_eq!(other.discover(None).unwrap(), snapshot.consumer.metadata);
+        let registered = other.register(request("second-stage")).unwrap();
+        assert_eq!(reg.check_references(&snapshot, &stack), Err(Error::StaleMembership));
+        let current = reg.bind_references(store, &stack).unwrap();
+        assert_eq!(current.consumer.binding, Some(registered));
+        assert_eq!(current.producers[0].binding, prod);
+        assert_eq!(other.check_references(&current, &stack), Ok(()));
     });
 }
 
