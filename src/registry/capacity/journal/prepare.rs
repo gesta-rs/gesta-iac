@@ -59,6 +59,24 @@ fn counter(v: &Value, name: &str) -> Result<u64, Denied> {
     Ok(transport::counter(v.get(name).ok_or(Denied::InvalidIndex)?)?)
 }
 
+impl super::Journal {
+    pub(super) fn satisfied_only(&self, w: &Work) -> bool {
+        self.dirty.is_none()
+            && w.base.dirty.root.is_none()
+            && !self.reductions.is_empty()
+            && self.reductions.len() == self.existing.len()
+            && self.reductions.values().all(|r| r.resolution.mode == "satisfied")
+            && self.require_releases().is_ok()
+    }
+
+    fn satisfied(&self) -> impl Iterator<Item = crate::identity::ResourceId> + '_ {
+        self.reductions
+            .values()
+            .filter(|r| r.resolution.mode == "satisfied")
+            .map(|r| r.release.resource)
+    }
+}
+
 impl Work {
     pub(super) fn roots(&self) -> Result<dispatch::Roots, Error> {
         let published = self.journal.prepared.as_ref().and_then(|p| {
@@ -77,13 +95,22 @@ impl Work {
     }
     fn maintenance(&self) -> bool {
         !self.journal.slots.is_empty()
+            && self.journal.reductions.is_empty()
             && self.journal.slots.values().all(|s| s.resolution.action == "cleanup")
     }
 
     fn initial_cursor(&self, manifest: &Value) -> Result<Value, Error> {
-        let first = self.journal.members.first().ok_or(Denied::MissingDirty)?;
+        let first = self
+            .journal
+            .members
+            .first()
+            .copied()
+            .into_iter()
+            .chain(self.journal.satisfied())
+            .min()
+            .ok_or(Denied::MissingDirty)?;
         let inventory = digest(manifest, "inventory")?;
-        let frontier = dispatch::ordered_root([(*first, json!({"depth":0,"page":inventory}))])?;
+        let frontier = dispatch::ordered_root([(first, json!({"depth":0,"page":inventory}))])?;
         Ok(
             json!({"operation":self.open.operation,"manifest":hash(manifest)?,"inventory":inventory,"frontier":frontier,"visited":null,"offset":0,"phase":"inventory","version":0}),
         )
@@ -235,6 +262,53 @@ fn change(
     Ok(Some(json!({"before":c.before,"after":after,"disposition":disposition})))
 }
 
+fn verify_satisfied(
+    w: &Work,
+    reader: &JournalReader<'_>,
+    base: &Value,
+    p: &Prepared,
+    c: &ObservedCandidate<'_>,
+    remaining: &mut u64,
+) -> Result<(), Error> {
+    let id = c.after.resource();
+    let bound = w.journal.existing.get(&id).ok_or(Denied::Blocked)?;
+    let r = w.journal.reductions.get(&bound.first).ok_or(Denied::Blocked)?;
+    if r.resolution.mode != "satisfied"
+        || r.release.resource != id
+        || r.resolution.instance != bound.copies.first().copied().ok_or(Denied::StaleOwner)?
+    {
+        return Err(Denied::Blocked.into());
+    }
+    let intent = r.intent.as_ref().ok_or(Error::Recovery)?;
+    *remaining = remaining.checked_sub(intent.len() as u64).ok_or(Denied::Capacity)?;
+    let approval = reader.plan.open_intent(
+        reader.binding,
+        reader.key,
+        bound.first,
+        &transport::decode(intent).map_err(Denied::from)?,
+    )?;
+    let approved = approval.payload().map_err(Denied::from)?;
+    if field(approved, "action")?.text().map_err(Denied::from)? != "replace_create_first"
+        || field(approved, "instance")?.text().map_err(Denied::from)?.parse()
+            != Ok(r.release.instance)
+        || c.before != Some(c.after)
+        || c.after.generation()
+            != field(approved, "owner_generation")?.uint().map_err(Denied::from)?
+        || !c.after.instances().iter().map(|copy| copy.id).eq(bound.copies.iter().copied())
+        || c.after.instances().first().is_none_or(|copy| copy.evidence != bound.evidence)
+    {
+        return Err(Denied::StaleOwner.into());
+    }
+    c.proof.verify(
+        reader,
+        dispatch::CheckpointBasis::Satisfied(base),
+        approved,
+        (digest(&p.manifest, "checkpoint")?, digest(&p.manifest, "candidate_head")?),
+        c.after,
+    )?;
+    Ok(())
+}
+
 struct Candidates<'a> {
     observed: &'a [ObservedCandidate<'a>],
     deleted: Option<dispatch::DeletionProof<'a>>,
@@ -271,6 +345,8 @@ impl Registry {
     /// It advances the state revision without advancing deployment.
     /// Supply observed candidates in resource order, with both approval and deletion
     /// already journaled for delete-first. Replay the same manifest after a lost reply.
+    /// For a satisfied replacement, supply the unchanged owner, resource and evidence,
+    /// including predecessor index paths. No dirty mark or journal row is required.
     /// This is not a decision: inventory verification and publication still have to run.
     pub fn prepare_observed(
         &self,
@@ -363,8 +439,12 @@ impl Registry {
             j.require_releases()?;
             let maintenance=w.maintenance();
             if maintenance && inputs.deleted.is_some(){return Err(Denied::Blocked.into());}
-            if j.slots.len()!=reader.plan.dispatch_count() || j.members.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!j.members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
-            let affected=inputs.affected(&j.members)?;
+            let mut members=std::borrow::Cow::Borrowed(&j.members);
+            for id in j.satisfied(){
+                if !members.to_mut().insert(id){return Err(Denied::DispatchConflict.into());}
+            }
+            if j.slots.len()+members.len()-j.members.len()!=reader.plan.dispatch_count() || members.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!j.members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
+            let affected=inputs.affected(&members)?;
             let candidates=inputs.observed;
             let (checkpoint,head,epoch)=if let Some(proof)=&inputs.deleted {
                 if proof.before.is_empty() || proof.before.len()!=j.slots.values().filter(|s|s.resolution.action=="delete").count(){return Err(Denied::Blocked.into());}
@@ -375,6 +455,9 @@ impl Registry {
             };
             let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),verified:None,swap:None,installed:None,published_dirty:None,prior_owners:BTreeMap::new(),manifest:m,checkpoint:object(checkpoint)?,head:object(head)?,pins:Default::default(),readers:BTreeMap::new()};
             p.validate(w,g.stage)?;
+            if j.dirty.is_none() && (!j.satisfied_only(w) || p.head.get("roots")!=base.get("roots")){
+                return Err(Denied::InventoryMismatch.into());
+            }
             let mut remaining=w.engine_remaining()?;
             let mut slots=BTreeMap::new();
             for slot in j.slots.values(){
@@ -385,13 +468,16 @@ impl Registry {
             let mut delta=Vec::new();
             for c in candidates{
                 let id=c.after.resource();
-                let slot=slots.get(&id).ok_or(Denied::Blocked)?;
-                let step=reader.plan.dispatch(slot.entry.dispatch).ok_or(Denied::Blocked)?;
-                let deletion=step.requires.map(|d|open(reader,j.slots.get(&d).ok_or(Denied::Blocked)?,&[])).transpose()?;
-                let verified=if let Some(d)=&deletion{open(reader,slot,&[d])?}else{open(reader,slot,&[])?};
-                verified.verify_checkpoint(digest(&p.manifest,"checkpoint")?,digest(&p.manifest,"candidate_head")?,c.after,&c.proof)?;
                 if let Some(owner)=book.published_owner(id) && Some(owner)!=c.before{return Err(Denied::StaleOwner.into());}
-                if let Some(row)=change(w,&book.claims.0,c,slot,&verified)?{delta.push((id,row));}
+                if let Some(slot)=slots.get(&id){
+                    let step=reader.plan.dispatch(slot.entry.dispatch).ok_or(Denied::Blocked)?;
+                    let deletion=step.requires.map(|d|open(reader,j.slots.get(&d).ok_or(Denied::Blocked)?,&[])).transpose()?;
+                    let verified=if let Some(d)=&deletion{open(reader,slot,&[d])?}else{open(reader,slot,&[])?};
+                    verified.verify_checkpoint(digest(&p.manifest,"checkpoint")?,digest(&p.manifest,"candidate_head")?,c.after,&c.proof)?;
+                    if let Some(row)=change(w,&book.claims.0,c,slot,&verified)?{delta.push((id,row));}
+                }else{
+                    verify_satisfied(w,reader,&base,&p,c,&mut remaining)?;
+                }
                 if let Some(before)=c.before{p.prior_owners.insert(id,before.clone());}
                 for bytes in c.proof.pages.iter().copied().chain([c.proof.resource]).chain(c.proof.observations.iter().map(|o|o.evidence)){p.pin(bytes,&mut remaining)?;}
             }

@@ -46,7 +46,9 @@ pub(super) fn check(
     let roots = &head["roots"];
     let page = |id: &Value| &OBJECTS[id.as_str().unwrap()];
     let local = manifest["delta_root"].is_null();
-    let source = if name == "reduce-update" { "prior-prepare" } else { "first-prepare" };
+    let satisfied = name == "reduce-noop";
+    let source =
+        if satisfied || name == "reduce-update" { "prior-prepare" } else { "first-prepare" };
     let delta = if local {
         &W[source]["input"]["request"]["body"]["manifest"]["delta_root"]
     } else {
@@ -58,17 +60,20 @@ pub(super) fn check(
         if local { Some(after.clone()) } else { from_value(change["before"].clone()).unwrap() };
     // Runtime settlement uses a fresh nonce. Rebuild the two journal pages from the
     // exact stored versions, leaving the candidate and ownership indexes untouched.
-    let mut outer = page(&cp["journal_root"]).clone();
-    let mut inner = page(&outer["entries"][0]["value"]).clone();
-    for item in inner["entries"].as_array_mut().unwrap() {
-        let id = from_value(item["key"].clone()).unwrap();
-        item["value"] = to_value(a.read_dispatch(g, plan, id, now).unwrap().entry).unwrap();
+    let mut pages = Vec::new();
+    if !satisfied {
+        let mut outer = page(&cp["journal_root"]).clone();
+        let mut inner = page(&outer["entries"][0]["value"]).clone();
+        for item in inner["entries"].as_array_mut().unwrap() {
+            let id = from_value(item["key"].clone()).unwrap();
+            item["value"] = to_value(a.read_dispatch(g, plan, id, now).unwrap().entry).unwrap();
+        }
+        outer["entries"][0]["value"] = json!(digest(&inner));
+        cp["journal_root"] = json!(digest(&outer));
+        manifest["checkpoint"] = json!(digest(&cp));
+        pages.extend([canonical(&outer).unwrap(), canonical(&inner).unwrap()]);
     }
-    outer["entries"][0]["value"] = json!(digest(&inner));
-    cp["journal_root"] = json!(digest(&outer));
-    manifest["checkpoint"] = json!(digest(&cp));
     let old = &page(&manifest["predecessor_head"])["roots"];
-    let mut pages = vec![canonical(&outer).unwrap(), canonical(&inner).unwrap()];
     for id in [
         &roots["ownership"],
         &roots["evidence"],
@@ -160,6 +165,33 @@ pub(super) fn check(
         wrong[field] = json!("0".repeat(64));
         assert!(prepare(a, &wrong, &observations, now()).is_err(), "accepted {field}");
     }
+    if satisfied {
+        let mut candidate = page(&manifest["candidate_head"]).clone();
+        candidate["roots"]["resources"] = json!("0".repeat(64));
+        let changed = canonical(&candidate).unwrap();
+        let mut m = manifest.clone();
+        m["candidate_head"] = json!(digest(&candidate));
+        let cp = canonical(&cp).unwrap();
+        let proof = CheckpointProof {
+            checkpoint: &cp,
+            head: &changed,
+            pages: &pages,
+            resource: &resource,
+            cleanup_prior: None,
+            observations: &observations,
+        };
+        assert_eq!(
+            a.prepare_observed(
+                g,
+                &reader,
+                &prior,
+                &canonical(&m).unwrap(),
+                &[ObservedCandidate { before: before.as_ref(), after: &after, proof }],
+                now
+            ),
+            Err(D::InventoryMismatch.into())
+        );
+    }
     if name == "cleanup" {
         let mut wrong = cp.clone();
         wrong["result"] = json!("success");
@@ -196,7 +228,7 @@ pub(super) fn check(
     assert!(prepare(a, &cp, &[], now()).is_err());
     assert!(prepare(a, &cp, &observations, g.expires_ms).is_err());
     let mut expected = ok(&case).clone();
-    if name != "first" {
+    if name != "first" && !satisfied {
         expected["manifest"] = json!(digest(&manifest));
     }
     assert_eq!(prepare(a, &cp, &observations, now()), Ok(expected.clone()), "{name}");
@@ -211,10 +243,19 @@ pub(super) fn check(
         Err(Error::RequestConflict)
     );
     assert_eq!(
-        a.mark_dirty(g, plan, 0, &[after.resource()], cp["dirty"]["root"].as_str().unwrap(), now),
+        a.mark_dirty(
+            g,
+            plan,
+            0,
+            &[after.resource()],
+            gesta_iac::dispatch::dirty_root([after.resource()]).unwrap().as_deref().unwrap(),
+            now
+        ),
         Err(Error::Reserved)
     );
-    assert_eq!(a.dispatch_roots(g, plan, now).unwrap().journal_root.unwrap(), cp["journal_root"]);
+    let dispatch = a.dispatch_roots(g, plan, now).unwrap();
+    assert_eq!(json!(dispatch.journal_root), cp["journal_root"]);
+    assert_eq!(json!(dispatch.resolution_root), cp["resolution_root"]);
     let mut request = gesta_iac::dispatch::VerifyInventory {
         operation: plan.operation(),
         manifest: digest(&manifest),
@@ -296,14 +337,17 @@ pub(super) fn check(
     assert_eq!(a.current_base(binding), Ok(before.clone()));
     let verb = if local { "swap" } else { "decide" };
     let mut result = ok(&format!("{name}-{verb}")).clone();
-    if name != "first" {
+    if name != "first" && !satisfied {
         result["manifest"] = json!(id);
     }
     assert_eq!(publish(a, g, id, now()), Ok(result.clone()));
     let current = if local {
         Ok(Base {
             head: manifest["candidate_head"].as_str().unwrap().into(),
-            dirty: Dirty { generation: before.dirty.generation + 1, root: None },
+            dirty: Dirty {
+                generation: before.dirty.generation + u64::from(!satisfied),
+                root: None,
+            },
             ..before
         })
     } else {

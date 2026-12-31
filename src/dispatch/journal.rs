@@ -247,9 +247,12 @@ impl VerifiedJournal<'_> {
         }
         proof.verify(
             self.reader,
-            (self.entry, self.deletion.as_ref()),
+            super::CheckpointBasis::Journal(
+                self.entry,
+                self.deletion.as_ref(),
+                self.journal.payload()?,
+            ),
             self.approval.payload()?,
-            self.journal.payload()?,
             (checkpoint, head),
             owner,
         )

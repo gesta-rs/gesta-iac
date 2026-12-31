@@ -105,19 +105,26 @@ impl Journal {
     ) -> Result<(), Error> {
         self.inventory.validate().map_err(|_| Error::Recovery)?;
         self.validate_reductions(w)?;
-        let Some(dirty) = &self.dirty else {
-            return if self.members.is_empty() && self.slots.is_empty() && self.prepared.is_none() {
-                Ok(())
-            } else {
-                Err(Error::Recovery)
-            };
-        };
-        if !(w.phase == Phase::Reserved || w.closing() && self.prepared.is_some())
-            || self.members.is_empty()
-            || dirty.generation <= w.base.dirty.generation
-            || dirty.generation > MAX_COUNTER
-            || dirty.root != dispatch::dirty_root(self.members.iter().copied())?
-        {
+        if let Some(dirty) = &self.dirty {
+            if self.members.is_empty()
+                || dirty.generation <= w.base.dirty.generation
+                || dirty.generation > MAX_COUNTER
+                || dirty.root != dispatch::dirty_root(self.members.iter().copied())?
+            {
+                return Err(Error::Recovery);
+            }
+        } else {
+            if !self.members.is_empty() || !self.slots.is_empty() {
+                return Err(Error::Recovery);
+            }
+            if self.prepared.is_none() {
+                return Ok(());
+            }
+            if !self.satisfied_only(w) {
+                return Err(Error::Recovery);
+            }
+        }
+        if !(w.phase == Phase::Reserved || w.closing() && self.prepared.is_some()) {
             return Err(Error::Recovery);
         }
         for resource in &self.members {

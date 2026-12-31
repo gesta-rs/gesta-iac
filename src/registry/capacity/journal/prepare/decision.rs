@@ -76,7 +76,11 @@ impl Prepared {
             head: digest(&self.manifest, "candidate_head")?.to_owned(),
             ownership_epoch: w.base.ownership_epoch,
             gate_sequence: w.base.gate_sequence,
-            dirty: self.cleared(w.journal.dirty.as_ref())?,
+            dirty: if w.journal.satisfied_only(w) {
+                w.base.dirty.clone()
+            } else {
+                self.cleared(w.journal.dirty.as_ref())?
+            },
         };
         let receipt = json!({"stage":stage,"operation":w.open.operation,"manifest":manifest,"revision":counter(&self.manifest,"revision")?});
         Ok(Swap { published, receipt })

@@ -3,7 +3,7 @@ use super::{
     transport,
 };
 use crate::{
-    dispatch::{JournalEntry, JournalReader},
+    dispatch::{CheckpointBasis, JournalReader},
     ownership::Owner,
 };
 use sha2::{Digest, Sha256};
@@ -38,21 +38,24 @@ fn pinned(bytes: &[u8], digest: &str) -> Result<Value, Error> {
 }
 
 impl CheckpointProof<'_> {
-    pub(in crate::dispatch) fn verify(
+    pub(crate) fn verify(
         &self,
         reader: &JournalReader<'_>,
-        entries: (&JournalEntry, Option<&JournalEntry>),
+        basis: CheckpointBasis<'_>,
         approved: &Map,
-        journal: &Map,
         digests: (&str, &str),
         owner: &Owner,
     ) -> Result<(), Error> {
-        let (entry, deletion) = entries;
-        let action = field(journal, "action")?.text()?;
-        if owner.resource() != entry.resource
-            || owner.stage() != entry.stage
+        let id = owner.resource();
+        let action = match basis {
+            CheckpointBasis::Journal(_, _, journal) => field(journal, "action")?.text()?,
+            CheckpointBasis::Satisfied(_) => "noop",
+        };
+        if field(approved, "resource")?.text()?.parse() != Ok(id)
+            || owner.stage() != reader.plan.stage()
             || owner.token().as_str() != field(approved, "type")?.text()?
-            || (action != "update" && owner.operation() != entry.operation)
+            || (!matches!(action, "update" | "noop")
+                && owner.operation() != reader.plan.operation())
             || self.observations.len() != owner.instances().len()
             || self.observations.is_empty()
         {
@@ -64,7 +67,8 @@ impl CheckpointProof<'_> {
         if self.resource.len() > MAX_FRAME
             || self.cleanup_prior.is_some_and(|(_, frame)| frame.len() > MAX_FRAME)
             || self.pages.len()
-                > (5 + usize::from(self.cleanup_prior.is_some()) + 2 * self.observations.len())
+                > (5 + usize::from(self.cleanup_prior.is_some())
+                    + (2 + usize::from(action == "noop")) * self.observations.len())
                     * MAX_DEPTH
             || self.observations.iter().any(|o| o.evidence.len() > MAX_FRAME)
         {
@@ -118,52 +122,72 @@ impl CheckpointProof<'_> {
                 "store",
             ],
         )?;
-        if stage != &entry.stage.to_string()
+        if stage != &reader.plan.stage().to_string()
             || checkpoint_stage != stage
-            || operation != &entry.operation.to_string()
+            || operation != &reader.plan.operation().to_string()
             || store != &reader.binding.store().to_string()
             || transport::counter(binding)? != reader.binding.generation()
             || predecessor != field(approved, "recorded_basis")?.text()?
-            || Some(transport::counter(revision)?) != entry.predecessor.checked_add(1)
+            || Some(transport::counter(revision)?) != reader.predecessor.checked_add(1)
             || plan.as_str() != reader.plan.root()
             || *capacity != serde_json::to_value(reader.reservation).map_err(|_| Error::Capacity)?
         {
             return Err(Error::IntentMismatch);
         }
         let pages = index_pages(self.pages)?;
-        let check_dispatches = |root: &Value| {
-            for e in std::iter::once(entry).chain(deletion) {
-                let check = |row: &Value| {
-                    if *row != serde_json::to_value(e).map_err(|_| Error::JournalIdentity)? {
-                        return Err(Error::JournalIdentity);
+        let observed = match basis {
+            CheckpointBasis::Journal(entry, deletion, journal) => {
+                let check_dispatches = |root: &Value| {
+                    for e in std::iter::once(entry).chain(deletion) {
+                        let check = |row: &Value| {
+                            if *row
+                                != serde_json::to_value(e).map_err(|_| Error::JournalIdentity)?
+                            {
+                                return Err(Error::JournalIdentity);
+                            }
+                            Ok(())
+                        };
+                        prove(&pages, root, e.dispatch, Expected::Selected(&check), None, None, 1)?;
                     }
                     Ok(())
                 };
-                prove(&pages, root, e.dispatch, Expected::Selected(&check), None, None, 1)?;
+                prove(
+                    &pages,
+                    journal_root,
+                    entry.resource,
+                    Expected::Selected(&check_dispatches),
+                    None,
+                    None,
+                    1,
+                )?;
+                field(journal, "observed")?
             }
-            Ok(())
+            CheckpointBasis::Satisfied(base) => {
+                let roots = base.get("roots").ok_or(Error::InvalidIndex)?;
+                prove(
+                    &pages,
+                    roots.get("resources").ok_or(Error::InvalidIndex)?,
+                    id,
+                    Expected::Frame(self.resource),
+                    None,
+                    None,
+                    1,
+                )?;
+                prove(
+                    &pages,
+                    roots.get("ownership").ok_or(Error::InvalidIndex)?,
+                    id,
+                    Expected::Owner(owner.generation()),
+                    None,
+                    None,
+                    1,
+                )?;
+                field(approved, "prior")?
+            }
         };
-        prove(
-            &pages,
-            journal_root,
-            entry.resource,
-            Expected::Selected(&check_dispatches),
-            None,
-            None,
-            1,
-        )?;
-        prove(&pages, resources, entry.resource, Expected::Frame(self.resource), None, None, 1)?;
-        prove(
-            &pages,
-            ownership,
-            entry.resource,
-            Expected::Owner(owner.generation()),
-            None,
-            None,
-            1,
-        )?;
-        let record =
-            reader.key.open(self.resource, &Slot::new("resource", entry.resource, None)?)?;
+        prove(&pages, resources, id, Expected::Frame(self.resource), None, None, 1)?;
+        prove(&pages, ownership, id, Expected::Owner(owner.generation()), None, None, 1)?;
+        let record = reader.key.open(self.resource, &Slot::new("resource", id, None)?)?;
         let resource = record.payload()?;
         let current = field(resource, "current")?;
         let old = field(resource, "old")?.array()?;
@@ -175,13 +199,13 @@ impl CheckpointProof<'_> {
             prove(
                 &pages,
                 roots.get("resources").ok_or(Error::InvalidIndex)?,
-                entry.resource,
+                id,
                 Expected::Frame(frame),
                 None,
                 None,
                 1,
             )?;
-            let previous = reader.key.open(frame, &Slot::new("resource", entry.resource, None)?)?;
+            let previous = reader.key.open(frame, &Slot::new("resource", id, None)?)?;
             let previous = previous.payload()?;
             let target = field(approved, "prior")?;
             let copies = field(previous, "old")?.array()?;
@@ -193,12 +217,12 @@ impl CheckpointProof<'_> {
             {
                 return Err(Error::EvidenceMismatch);
             }
-        } else if current != field(journal, "observed")? {
+        } else if current != observed {
             return Err(Error::EvidenceMismatch);
         }
         if field(resource, "type")? != field(approved, "type")?
             || old.len() + 1 != owner.instances().len()
-            || (action == "replace_create_first" && !old.contains(field(journal, "prior")?))
+            || (action == "replace_create_first" && !old.contains(field(approved, "prior")?))
             || (action == "create_replacement"
                 && old.iter().any(|v| {
                     v.map().is_ok_and(|m| m.get("instance") == approved.get("prior_instance"))
@@ -207,12 +231,19 @@ impl CheckpointProof<'_> {
         {
             return Err(Error::EvidenceMismatch);
         }
-        let slot = Slot::new("evidence", entry.resource, None)?;
+        let slot = Slot::new("evidence", id, None)?;
         for ((copy, pointer), observation) in
             std::iter::once(current).chain(old).zip(owner.instances()).zip(self.observations)
         {
             let expected = Expected::Frame(observation.evidence);
             prove(&pages, evidence, pointer.evidence, expected, None, None, 1)?;
+            if let CheckpointBasis::Satisfied(base) = basis {
+                let prior =
+                    base.get("roots").and_then(|r| r.get("evidence")).ok_or(Error::InvalidIndex)?;
+                if prior != evidence {
+                    prove(&pages, prior, pointer.evidence, expected, None, None, 1)?;
+                }
+            }
             if evidence != evidence_root {
                 prove(&pages, evidence_root, pointer.evidence, expected, None, None, 1)?;
             }

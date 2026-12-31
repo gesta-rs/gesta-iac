@@ -108,7 +108,10 @@ pub(super) fn check(
                 update(a, b, g, c, &account, &proposed);
                 return;
             }
-            Diff::Noop => assert_eq!(dirty(b, g, now()), Err(D::Blocked.into())),
+            Diff::Noop => {
+                assert_eq!(dirty(b, g, now()), Err(D::Blocked.into()));
+                prepare::check(a, b, g, "reduce-noop", c.binding, c.key, plan);
+            }
             _ => unreachable!(),
         }
         assert!(!account.sent.get());
@@ -144,6 +147,9 @@ pub(super) fn check(
         dirty(b, &next, later()),
         Err(if diff == Diff::Update { Error::RecoveryOnly } else { D::Blocked.into() })
     );
+    if diff == Diff::Noop {
+        prepare::check(a, b, &next, "reduce-noop", c.binding, c.key, &recovered);
+    }
     assert!(!account.sent.get());
 }
 
