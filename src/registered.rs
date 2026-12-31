@@ -3,6 +3,8 @@
 
 mod compile;
 pub use compile::{Batch, Destination, Quote, Writer};
+mod deployment;
+pub use deployment::{Budget, Deployment};
 mod dispatcher;
 pub use dispatcher::Dispatcher;
 mod previous;

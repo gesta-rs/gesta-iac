@@ -77,6 +77,82 @@ fn quote(d: Destination<'_>) -> Result<Quote, gesta_iac::registered::Error> {
     })
 }
 #[test]
+fn a_program_reserves_before_its_create_and_recovers_the_result() {
+    use gesta_iac::{
+        dispatch::CreateResult,
+        registered::{Budget, Dispatcher},
+    };
+    use pollster::FutureExt;
+    both(QUOTA, |a, b, g| {
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        let secret = Key::generate().unwrap();
+        let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+        let sends = Rc::new(Cell::new(0));
+        let providers = Providers::new().with_registered::<Queue>(Account(sends.clone()));
+        let mut stack = Stack::new(binding.address().clone());
+        stack.add("mail", Queue { delay: 7 });
+        let (preview, _) = a
+            .deployment_snapshot(&binding, &key)
+            .unwrap()
+            .plan(&stack, &providers, BTreeMap::new())
+            .unwrap();
+        let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
+        let compile = || preview.compile(&writer, open().operation, quote).unwrap();
+        assert!(
+            compile()
+                .prepare(&writer, Budget { publication_bytes: QUOTA.stage, emergency_bytes: 8192 })
+                .is_err()
+        );
+        assert_eq!(free(b, &g), QUOTA);
+        let deployment = compile()
+            .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+            .unwrap();
+        let batch = deployment.batch();
+        let approvals = batch.approvals();
+        let plan = approvals.plan();
+        let dispatch = approvals.order()[0];
+        let intent = approvals.intent(dispatch).unwrap();
+        let c = Create {
+            binding: &binding,
+            plan,
+            key: &key,
+            dispatch,
+            predecessor: batch.basis().head(),
+            intent,
+        };
+        let record = plan.open_intent(&binding, &key, dispatch, intent).unwrap();
+        let approved = record.payload().unwrap();
+        let driver = Dispatcher::new(&providers, Queue::TYPE, b, &g, &|| 2000).unwrap();
+        assert!(driver.create(&c, approved, 1).block_on().is_err());
+        let dirty = deployment.admit(&writer).unwrap();
+        let balance = free(b, &g);
+        let replay = deployment.admit(&Writer { registry: b, ..writer }).unwrap();
+        assert_eq!(replay, dirty);
+        assert_eq!(free(a, &g), balance);
+        assert_eq!(balance.stage, QUOTA.stage - deployment.reservation().stage_bytes);
+        assert_eq!(balance.index, QUOTA.index - deployment.reservation().index_bytes);
+        assert_eq!(sends.get(), 0);
+        let write = JournalWrite {
+            frame: deployment.pending(dispatch).unwrap(),
+            expected: None,
+            dirty_generation: Some(dirty.generation),
+        };
+        a.record_create(&g, &c, write, writer.clock).unwrap();
+        assert_eq!(
+            driver.create(&c, approved, dirty.generation).block_on().unwrap(),
+            CreateResult::Observed
+        );
+        assert_eq!(driver.recover_create(&c).block_on().unwrap(), CreateResult::Observed);
+        assert!(driver.create(&c, approved, dirty.generation).block_on().is_err());
+        assert_eq!(sends.get(), 1);
+        assert_eq!(
+            a.read_dispatch(&g, plan, dispatch, writer.clock).unwrap().entry.outcome,
+            "observed"
+        );
+    });
+}
+
+#[test]
 fn fresh_approvals_bind_typed_children_without_changing_the_store() {
     both(QUOTA, |a, b, g| {
         let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();

@@ -500,6 +500,14 @@ impl Registry {
         })
     }
 
+    /// Immutable storage costs for computing a reservation before opening a stage.
+    pub fn capacity_costs(&self, store: StoreId) -> Result<Costs, Error> {
+        self.read(|s| {
+            s.discover(Some(store))?;
+            Ok(s.ledger.as_ref().ok_or(Refusal::Capacity)?.costs)
+        })
+    }
+
     /// Read the uncharged allowances. Only a successful debit reserves space.
     pub fn available_capacity(&self, store: StoreId, stage: StageId) -> Result<Quota, Error> {
         self.read(|s| {

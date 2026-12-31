@@ -1,0 +1,218 @@
+use super::{Batch, Error, Writer};
+use crate::{
+    capacity::{Bounds, Dirty, Error as Limit, OPENING_BYTES, Open, Receipt, Reservation, Step},
+    dispatch::{Existing, dirty_root, field},
+    identity::{CapacityId, DispatchId, OperationId},
+    record::{MAX_FRAME, transport},
+    registry::{self, Action},
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Additional space for checkpoint records, the publication walk and emergency recovery.
+/// Frozen pages, dispatch records, provider outcomes and store overhead are charged separately.
+pub struct Budget {
+    pub publication_bytes: u64,
+    pub emergency_bytes: u64,
+}
+
+/// Replay this request after a lost acknowledgement. Recompiling would allocate new identities
+/// and new sealed frames. Once a provider has been admitted, recover its journal instead.
+pub struct Deployment<'a> {
+    pub(super) batch: Batch<'a>,
+    opening: Open,
+    request: OperationId,
+    bounds: Bounds,
+    reservation: Reservation,
+    pending: BTreeMap<DispatchId, Vec<u8>>,
+}
+
+fn add(total: &mut u64, amount: u64) -> Result<(), Error> {
+    *total = total.checked_add(amount).ok_or(registry::Error::Capacity(Limit::Overflow))?;
+    Ok(())
+}
+impl<'a> Batch<'a> {
+    fn check(&self, w: &Writer<'_>) -> Result<(), Error> {
+        let binding = &self.pin.binding;
+        let g = w.grant;
+        if binding.store() != g.store
+            || binding.stage() != g.stage
+            || binding.generation() != g.binding_generation
+            || self.pin.membership_generation != g.membership_generation
+            || !w.key.bound_to(binding.stack(), g.stage)
+        {
+            return Err(Error::Stale);
+        }
+        g.authorize(Action::Deploy, self.approvals.plan().operation(), None, None)?;
+        w.registry.check_writer(g, w.clock)?;
+        Ok(())
+    }
+    /// Compute the full quote and seal pending journals before the first debit. A malformed
+    /// quote, wrong key or oversized pending journal cannot leave a half-open operation.
+    pub fn prepare(self, w: &Writer<'_>, budget: Budget) -> Result<Deployment<'a>, Error> {
+        self.check(w)?;
+        let plan = self.approvals.plan();
+        let costs = w.registry.capacity_costs(w.grant.store)?;
+        let binding = &self.pin.binding;
+        let capacity =
+            CapacityId::candidate().map_err(|_| super::reservation::Error::Allocation)?;
+        let request =
+            OperationId::candidate().map_err(|_| super::reservation::Error::Allocation)?;
+        let mut bounds = Bounds {
+            engine_bytes: budget.publication_bytes,
+            emergency_bytes: budget.emergency_bytes,
+            provider_outcomes: 0,
+            recovery_locators: 0,
+            index: costs.required(plan.resources()).map_err(registry::Error::from)?,
+        };
+        if budget.emergency_bytes == 0 {
+            return Err(registry::Error::Capacity(Limit::InvalidQuote).into());
+        }
+        for page in plan.pages.values() {
+            add(&mut bounds.engine_bytes, page.len() as u64 + 64)?;
+        }
+        for &id in self.approvals.order() {
+            let intent = self.approvals.intent(id).ok_or(Error::Inventory)?;
+            let record = plan.open_intent(binding, w.key, id, intent)?;
+            let limits = field(record.payload()?, "provider_bounds")?.map()?;
+            let outcome = field(limits, "outcome_bytes")?.uint()?;
+            let locator = field(limits, "locator_bytes")?.uint()?;
+            if outcome > MAX_FRAME as u64 || locator > MAX_FRAME as u64 {
+                return Err(registry::Error::Capacity(Limit::TooLarge).into());
+            }
+            add(&mut bounds.provider_outcomes, outcome)?;
+            add(&mut bounds.recovery_locators, locator)?;
+            add(
+                &mut bounds.engine_bytes,
+                4 * ((intent.len() as u64).div_ceil(3) + outcome.div_ceil(3)),
+            )?;
+        }
+        let reservation =
+            bounds.quote(capacity, costs.stage_overhead).map_err(registry::Error::from)?;
+        let free = w.registry.available_capacity(w.grant.store, w.grant.stage)?;
+        if free.opening < OPENING_BYTES
+            || free.stage < reservation.stage_bytes
+            || free.index < reservation.index_bytes
+        {
+            return Err(registry::Error::Capacity(Limit::Capacity).into());
+        }
+        let head = transport::parse(self.basis.head())?;
+        let predecessor = transport::counter(head.get("revision").ok_or(Error::Inventory)?)?;
+        let mut pending = BTreeMap::new();
+        for &id in self.approvals.order() {
+            if plan.dispatch(id).ok_or(Error::Inventory)?.action() == "retain" {
+                continue;
+            }
+            let intent = self.approvals.intent(id).ok_or(Error::Inventory)?;
+            pending.insert(id, plan.pending(binding, w.key, id, intent, predecessor, reservation)?);
+        }
+        let opening = Open {
+            operation: plan.operation(),
+            predecessor: self.base.head.clone(),
+            requested_capacity: capacity,
+            opening_bytes: OPENING_BYTES,
+            required: vec!["core.3".into(), "operation.1".into()],
+        };
+        Ok(Deployment { batch: self, opening, request, bounds, reservation, pending })
+    }
+}
+impl<'a> Deployment<'a> {
+    pub fn batch(&self) -> &Batch<'a> {
+        &self.batch
+    }
+    pub fn opening(&self) -> &Open {
+        &self.opening
+    }
+    pub fn reservation(&self) -> Reservation {
+        self.reservation
+    }
+    pub fn bounds(&self) -> Bounds {
+        self.bounds
+    }
+    pub fn pending(&self, id: DispatchId) -> Option<&[u8]> {
+        self.pending.get(&id).map(Vec::as_slice)
+    }
+
+    /// Charge both stores, freeze and admit the plan, then reserve declarations and bind
+    /// existing copies. Mark all affected ids dirty before issuing any pending journal.
+    /// No step here invokes a provider or grants permission to replay an admitted call.
+    pub fn admit(&self, w: &Writer<'_>) -> Result<Dirty, Error> {
+        self.batch.check(w)?;
+        let registry = w.registry;
+        let g = w.grant;
+        let clock = w.clock;
+        let approvals = &self.batch.approvals;
+        let plan = approvals.plan();
+        let binding = &self.batch.pin.binding;
+        let op = plan.operation();
+        let advance = |step| registry.capacity_step(g, op, self.reservation.id, step, clock);
+        registry.open_operation(g, self.opening.clone(), self.batch.base.clone(), clock)?;
+        advance(Step::Begin {
+            request: self.request,
+            bounds: self.bounds,
+            reservation: self.reservation,
+        })?;
+        let Receipt::Charge(ack) = advance(Step::ChargeIndex)? else {
+            return Err(Error::Inventory);
+        };
+        advance(Step::Confirm(Some(ack)))?;
+        advance(Step::Freeze(plan))?;
+        let Receipt::Admitted(ack) = advance(Step::Admit)? else { return Err(Error::Inventory) };
+        registry.capacity_step(g, op, self.reservation.id, Step::ConfirmBounds(&ack), clock)?;
+        for row in &self.batch.declarations {
+            registry.reserve_declaration(g, row.clone(), clock)?;
+            registry.reserve_owner(g, row, plan, clock)?;
+        }
+        let mut members = BTreeSet::new();
+        let mut calls = approvals.order().iter().copied();
+        while let Some(id) = calls.next() {
+            let step = plan.dispatch(id).ok_or(Error::Inventory)?;
+            members.insert(step.resource);
+            if step.action() == "create" {
+                continue;
+            }
+            let evidence = self.batch.evidence(id).ok_or(Error::Inventory)?;
+            let next = if step.action() == "replace_delete_first" {
+                Some(calls.next().ok_or(Error::Inventory)?)
+            } else {
+                None
+            };
+            self.batch
+                .basis
+                .prior(step.resource, evidence, |prior| -> Result<(), Error> {
+                    let first = Existing {
+                        binding,
+                        plan,
+                        key: w.key,
+                        dispatch: id,
+                        intent: approvals.intent(id).ok_or(Error::Inventory)?,
+                        prior,
+                    };
+                    if matches!(step.action(), "replace_delete_first" | "replace_create_first") {
+                        let successor = next
+                            .map(|dispatch| {
+                                Ok::<_, Error>(Existing {
+                                    dispatch,
+                                    intent: approvals.intent(dispatch).ok_or(Error::Inventory)?,
+                                    prior: crate::dispatch::PriorProof { ..first.prior },
+                                    ..first
+                                })
+                            })
+                            .transpose()?;
+                        registry.reserve_replacement(g, &first, successor.as_ref(), clock)?;
+                    } else {
+                        registry.bind_existing(g, &first, clock)?;
+                    }
+                    Ok(())
+                })
+                .ok_or(Error::Inventory)??;
+        }
+        let members: Vec<_> = members.into_iter().collect();
+        let mut dirty = self.batch.base.dirty.clone();
+        for (n, chunk) in members.chunks(256).enumerate() {
+            let root = dirty_root(members.iter().copied().take(n * 256 + chunk.len()))?
+                .ok_or(Error::Inventory)?;
+            dirty = registry.mark_dirty(g, plan, dirty.generation, chunk, &root, clock)?;
+        }
+        Ok(dirty)
+    }
+}
