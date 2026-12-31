@@ -156,6 +156,13 @@ impl Binding {
     fn instances(&self) -> impl Iterator<Item = InstanceId> + '_ {
         self.copies.iter().copied().chain(self.replacement.iter().map(|h| h.instance))
     }
+    pub(super) fn can_retain(&self, instance: InstanceId) -> bool {
+        match self.copies.split_first() {
+            Some((current, [])) => *current == instance,
+            Some((_, old)) => old.contains(&instance),
+            None => false,
+        }
+    }
     pub(super) fn includes(&self, id: DispatchId) -> bool {
         self.first == id || self.replacement.as_ref().and_then(|h| h.successor) == Some(id)
     }

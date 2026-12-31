@@ -19,6 +19,7 @@ mod prior;
 pub(crate) enum CheckpointBasis<'a> {
     Journal(&'a JournalEntry, Option<&'a JournalEntry>, &'a crate::record::Map),
     Satisfied(&'a serde_json::Value),
+    Retained,
 }
 pub use prior::{
     CheckpointProof, CopyObservation, PriorProof, RecoveredExisting, ResourceIndexPlan,

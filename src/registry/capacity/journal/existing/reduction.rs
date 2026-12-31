@@ -37,6 +37,7 @@ impl Journal {
                     .filter(|(id, _)| !self.slots.contains_key(id))
                     .map(|(&id, r)| (id, &r.resolution)),
             )
+            .chain(self.retained.iter().map(|(&id, r)| (id, &r.resolution)))
             .chain(self.obligations.blocked.iter().map(|(&id, r)| (id, r)))
     }
     pub(in crate::registry::capacity::journal) fn require_releases(&self) -> Result<(), Denied> {
@@ -228,6 +229,7 @@ impl Registry {
             let range = (after.map_or(Unbounded, Excluded), Unbounded);
             let mut slots = j.slots.range(range).peekable();
             let mut reductions = j.reductions.range(range).peekable();
+            let mut retained = j.retained.range(range).peekable();
             let mut blocked = j.obligations.blocked.range(range).peekable();
             let mut entries = Vec::new();
             let mut releases = Vec::new();
@@ -236,6 +238,7 @@ impl Registry {
             while let Some(id) = [
                 slots.peek().map(|s| s.0),
                 reductions.peek().map(|r| r.0),
+                retained.peek().map(|r| r.0),
                 blocked.peek().map(|b| b.0),
             ]
             .into_iter()
@@ -254,6 +257,7 @@ impl Registry {
                     .next_if(|s| s.0 == id)
                     .map(|s| &s.1.resolution)
                     .or_else(|| reduction.map(|r| &r.resolution))
+                    .or_else(|| retained.next_if(|r| r.0 == id).map(|r| &r.1.resolution))
                     .or_else(|| blocked.next_if(|b| b.0 == id).map(|b| b.1))
                     .ok_or(Error::Recovery)?;
                 entries.push(json!({"key":id,"value":value}));

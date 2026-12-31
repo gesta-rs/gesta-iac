@@ -139,7 +139,10 @@ impl Call<'_> {
             ),
             ("action".into(), text(action)),
             ("maximum".into(), text(action)),
-            ("policy".into(), policy(self.step.removal)),
+            (
+                "policy".into(),
+                policy(if action == "retain" { Removal::Retain } else { self.step.removal }),
+            ),
             ("order".into(), order),
             (
                 "destroys".into(),

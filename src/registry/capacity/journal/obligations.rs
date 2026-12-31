@@ -1,9 +1,9 @@
 use super::{
-    Denied, Error, FrozenPlan, Grant, Journal, Mode, Refusal, Registry, Resolution, Work, dispatch,
+    Denied, Error, FrozenPlan, Grant, Journal, Mode, Refusal, Registry, Resolution, dispatch,
 };
 use crate::{
     dispatch::{Obligation, ObligationEntry, ObligationReason as Reason, ObligationUpdate},
-    identity::{DispatchId, OperationId, ResourceId, StageId},
+    identity::{DispatchId, OperationId, ResourceId},
     registry::Action,
 };
 use serde::{Deserialize, Serialize};
@@ -47,7 +47,9 @@ impl Index {
                     _ => return Err(Denied::Blocked),
                 };
                 Obligation { dispatch: Some(id), reason }
-            } else if j.reductions.get(&id).is_some_and(|r| r.resolution.mode == "satisfied") {
+            } else if j.retained.contains_key(&id)
+                || j.reductions.get(&id).is_some_and(|r| r.resolution.mode == "satisfied")
+            {
                 continue;
             } else {
                 // Frozen prerequisites can point forward. Stop at the first journal
@@ -61,7 +63,7 @@ impl Index {
                         break;
                     }
                     let missing = plan.dispatch(next).ok_or(Denied::MissingObject)?;
-                    if j.reductions.contains_key(&next) {
+                    if j.reductions.contains_key(&next) || j.retained.contains_key(&next) {
                         return Err(Denied::Blocked);
                     }
                     index.blocked.insert(
@@ -93,12 +95,7 @@ impl Index {
         Ok(())
     }
 
-    pub(super) fn validate(&self, j: &Journal, w: &Work, stage: StageId) -> Result<(), Error> {
-        if self.rows.is_empty() && self.blocked.is_empty() {
-            return Ok(());
-        }
-        let root = w.frozen.as_ref().and_then(|f| f.plan_root.as_deref()).ok_or(Error::Recovery)?;
-        let plan = FrozenPlan::restore(stage, w.open.operation, root, &w.plan_pages)?;
+    pub(super) fn validate(&self, j: &Journal, plan: &FrozenPlan) -> Result<(), Error> {
         for (&id, row) in &self.rows {
             match row.dispatch {
                 Some(d) => {
@@ -121,6 +118,7 @@ impl Index {
             let dep = step.requires.ok_or(Error::Recovery)?;
             if j.slots.contains_key(&id)
                 || j.reductions.contains_key(&id)
+                || j.retained.contains_key(&id)
                 || r.mode != "blocked"
                 || r.intent != step.version
                 || r.action != step.action()

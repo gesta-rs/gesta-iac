@@ -3,7 +3,7 @@ use super::{
     dispatch, hash, transport,
 };
 use crate::{
-    identity::{PinId, ResourceId, StageBinding, StageId, TicketId},
+    identity::{EvidenceId, PinId, ResourceId, StageBinding, StageId, TicketId},
     registry::{EdgeRelease, ReadPin, ReleaseTicket, State, local::Objects},
 };
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,9 @@ mod tests;
 #[serde(deny_unknown_fields)]
 pub(super) struct Retention {
     nodes: BTreeMap<String, Node>,
+    // Permanent references, independent of expiring reader and history pins.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) copies: BTreeMap<EvidenceId, super::closed::RetainedCopy>,
     pins: BTreeMap<PinId, ReadPin>,
     #[serde(default)]
     dirty: BTreeMap<String, std::collections::BTreeSet<ResourceId>>,
@@ -71,16 +74,31 @@ pub(super) struct Additions {
 }
 impl Additions {
     pub(super) fn plan(prior: Option<&Published>, candidate: &Prepared) -> Result<Self, Error> {
-        Self::build(prior.map(|p| (&p.retention, &p.objects)), &candidate.head, &candidate.pins)
+        if candidate.retained.iter().any(|(id, copy)| {
+            !candidate.pins.contains_key(&copy.version)
+                || prior.is_some_and(|p| p.retention.copies.contains_key(id))
+        }) {
+            return Err(Error::Recovery);
+        }
+        Self::build(
+            prior.map(|p| (&p.retention, &p.objects)),
+            &candidate.head,
+            &candidate.pins,
+            candidate.retained.values(),
+        )
     }
-    fn build(
+    fn build<'a>(
         prior: Option<(&Retention, &Objects)>,
         head: &Value,
         pins: &Objects,
+        copies: impl Iterator<Item = &'a super::closed::RetainedCopy>,
     ) -> Result<Self, Error> {
         let mut added = BTreeMap::<String, Node>::new();
         let mut edges = BTreeMap::new();
-        let mut pending: Vec<_> = roots(head).map(|id| (id.to_owned(), true)).collect();
+        let mut pending: Vec<_> = roots(head)
+            .map(|id| (id.to_owned(), true))
+            .chain(copies.map(|copy| (copy.version.clone(), false)))
+            .collect();
         while let Some((id, page)) = pending.pop() {
             let old = prior.and_then(|(r, _)| r.nodes.get(&id));
             let first = !added.contains_key(&id);
@@ -173,6 +191,14 @@ impl Retention {
             {
                 return Err(Error::Recovery);
             }
+        }
+        for copy in self.copies.values() {
+            if self.nodes.get(&copy.version).is_none_or(|node| node.page)
+                || !p.objects.contains_key(&copy.version)
+            {
+                return Err(Error::Recovery);
+            }
+            *incoming.entry(copy.version.clone()).or_default() += 1;
         }
         for id in std::iter::once(&p.head)
             .chain(self.historical.values())

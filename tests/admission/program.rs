@@ -323,6 +323,107 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
 }
 
 #[test]
+fn retention_pins_evidence_after_reclaiming_the_old_head() {
+    use gesta_iac::{
+        identity::OperationId,
+        ownership::CopyDisposition,
+        registered::{Budget, Execution, Outcome},
+    };
+    use pollster::FutureExt;
+    for old in [false, true] {
+        both(QUOTA, |a, b, g| {
+            let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+            let secret = Key::generate().unwrap();
+            let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+            let sends = Rc::new(Cell::new(0));
+            let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
+            let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
+            fn run<'a>(
+                stack: &'a Stack,
+                providers: &'a Providers,
+                writer: &Writer<'_>,
+                binding: &gesta_iac::StageBinding,
+            ) -> gesta_iac::registered::Deployment<'a> {
+                let (plan, _) = writer
+                    .registry
+                    .deployment_snapshot(binding, writer.key)
+                    .unwrap()
+                    .plan(stack, providers, BTreeMap::new())
+                    .unwrap();
+                let op = OperationId::candidate().unwrap();
+                plan.compile(writer, op, quote)
+                    .unwrap()
+                    .prepare(writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+                    .unwrap()
+            }
+            let mut initial = Stack::new(binding.address().clone());
+            let handle = initial.add("mail", Queue { delay: 7 });
+            if !old {
+                initial.retain(&handle);
+            }
+            let create = run(&initial, &providers, &writer, &binding);
+            let id = create.batch().declarations()[0].resource();
+            assert!(matches!(create.execute(&writer).block_on().unwrap(), Execution::Published(_)));
+            let mut desired = Stack::new(binding.address().clone());
+            if old {
+                let mail = desired.add("mail", Queue { delay: 11 });
+                assert!(matches!(
+                    run(&desired, &providers, &writer, &binding)
+                        .execute(&writer)
+                        .block_on()
+                        .unwrap(),
+                    Execution::Published(_)
+                ));
+                desired.retain(&mail);
+            }
+            let before = b.deployment_snapshot(&binding, &key).unwrap();
+            let copy = &before.owner(id).unwrap().instances()[usize::from(old)];
+            let release = run(&desired, &providers, &writer, &binding);
+            let batch = release.batch();
+            let plan = batch.approvals().plan();
+            let dispatch = batch.approvals().order()[0];
+            let original = batch.basis().prior(id, copy.evidence, |p| p.evidence.to_vec()).unwrap();
+            assert!(release.pending(dispatch).is_none());
+            release.admit(&writer).unwrap();
+            for _ in 0..2 {
+                assert_eq!(
+                    release.dispatch(&writer, dispatch).block_on().unwrap(),
+                    Outcome::Retained
+                );
+            }
+            let roots = b.dispatch_roots(&g, plan, writer.clock).unwrap();
+            assert!(roots.journal_root.is_none());
+            assert!(roots.resolution_root.is_some());
+            release.checkpoint(&writer).block_on().unwrap().stage(&writer).unwrap();
+            b.finish_deployment(&g, plan.operation(), writer.clock).unwrap();
+            assert_eq!(sends.get(), if old { 2 } else { 1 });
+            let after = a.deployment_snapshot(&binding, &key).unwrap();
+            if old {
+                assert_eq!(
+                    after.owner(id).unwrap().instances(),
+                    &before.owner(id).unwrap().instances()[..1]
+                );
+            } else {
+                assert!(after.owner(id).is_none());
+            }
+            let mut edges = 0;
+            while let Some(ticket) = a.begin_reclamation(&binding, || 70000).unwrap() {
+                assert!(edges < 64);
+                b.release_edge(&binding, &ticket).unwrap();
+                a.acknowledge_reclamation(&binding, &ticket).unwrap();
+                edges += 1;
+            }
+            assert!(edges > 0);
+            let (disposition, frame) = b.retained_copy(&binding, copy.evidence).unwrap().unwrap();
+            assert_eq!(frame, original);
+            assert!(
+                matches!(disposition,CopyDisposition::Retained{operation,instance,resource,..} if operation==plan.operation()&&instance==copy.id&&resource==id)
+            );
+        });
+    }
+}
+
+#[test]
 fn a_successor_needs_no_program_to_settle_a_lost_create_reply() {
     use gesta_iac::registered::{Budget, Outcome};
     use pollster::FutureExt;

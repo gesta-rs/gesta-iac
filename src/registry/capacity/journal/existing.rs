@@ -43,6 +43,7 @@ fn checked<'a>(s: &'a State, g: &Grant, c: &Existing<'_>) -> Result<&'a Work, Er
         "update"
             | "delete"
             | "cleanup"
+            | "retain"
             | "replace_create_first"
             | "replace_delete_first"
             | "create_replacement"
@@ -59,6 +60,9 @@ fn checked<'a>(s: &'a State, g: &Grant, c: &Existing<'_>) -> Result<&'a Work, Er
 fn bound<'a>(s: &'a State, g: &Grant, c: &Existing<'_>) -> Result<&'a Work, Error> {
     let w = checked(s, g, c)?;
     let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
+    if step.action() == "retain" || w.journal.retained.contains_key(&c.dispatch) {
+        return Err(Denied::DispatchConflict.into());
+    }
     if w.journal
         .existing
         .get(&step.resource)
@@ -70,6 +74,38 @@ fn bound<'a>(s: &'a State, g: &Grant, c: &Existing<'_>) -> Result<&'a Work, Erro
 }
 fn edit<'a>(s: &'a mut State, g: &Grant) -> Result<&'a mut Work, Error> {
     s.ledger.as_mut().and_then(|b| b.operations.get_mut(&g.stage)).ok_or(Error::Recovery)
+}
+
+fn verified_binding(s: &State, w: &Work, c: &Existing<'_>) -> Result<Binding, Error> {
+    let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
+    if !matches!(step.action(), "update" | "delete" | "cleanup" | "retain") {
+        return Err(Denied::DispatchConflict.into());
+    }
+    let intent = c.plan.open_intent(c.binding, c.key, c.dispatch, c.intent)?;
+    let p = intent.payload().map_err(Denied::from)?;
+    let (_, resource) = c.prior.verify(c.key, &w.base, p)?;
+    let binding = Binding::new(c.dispatch, &resource, c.prior.evidence_id)?;
+    if step.action() == "retain" {
+        if !field(p, "dependencies")?.array().map_err(Denied::from)?.is_empty()
+            || !binding.can_retain(step.instance)
+        {
+            return Err(Denied::Blocked.into());
+        }
+        let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+        if let Some(owner) = book.published_owner(step.resource) {
+            let generation = field(p, "owner_generation")?.uint().map_err(Denied::from)?;
+            if owner.match_claim(c.plan.stage(), generation, step.instance).is_err()
+                || owner.token().as_str() != field(p, "type")?.text().map_err(Denied::from)?
+                || !owner
+                    .instances()
+                    .iter()
+                    .any(|copy| copy.id == step.instance && copy.evidence == binding.evidence)
+            {
+                return Err(Denied::StaleOwner.into());
+            }
+        }
+    }
+    Ok(binding)
 }
 
 fn decode<T: serde::de::DeserializeOwned>(copy: &Map, key: &str) -> Result<T, Denied> {
@@ -137,18 +173,71 @@ impl Registry {
             s.check_writer(g, clock())?;
             let w = checked(s, g, c)?;
             let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
-            let intent = c.plan.open_intent(c.binding, c.key, c.dispatch, c.intent)?;
-            if !matches!(step.action(), "update" | "delete" | "cleanup") {
+            let binding = verified_binding(s, w, c)?;
+            Self::install_binding(s, g, step.resource, binding)
+        })
+    }
+
+    /// Record a sealed retention approval against a dirty, bound copy. There is
+    /// no provider attempt or journal entry. A successor may replay the receipt.
+    pub fn retain_copy(
+        &self,
+        g: &Grant,
+        c: &Existing<'_>,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<(), Error> {
+        self.update(false, |s| {
+            s.check_writer(g, clock())?;
+            let w = checked(s, g, c)?;
+            let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
+            if step.action() != "retain" {
                 return Err(Denied::DispatchConflict.into());
             }
-            let (_, resource) =
-                c.prior.verify(c.key, &w.base, intent.payload().map_err(Denied::from)?)?;
-            Self::install_binding(
-                s,
-                g,
-                step.resource,
-                Binding::new(c.dispatch, &resource, c.prior.evidence_id)?,
-            )
+            let j = &w.journal;
+            let binding = verified_binding(s, w, c)?;
+            if j.existing.get(&step.resource) != Some(&binding) {
+                return Err(Denied::StaleOwner.into());
+            }
+            let generation = j.dirty.as_ref().ok_or(Denied::MissingDirty)?.generation;
+            j.covers(step.resource, generation)?;
+            if j.slots.contains_key(&c.dispatch)
+                || j.reductions.contains_key(&c.dispatch)
+                || j.obligations.rows.contains_key(&step.resource)
+            {
+                return Err(Denied::DispatchConflict.into());
+            }
+            if let Some(row) = j.retained.get(&c.dispatch) {
+                return if row.resolution.intent == step.version
+                    && row.resolution.instance == step.instance
+                {
+                    Ok(())
+                } else {
+                    Err(Denied::DispatchConflict.into())
+                };
+            }
+            if g.mode != Mode::Active {
+                return Err(Error::RecoveryOnly);
+            }
+            if j.prepared() {
+                return Err(Error::Reserved);
+            }
+            // The sealed approval uses unpadded base64 and no provider allowance.
+            let encoded = (c.intent.len() as u64 * 4).div_ceil(3);
+            if encoded > w.remaining_limits(c.dispatch, step.resource, 0, 0, 0)?.2 {
+                return Err(Denied::Capacity.into());
+            }
+            let retained = super::Retained {
+                intent: transport::encode(c.intent).map_err(Denied::from)?,
+                resolution: Resolution {
+                    mode: "approved".into(),
+                    action: "retain".into(),
+                    instance: step.instance,
+                    intent: step.version.clone(),
+                },
+            };
+            edit(s, g)?.journal.retained.insert(c.dispatch, retained);
+            s.writer_changed = true;
+            Ok(())
         })
     }
 

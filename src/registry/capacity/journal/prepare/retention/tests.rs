@@ -31,7 +31,9 @@ fn publish(r: &mut Retention, objects: &mut Objects, head: &Value) {
         );
         pins.insert(id, bytes, Vec::new());
     }
-    Additions::build(Some((r, objects)), head, &pins).unwrap().install(r, objects, pins);
+    Additions::build(Some((r, objects)), head, &pins, std::iter::empty())
+        .unwrap()
+        .install(r, objects, pins);
 }
 fn drain(r: &mut Retention, objects: &mut Objects, stage: StageId) {
     for _ in 0..16 {

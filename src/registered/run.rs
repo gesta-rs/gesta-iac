@@ -17,6 +17,7 @@ pub enum Outcome {
     Observed,
     Deleted,
     DeletedPrior,
+    Retained,
     Failed,
     Unknown,
     NotAppliedFinal,
@@ -127,7 +128,10 @@ impl Deployment<'_> {
             for &dispatch in self.batch.approvals.order() {
                 let outcome = self.dispatch(w, dispatch).await?;
                 match outcome {
-                    Outcome::Observed | Outcome::Deleted | Outcome::DeletedPrior => {}
+                    Outcome::Observed
+                    | Outcome::Deleted
+                    | Outcome::DeletedPrior
+                    | Outcome::Retained => {}
                     Outcome::Unknown | Outcome::Failed | Outcome::NotAppliedFinal => {
                         return Ok(Execution::Stopped { dispatch, outcome });
                     }
@@ -147,6 +151,17 @@ impl Deployment<'_> {
         let binding = &self.batch.pin.binding;
         let step = plan.dispatch(id).ok_or(Error::Inventory)?;
         let intent = self.batch.approvals.intent(id).ok_or(Error::Inventory)?;
+        if step.action() == "retain" {
+            let evidence = self.batch.evidence(id).ok_or(Error::Inventory)?;
+            self.batch
+                .basis
+                .prior(step.resource, evidence, |prior| {
+                    let c = Existing { binding, key: w.key, plan, intent, dispatch: id, prior };
+                    w.registry.retain_copy(w.grant, &c, w.clock)
+                })
+                .ok_or(Error::Inventory)??;
+            return Ok(Outcome::Retained);
+        }
         let frame = self.pending(id).ok_or(Error::Inventory)?;
         let load = || w.registry.read_dispatch(w.grant, plan, id, w.clock);
         let dirty = w.registry.dispatch_roots(w.grant, plan, w.clock)?.dirty;

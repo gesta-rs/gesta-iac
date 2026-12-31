@@ -32,12 +32,21 @@ pub(super) struct Journal {
     slots: BTreeMap<DispatchId, Stored>,
     #[serde(default)]
     reductions: BTreeMap<DispatchId, Reduction>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retained: BTreeMap<DispatchId, Retained>,
     #[serde(default)]
     obligations: obligations::Index,
     existing: BTreeMap<ResourceId, Binding>,
     #[serde(default)]
     inventory: prepare::Inventory,
     prepared: Option<prepare::Prepared>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retained {
+    pub(super) intent: String,
+    pub(super) resolution: Resolution,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,7 +119,43 @@ impl Journal {
     ) -> Result<(), Error> {
         self.inventory.validate().map_err(|_| Error::Recovery)?;
         self.validate_reductions(w)?;
-        self.obligations.validate(self, w, stage)?;
+        if !self.retained.is_empty()
+            || !self.obligations.is_empty()
+            || !self.obligations.blocked.is_empty()
+        {
+            let root =
+                w.frozen.as_ref().and_then(|f| f.plan_root.as_deref()).ok_or(Error::Recovery)?;
+            let plan = FrozenPlan::restore(stage, w.open.operation, root, &w.plan_pages)?;
+            self.obligations.validate(self, &plan)?;
+            for (&id, retained) in &self.retained {
+                let step = plan.dispatch(id).ok_or(Error::Recovery)?;
+                let binding = self.existing.get(&step.resource).ok_or(Error::Recovery)?;
+                let r = &retained.resolution;
+                if step.action() != "retain"
+                    || step.requires.is_some()
+                    || r.mode != "approved"
+                    || r.action != step.action()
+                    || r.instance != step.instance
+                    || r.intent != step.version
+                    || binding.first != id
+                    || binding.replacement.is_some()
+                    || !binding.can_retain(step.instance)
+                    || claims.get(step.resource).is_some()
+                    || !self.members.contains(&step.resource)
+                    || self.slots.contains_key(&id)
+                    || self.reductions.contains_key(&id)
+                    || self.obligations.rows.contains_key(&step.resource)
+                {
+                    return Err(Error::Recovery);
+                }
+                let intent = transport::decode(&retained.intent).map_err(|_| Error::Recovery)?;
+                if intent.len() != step.length
+                    || !transport::matches_digest(&r.intent, &Sha256::digest(&intent))
+                {
+                    return Err(Error::Recovery);
+                }
+            }
+        }
         if let Some(dirty) = &self.dirty {
             if self.members.is_empty()
                 || dirty.generation <= w.base.dirty.generation
@@ -210,18 +255,21 @@ impl Journal {
 }
 
 impl Work {
-    fn check_limits(
+    fn remaining_limits(
         &self,
         dispatch: DispatchId,
         resource: ResourceId,
         outcome: u64,
         locator: u64,
-        bytes: usize,
         encoded: usize,
-    ) -> Result<(), Error> {
+    ) -> Result<(u64, u64, u64), Error> {
         let bounds = &self.debit.as_ref().ok_or(Refusal::MissingCharge)?.bounds;
         let mut remaining =
             (bounds.provider_outcomes, bounds.recovery_locators, self.engine_remaining()?);
+        for retained in self.journal.retained.values() {
+            remaining.2 =
+                remaining.2.checked_sub(retained.intent.len() as u64).ok_or(Denied::Capacity)?;
+        }
         for (key, binding) in &self.journal.existing {
             if let Some(hold) = &binding.replacement {
                 if *key == resource {
@@ -259,6 +307,19 @@ impl Work {
                 .checked_sub((r.frame.len() + r.intent.len()) as u64)
                 .ok_or(Denied::Capacity)?;
         }
+        Ok(remaining)
+    }
+
+    fn check_limits(
+        &self,
+        dispatch: DispatchId,
+        resource: ResourceId,
+        outcome: u64,
+        locator: u64,
+        bytes: usize,
+        encoded: usize,
+    ) -> Result<(), Error> {
+        let remaining = self.remaining_limits(dispatch, resource, outcome, locator, encoded)?;
         if outcome == 0
             || locator == 0
             || outcome > remaining.0

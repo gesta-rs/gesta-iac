@@ -27,6 +27,11 @@ impl Prepared {
         for owner in proof.before {
             let id = owner.resource();
             let bound = w.journal.existing.get(&id).ok_or(Denied::StaleOwner)?;
+            if w.journal.retained.contains_key(&bound.first) {
+                delta.push((id, self.retain(book, w, graph, owner, None, remaining)?));
+                self.prior_owners.insert(id, owner.clone());
+                continue;
+            }
             let slot = w.journal.slots.get(&bound.first).ok_or(Denied::Blocked)?;
             if slot.entry.resource != id
                 || slot.resolution.action != "delete"

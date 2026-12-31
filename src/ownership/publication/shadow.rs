@@ -69,7 +69,7 @@ pub(crate) struct Change {
 }
 
 /// Removal evidence is retained separately from the new set of active copies.
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub enum CopyDisposition {
     Deleted {
@@ -84,6 +84,23 @@ pub enum CopyDisposition {
         evidence: EvidenceId,
         safeguard: CleanupPolicy,
     },
+}
+
+impl CopyDisposition {
+    pub(crate) fn retained(
+        before: &Owner,
+        operation: OperationId,
+        copy: &crate::ownership::CopyEvidence,
+    ) -> Self {
+        Self::Retained {
+            stage: before.stage(),
+            resource: before.resource(),
+            operation,
+            instance: copy.id,
+            evidence: copy.evidence,
+            safeguard: CleanupPolicy { protect: false, removal: RemovalPolicy::Retain },
+        }
+    }
 }
 
 impl Change {

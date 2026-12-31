@@ -24,6 +24,7 @@ mod inventory;
 mod publish;
 mod reach;
 mod recovery;
+mod retain;
 mod retention;
 pub(super) use inventory::Inventory;
 pub(in crate::registry) use inventory::Page as InventoryPage;
@@ -40,6 +41,8 @@ pub(super) struct Prepared {
     installed: Option<crate::ownership::Install>,
     published_dirty: Option<crate::capacity::Dirty>,
     prior_owners: BTreeMap<crate::identity::ResourceId, crate::ownership::Owner>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    retained: BTreeMap<crate::identity::EvidenceId, closed::RetainedCopy>,
     pins: crate::registry::local::Objects,
     #[serde(default)]
     readers: BTreeMap<crate::identity::PinId, crate::registry::ReadPin>,
@@ -100,7 +103,7 @@ impl Work {
         })
     }
     fn maintenance(&self) -> bool {
-        !self.journal.slots.is_empty()
+        (!self.journal.slots.is_empty() || !self.journal.retained.is_empty())
             && self.journal.reductions.is_empty()
             && self.journal.slots.values().all(|s| s.resolution.action == "cleanup")
     }
@@ -453,12 +456,11 @@ impl Registry {
             let partial=!j.obligations.is_empty();
             if partial{j.obligations.settled(j,reader.plan)?;}
             let maintenance=w.maintenance();
-            if maintenance && inputs.deleted.is_some(){return Err(Denied::Blocked.into());}
             let mut members=std::borrow::Cow::Borrowed(&j.members);
             for id in j.satisfied(){
                 if !members.to_mut().insert(id){return Err(Denied::DispatchConflict.into());}
             }
-            let accounted=j.slots.len()+members.len()-j.members.len()+j.obligations.blocked.len();
+            let accounted=j.slots.len()+j.retained.len()+members.len()-j.members.len()+j.obligations.blocked.len();
             let mut outstanding=BTreeMap::new();
             for (&id,row) in &j.obligations.rows{
                 if row.dispatch.is_none(){members.to_mut().insert(id);}
@@ -474,13 +476,15 @@ impl Registry {
             let affected=inputs.affected(&members,&outstanding)?;
             let candidates=inputs.observed;
             let (checkpoint,head,epoch)=if let Some(proof)=&inputs.deleted {
-                if proof.before.is_empty() || proof.before.len()!=j.slots.values().filter(|s|s.resolution.action=="delete" && s.entry.outcome=="deleted").count(){return Err(Denied::Blocked.into());}
+                let deleted=j.slots.values().filter(|s|s.resolution.action=="delete" && s.entry.outcome=="deleted").count();
+                let released=j.existing.values().filter(|b|b.copies.len()==1 && j.retained.contains_key(&b.first)).count();
+                if proof.before.is_empty() || proof.before.len()!=deleted+released{return Err(Denied::Blocked.into());}
                 (proof.checkpoint,proof.head,w.base.ownership_epoch.checked_add(1).filter(|v|*v<=MAX_COUNTER).ok_or(Error::CounterExhausted)?)
             }else{
                 let first=candidates.first().ok_or(Denied::MissingDirty)?;
                 (first.proof.checkpoint,first.proof.head,w.base.ownership_epoch.max(1))
             };
-            let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),verified:None,swap:None,installed:None,published_dirty:None,prior_owners:BTreeMap::new(),manifest:m,checkpoint:object(checkpoint)?,head:object(head)?,pins:Default::default(),readers:BTreeMap::new()};
+            let mut p=Prepared{walk:inventory::Walk::new(digest(&m,"inventory")?),verified:None,swap:None,installed:None,published_dirty:None,prior_owners:BTreeMap::new(),retained:BTreeMap::new(),manifest:m,checkpoint:object(checkpoint)?,head:object(head)?,pins:Default::default(),readers:BTreeMap::new()};
             p.validate(w,g.stage)?;
             if j.dirty.is_none() && (!j.satisfied_only(w) || p.head.get("roots")!=base.get("roots")){
                 return Err(Denied::InventoryMismatch.into());
@@ -509,9 +513,10 @@ impl Registry {
                     let verified=graph.get(slot.entry.dispatch)?;
                     verified.verify_checkpoint(digest(&p.manifest,"checkpoint")?,digest(&p.manifest,"candidate_head")?,c.after,&c.proof)?;
                     if let Some(row)=change(w,&book.claims.0,c,slot,verified)?{delta.push((id,row));}
-                }else{
-                    verify_satisfied(w,reader,&base,&p,c,&mut remaining)?;
-                }
+                }else if j.existing.get(&id).is_some_and(|b|j.retained.contains_key(&b.first)){
+                    let before=c.before.ok_or(Denied::StaleOwner)?;
+                    delta.push((id,p.retain(book,w,&graph,before,Some(c),&mut remaining)?));
+                }else{verify_satisfied(w,reader,&base,&p,c,&mut remaining)?;}
                 if let Some(before)=c.before{p.prior_owners.insert(id,before.clone());}
                 for bytes in c.proof.pages.iter().copied().chain([c.proof.resource]).chain(c.proof.observations.iter().map(|o|o.evidence)){p.pin(bytes,&mut remaining)?;}
             }
@@ -521,10 +526,14 @@ impl Registry {
                 proof.before
             }else{&[]};
             drop(graph);
-            if maintenance {
+            if p.retained.len()!=j.retained.len(){return Err(Denied::Blocked.into());}
+            if maintenance && deleted.is_empty() {
                 for name in ["ownership","availability"]{
                     if base.get("roots").and_then(|r|r.get(name))!=p.head.get("roots").and_then(|r|r.get(name)){return Err(Denied::InventoryMismatch.into());}
                 }
+            }
+            if candidates.iter().flat_map(|c|c.after.instances()).any(|copy|p.retained.contains_key(&copy.evidence)||book.published.get(&g.stage).is_some_and(|prior|prior.retention.copies.contains_key(&copy.evidence))){
+                return Err(Denied::EvidenceMismatch.into());
             }
             let reach=reach::collect(&base,&p,candidates,deleted,partial.then_some((&j.members,&delta)))?;
             let delta_root=if partial && !delta.is_empty(){Some(digest(&p.manifest,"delta_root")?.to_owned())}else{dispatch::ordered_root(delta)?};

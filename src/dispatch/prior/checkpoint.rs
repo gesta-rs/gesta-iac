@@ -50,6 +50,7 @@ impl CheckpointProof<'_> {
         let action = match basis {
             CheckpointBasis::Journal(_, _, journal) => field(journal, "action")?.text()?,
             CheckpointBasis::Satisfied(_) => "noop",
+            CheckpointBasis::Retained => "retain",
         };
         if field(approved, "resource")?.text()?.parse() != Ok(id)
             || owner.stage() != reader.plan.stage()
@@ -61,7 +62,7 @@ impl CheckpointProof<'_> {
         {
             return Err(Error::EvidenceMismatch);
         }
-        if (action == "cleanup") != self.cleanup_prior.is_some() {
+        if matches!(action, "cleanup" | "retain") != self.cleanup_prior.is_some() {
             return Err(Error::IntentMismatch);
         }
         if self.resource.len() > MAX_FRAME
@@ -162,6 +163,7 @@ impl CheckpointProof<'_> {
                 )?;
                 field(journal, "observed")?
             }
+            CheckpointBasis::Retained => field(approved, "prior")?,
             CheckpointBasis::Satisfied(base) => {
                 let roots = base.get("roots").ok_or(Error::InvalidIndex)?;
                 prove(

@@ -42,7 +42,7 @@ impl Pending<'_> {
 }
 
 impl<'a> JournalReader<'a> {
-    /// Read every dispatch once, checking the complete index against the pinned
+    /// Read every provider dispatch once, checking the complete index against the pinned
     /// journal root. Only the caller-owned entry buffer and the decoded records
     /// survive the scan. The buffer is replaced and must be ignored on error.
     pub fn open_graph<E: From<Error>>(
@@ -55,6 +55,9 @@ impl<'a> JournalReader<'a> {
         entries.reserve(self.plan.dispatch_count());
         let mut pending = BTreeMap::new();
         for id in self.plan.dispatch_ids() {
+            if self.plan.dispatch(id).is_some_and(|step| step.action() == "retain") {
+                continue;
+            }
             let Snapshot { entry, intent, frame, .. } = load(id)?;
             if entry.dispatch != id {
                 return Err(Error::JournalIdentity.into());

@@ -2,8 +2,10 @@ use super::{Error, Grant, Refusal, Registry, Value, hash};
 use crate::registry::local::Objects;
 use crate::{
     capacity::{Base, Open, Phase, Receipt, Release, Step},
-    identity::{CapacityId, InstanceId, OperationId, ResourceId, StageId},
-    ownership::Owner,
+    identity::{
+        CapacityId, EvidenceId, InstanceId, OperationId, ResourceId, StageBinding, StageId,
+    },
+    ownership::{CopyDisposition, Owner, RemovalPolicy},
     registry::{State, capacity::Ledger, stage::Pending},
     reservation::{Row, Status},
 };
@@ -19,6 +21,13 @@ struct Completed {
     obligations_root: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     obligations: super::super::obligations::Rows,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RetainedCopy {
+    pub(super) disposition: CopyDisposition,
+    pub(super) version: String,
 }
 
 // Current state outlives the operation slot. Receipts keep no journal or page pins.
@@ -70,6 +79,39 @@ impl Registry {
         })
     }
 
+    fn clean_publication<'a>(
+        s: &'a State,
+        binding: &StageBinding,
+    ) -> Result<(Base, Option<&'a Published>), Error> {
+        let base = Self::sample(s, binding)?;
+        let stage = binding.stage();
+        let book = s.ledger.as_ref();
+        if s.pending.contains_key(&stage)
+            || book.is_some_and(|b| b.operations.contains_key(&stage))
+            || base.dirty.root.is_some()
+        {
+            return Err(Error::Recovery);
+        }
+        let published = book.and_then(|b| b.published.get(&stage));
+        if published.is_some_and(|p| p.head.pointer("/roots/availability") != Some(&Value::Null)) {
+            return Err(Error::Recovery);
+        }
+        Ok((base, published))
+    }
+
+    /// Read a retained copy's disposition and original sealed evidence from a clean stage.
+    pub fn retained_copy(
+        &self,
+        binding: &StageBinding,
+        id: EvidenceId,
+    ) -> Result<Option<(CopyDisposition, Vec<u8>)>, Error> {
+        self.read(|s| {
+            let (_, Some(p)) = Self::clean_publication(s, binding)? else { return Ok(None) };
+            let Some(copy) = p.retention.copies.get(&id) else { return Ok(None) };
+            Ok(Some((copy.disposition, p.objects.checked(&copy.version)?)))
+        })
+    }
+
     /// Read a clean graph in one critical section. A local preview writes neither
     /// pins nor leases. Provider code runs only after releasing the read lock.
     pub fn deployment_snapshot(
@@ -87,7 +129,7 @@ impl Registry {
             if !key.bound_to(binding.stack(), stage) {
                 return Err(Error::StaleBinding);
             }
-            let base = Self::sample(s, binding)?;
+            let (base, published) = Self::clean_publication(s, binding)?;
             let meta = s.discover(Some(binding.store()))?;
             let mut head = [0; 32];
             if !transport::valid_hash(&base.head) {
@@ -104,15 +146,8 @@ impl Registry {
                 head,
                 ownership_epoch: base.ownership_epoch,
             };
-            let book = s.ledger.as_ref();
-            if s.pending.contains_key(&stage)
-                || book.is_some_and(|b| b.operations.contains_key(&stage))
-                || base.dirty.root.is_some()
-            {
-                return Err(Error::Recovery);
-            }
             let mut records = BTreeMap::new();
-            let Some(p) = book.and_then(|b| b.published.get(&stage)) else {
+            let Some(p) = published else {
                 return Ok(crate::registered::Snapshot {
                     pin,
                     index: DeclarationIndex::new(stage),
@@ -121,9 +156,6 @@ impl Registry {
                 });
             };
             let roots = p.head.get("roots").ok_or(Error::Recovery)?;
-            if roots.get("availability") != Some(&Value::Null) {
-                return Err(Error::Recovery);
-            }
             let root = roots.get("resources").ok_or(Error::Recovery)?;
             let mut after = None;
             loop {
@@ -266,9 +298,12 @@ impl Ledger {
         self.published.get(&stage).into_iter().flat_map(|p| p.declarations.values())
     }
     pub(in crate::registry::capacity) fn published_instance(&self, id: InstanceId) -> bool {
-        self.published
-            .values()
-            .any(|p| p.owners.values().any(|o| o.instances().iter().any(|copy| copy.id == id)))
+        self.published.values().any(|p| {
+            p.owners.values().any(|o| o.instances().iter().any(|copy| copy.id == id))
+                || p.retention.copies.values().any(|copy| {
+                    matches!(copy.disposition, CopyDisposition::Retained { instance, .. } if instance == id)
+                })
+        })
     }
     pub(in crate::registry::capacity) fn validate_published(
         &self,
@@ -304,6 +339,29 @@ impl Ledger {
             if p.retired.iter().any(|&id| !resources.insert(id) || self.claims.0.get(id).is_some())
             {
                 return Err(Error::Recovery);
+            }
+            for (&id, copy) in &p.retention.copies {
+                let CopyDisposition::Retained {
+                    stage: origin,
+                    resource,
+                    operation,
+                    instance,
+                    evidence,
+                    safeguard,
+                } = copy.disposition
+                else {
+                    return Err(Error::Recovery);
+                };
+                if origin != stage
+                    || evidence != id
+                    || safeguard.protect
+                    || safeguard.removal != RemovalPolicy::Retain
+                    || !p.completed.contains_key(&operation)
+                    || !(p.owners.contains_key(&resource) || p.retired.contains(&resource))
+                    || !copies.insert(instance)
+                {
+                    return Err(Error::Recovery);
+                }
             }
             for (&id, owner) in &p.owners {
                 if owner.stage() != stage
@@ -398,6 +456,22 @@ impl Ledger {
         let changes = publication.and_then(|a| a.0.visible_changes());
         let operation = w.open.operation;
         let capacity = w.open.requested_capacity;
+        let mut retained = 0;
+        if let Some(rows) = changes {
+            for resource in rows.keys() {
+                if let Some(action @ CopyDisposition::Retained { evidence, .. }) =
+                    publication.and_then(|a| a.0.disposition(*resource))
+                {
+                    if p.retained.get(evidence).is_none_or(|copy| &copy.disposition != action) {
+                        return Err(Error::Recovery);
+                    }
+                    retained += 1;
+                }
+            }
+        }
+        if retained != p.retained.len() {
+            return Err(Error::Recovery);
+        }
         let added = super::retention::Additions::plan(self.published.get(&stage), p)?;
         let journal = self.operations.remove(&stage).ok_or(Error::Recovery)?.journal;
         let mut p = journal.prepared.ok_or(Error::Recovery)?;
@@ -410,6 +484,7 @@ impl Ledger {
                 })
                 .unwrap_or_default();
         retention.accept(p.readers);
+        retention.copies.extend(p.retained);
         added.install(&mut retention, &mut objects, p.pins);
         objects.discard(journal.inventory.files);
         owners.append(&mut p.prior_owners);

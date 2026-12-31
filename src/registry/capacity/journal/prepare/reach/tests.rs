@@ -27,6 +27,7 @@ fn interleaved_deletions_and_update_share_one_inventory() {
     let right = owner(4);
     let owners = [&left, &kept, &right];
     let mut p = Prepared {
+        retained: Default::default(),
         manifest: Value::Null,
         checkpoint: Value::Null,
         head: Value::Null,
