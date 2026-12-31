@@ -139,6 +139,10 @@ pub(crate) struct Authenticated<'a> {
 }
 
 impl Authenticated<'_> {
+    pub(crate) fn into_approval(self) -> Record {
+        self.approval
+    }
+
     pub(crate) fn dependencies(&self) -> Result<&[Value], Error> {
         Ok(field(self.approval.payload()?, "dependencies")?.array()?)
     }
@@ -222,30 +226,47 @@ impl<'a> JournalReader<'a> {
         records: Authenticated<'a>,
         dependency: impl Fn(DispatchId) -> Option<&'b VerifiedJournal<'b>>,
     ) -> Result<VerifiedJournal<'a>, Error> {
+        self.verify_with(entry, records, |id| {
+            let other =
+                dependency(id).filter(|v| std::ptr::eq(v.reader, self)).ok_or(Error::Blocked)?;
+            Ok((other.entry, &other.approval))
+        })
+    }
+
+    /// An admitted terminal journal already passed its own prerequisite checks.
+    /// Authenticate each direct edge again without walking its entire ancestry.
+    pub(crate) fn verify_with<'b, R: std::borrow::Borrow<Record>>(
+        &'a self,
+        entry: &'a JournalEntry,
+        records: Authenticated<'a>,
+        dependency: impl Fn(DispatchId) -> Result<(&'b JournalEntry, R), Error>,
+    ) -> Result<VerifiedJournal<'a>, Error> {
         let step = records.step;
         let p = records.approval.payload()?;
         let mut deletion = None;
         for dep in records.dependencies()? {
             let id = dep.text()?.parse().map_err(|_| Error::Blocked)?;
-            let other =
-                dependency(id).filter(|v| std::ptr::eq(v.reader, self)).ok_or(Error::Blocked)?;
+            let (other, approval) = dependency(id)?;
+            if other.dispatch != id {
+                return Err(Error::JournalIdentity);
+            }
             if step.action() == "create_replacement" && step.requires == Some(id) {
-                if other.entry.outcome != "deleted_prior" {
+                if other.outcome != "deleted_prior" {
                     return Err(Error::Blocked);
                 }
-                deletion = Some(other.entry.clone());
-                let old = other.approval.payload()?;
+                deletion = Some(other.clone());
+                let old = approval.borrow().payload()?;
                 for name in ["type", "scope", "prior", "proposal", "owner_generation"] {
                     if field(old, name)? != field(p, name)? {
                         return Err(Error::IntentMismatch);
                     }
                 }
-            } else if !matches!(
-                other.entry.outcome.as_str(),
-                "observed" | "deleted" | "deleted_prior"
-            ) {
+            } else if !matches!(other.outcome.as_str(), "observed" | "deleted" | "deleted_prior") {
                 return Err(Error::Blocked);
             }
+        }
+        if step.action() == "create_replacement" && deletion.is_none() {
+            return Err(Error::Blocked);
         }
         let Authenticated { approval, journal, index, limit, locator, .. } = records;
         let verified =

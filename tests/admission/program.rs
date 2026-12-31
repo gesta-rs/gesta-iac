@@ -454,6 +454,37 @@ fn a_refused_update_blocks_consumers_without_journaling_them() {
             assert_eq!(sends.get(), 4);
         }
         assert_eq!(sends.get(), 6);
+        let empty = Stack::new(binding.address().clone());
+        let (plan, _) = a
+            .deployment_snapshot(&binding, &key)
+            .unwrap()
+            .plan(&empty, &providers, BTreeMap::new())
+            .unwrap();
+        let run = plan
+            .compile(&writer, OperationId::candidate().unwrap(), quote)
+            .unwrap()
+            .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+            .unwrap();
+        run.admit(&writer).unwrap();
+        let approvals = run.batch().approvals();
+        let source = *approvals
+            .order()
+            .iter()
+            .find(|&&id| {
+                let approval = approvals
+                    .plan()
+                    .open_intent(&binding, &key, id, approvals.intent(id).unwrap())
+                    .unwrap();
+                !approval.payload().unwrap()["dependencies"].array().unwrap().is_empty()
+            })
+            .unwrap();
+        assert!(matches!(
+            run.dispatch(&writer, source).block_on(),
+            Err(gesta_iac::registered::Error::Registry(Error::Dispatch(D::Blocked)))
+        ));
+        assert_eq!(sends.get(), 6);
+        assert!(matches!(run.execute(&writer).block_on().unwrap(), Execution::Published(_)));
+        assert_eq!(sends.get(), 10);
     });
 }
 

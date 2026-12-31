@@ -224,43 +224,31 @@ impl Hold {
     }
 }
 
-// A public outcome alone is not evidence. Reopen the exact deletion from this
-// operation before accepting or sending the creation, including after takeover.
-pub(super) struct Deletion {
-    entry: JournalEntry,
-    intent: Vec<u8>,
-    frame: Vec<u8>,
-}
-impl Deletion {
-    pub(super) fn load(w: &Work, c: &Existing<'_>) -> Result<Option<Self>, Error> {
-        let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
-        if step.action() != "create_replacement" {
-            return Ok(None);
-        }
-        let id = step.requires.ok_or(Denied::Blocked)?;
-        let slot = w.journal.slots.get(&id).ok_or(Denied::Blocked)?;
-        if slot.entry.outcome != "deleted_prior" || slot.admitted_by.is_none() {
-            return Err(Denied::Blocked.into());
-        }
-        Ok(Some(Self {
-            entry: slot.entry.clone(),
-            intent: transport::decode(&slot.intent).map_err(Denied::from)?,
-            frame: transport::decode(&slot.frame).map_err(Denied::from)?,
-        }))
-    }
-}
 pub(super) fn open<'a>(
     reader: &'a JournalReader<'a>,
     entry: &'a JournalEntry,
     c: &Existing<'_>,
     frame: &[u8],
-    deletion: Option<&Deletion>,
-    reduced: bool,
+    journal: &Journal,
 ) -> Result<VerifiedJournal<'a>, Denied> {
-    if let Some(d) = deletion {
-        let prior = reader.open(&d.entry, &d.intent, &d.frame, &[])?;
-        reader.open(entry, c.intent, frame, &[&prior])
-    } else {
-        reader.open_effective(entry, c.intent, frame, &[], reduced)
-    }
+    let records = reader.authenticate(
+        entry,
+        c.intent,
+        frame,
+        journal.reductions.contains_key(&entry.dispatch),
+    )?;
+    reader.verify_with(entry, records, |id| {
+        let slot = journal.slots.get(&id).ok_or(Denied::Blocked)?;
+        if slot.admitted_by.is_none() {
+            return Err(Denied::Blocked);
+        }
+        journal.check_slot(reader.plan, slot)?;
+        let prior = reader.authenticate(
+            &slot.entry,
+            &transport::decode(&slot.intent)?,
+            &transport::decode(&slot.frame)?,
+            journal.reductions.contains_key(&id),
+        )?;
+        Ok((&slot.entry, prior.into_approval()))
+    })
 }

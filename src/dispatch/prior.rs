@@ -164,9 +164,6 @@ impl PriorProof<'_> {
 /// Compare opened intents before reserving a replacement. The decoder checks each
 /// action's target, ceiling, order, destructive details and preflight independently.
 pub(crate) fn replacement_pair(first: &Map, next: Option<&Map>) -> Result<(), Error> {
-    if !field(first, "dependencies")?.array()?.is_empty() {
-        return Err(Error::Blocked);
-    }
     let next = match (field(first, "action")?.text()?, next) {
         ("replace_create_first", None) => return Ok(()),
         ("replace_delete_first", Some(next))

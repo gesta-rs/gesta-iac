@@ -1,7 +1,7 @@
 use super::{
     Denied, Error, Grant, Ledger, Mode, Refusal, Registry, State, Stored, Work,
     execution::encode_attrs,
-    replacement::{self, Binding, Deletion},
+    replacement::{self, Binding},
     version,
 };
 use crate::{
@@ -338,8 +338,7 @@ impl Registry {
                 predecessor,
                 reservation: w.reservation()?,
             };
-            let deletion = Deletion::load(w, c)?;
-            replacement::open(&reader, &entry, c, pending, deletion.as_ref(), reduction.is_some())?;
+            replacement::open(&reader, &entry, c, pending, &w.journal)?;
             if let Some(current) = w.journal.slots.get(&c.dispatch) {
                 return if current.entry == entry {
                     Ok(entry)
@@ -347,7 +346,7 @@ impl Registry {
                     Err(Denied::StaleJournal.into())
                 };
             }
-            if g.mode != Mode::Active && deletion.is_none() {
+            if g.mode != Mode::Active && step.action() != "create_replacement" {
                 return Err(Error::RecoveryOnly);
             }
             let limits = field(p, "provider_bounds")?.map().map_err(Denied::from)?;
@@ -446,26 +445,20 @@ impl Registry {
         start: Option<(&Map, u64)>,
         clock: impl Fn() -> u64,
     ) -> Result<Outcome, Error> {
-        let snapshot = self.read_dispatch(g, c.plan, c.dispatch, &clock)?;
-        let entry = &snapshot.entry;
-        let (base, reservation, limit, deletion, reduced) = self.read(|s| {
+        let (entry, attempt, admitted, negative, reservation) = self.read(|s| {
             s.check_writer(g, clock())?;
             let w = bound(s, g, c)?;
             let slot = w.journal.slots.get(&c.dispatch).ok_or(Denied::MissingObject)?;
-            if slot.entry != *entry || slot.attempt != snapshot.attempt {
-                return Err(Denied::StaleJournal.into());
-            }
-            if let Some((_, generation)) = start {
-                w.journal.covers(entry.resource, generation)?;
-            }
+            w.journal.check_slot(c.plan, slot)?;
             Ok((
-                w.base.clone(),
+                slot.entry.clone(),
+                slot.attempt,
+                slot.admitted_by.is_some(),
+                slot.not_applied_final,
                 w.reservation()?,
-                slot.outcome_limit.min(MAX_FRAME as u64) as usize,
-                Deletion::load(w, c)?,
-                w.journal.reductions.contains_key(&c.dispatch),
             ))
         })?;
+        let entry = &entry;
         let reader = JournalReader {
             plan: c.plan,
             binding: c.binding,
@@ -473,8 +466,30 @@ impl Registry {
             predecessor: entry.predecessor,
             reservation,
         };
-        let journal =
-            replacement::open(&reader, entry, c, &snapshot.frame, deletion.as_ref(), reduced)?;
+        let (base, limit, journal, reduced) = self.read(|s| {
+            s.check_writer(g, clock())?;
+            let w = bound(s, g, c)?;
+            let slot = w.journal.slots.get(&c.dispatch).ok_or(Denied::MissingObject)?;
+            if slot.entry != *entry || slot.attempt != attempt || slot.not_applied_final != negative
+            {
+                return Err(Denied::StaleJournal.into());
+            }
+            if let Some((_, generation)) = start {
+                w.journal.covers(entry.resource, generation)?;
+            }
+            Ok((
+                w.base.clone(),
+                slot.outcome_limit.min(MAX_FRAME as u64) as usize,
+                replacement::open(
+                    &reader,
+                    entry,
+                    c,
+                    &transport::decode(&slot.frame).map_err(Denied::from)?,
+                    &w.journal,
+                )?,
+                w.journal.reductions.contains_key(&c.dispatch),
+            ))
+        })?;
         let p = journal.approval().payload().map_err(Denied::from)?;
         let (revision, resource) = c.prior.verify(c.key, &base, p)?;
         if revision != entry.predecessor
@@ -486,7 +501,7 @@ impl Registry {
         if target.scope != provider.scope() {
             return Err(Denied::ScopeChanged.into());
         }
-        if snapshot.admitted == start.is_some() {
+        if admitted == start.is_some() {
             return Err(Denied::DispatchConflict.into());
         }
         match entry.outcome.as_str() {
@@ -496,7 +511,7 @@ impl Registry {
             "failed" => return Ok(Outcome::Failed),
             _ => {}
         }
-        if snapshot.not_applied_final {
+        if negative {
             return Ok(Outcome::NotAppliedFinal);
         }
         let prior = field(p, "prior")?.map().map_err(Denied::from)?;
@@ -538,7 +553,7 @@ impl Registry {
         };
         let evidence = request.correlation();
         let result = if let Some((proposed, generation)) = start {
-            if g.mode != Mode::Active && deletion.is_none() {
+            if g.mode != Mode::Active && target.action != "create_replacement" {
                 return Err(Error::RecoveryOnly);
             }
             let mode = if reduced {
@@ -587,7 +602,7 @@ impl Registry {
                     return Err(Denied::DestructiveDetail.into());
                 }
             }
-            if deletion.is_none() {
+            if target.action != "create_replacement" {
                 let observed = if target.action == "replace_create_first" {
                     let instance = field(prior, "instance")?.text().map_err(Denied::from)?;
                     let prior_cx = Cx { instance_id: instance.into(), ..cx.clone() };
