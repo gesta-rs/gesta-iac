@@ -59,11 +59,11 @@ struct Entry {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Change {
+pub(crate) struct Change {
     #[serde(deserialize_with = "Option::deserialize")]
-    before: Option<Owner>,
+    pub(crate) before: Option<Owner>,
     #[serde(deserialize_with = "Option::deserialize")]
-    after: Option<Owner>,
+    pub(crate) after: Option<Owner>,
     #[serde(deserialize_with = "Option::deserialize")]
     disposition: Option<CopyDisposition>,
 }
@@ -87,6 +87,36 @@ pub enum CopyDisposition {
 }
 
 impl Change {
+    pub(crate) fn check(
+        &self,
+        stage: StageId,
+        operation: OperationId,
+        key: ResourceId,
+        existing: Option<&Owner>,
+    ) -> Result<(), Error> {
+        if self.before.as_ref() != existing {
+            return Err(Error::StaleOwner);
+        }
+        if self.before.is_none() && self.after.is_none() {
+            return Err(Error::InvalidOwner);
+        }
+        for owner in self.before.iter().chain(&self.after) {
+            if owner.stage() != stage || owner.resource() != key {
+                return Err(Error::InvalidOwner);
+            }
+        }
+        if let Some(after) = &self.after
+            && (after.operation() != operation
+                || after.generation() != self.before.as_ref().map_or(1, Owner::generation)
+                || self.before.as_ref().is_some_and(|old| {
+                    old.kind() != after.kind() || old.token() != after.token()
+                }))
+        {
+            return Err(Error::InvalidOwner);
+        }
+        self.check_disposition(operation)
+    }
+
     fn check_disposition(&self, operation: OperationId) -> Result<(), Error> {
         let Some(action) = &self.disposition else { return Ok(()) };
         let old = self.before.as_ref().ok_or(Error::InvalidOwner)?;
@@ -380,27 +410,7 @@ impl Shadow {
         for item in remaining.iter().take(count) {
             let entry = Entry::deserialize(item).map_err(|_| Error::InvalidOwner)?;
             let change = entry.value;
-            if change.before.as_ref() != existing(entry.key) {
-                return Err(Error::StaleOwner);
-            }
-            if change.before.is_none() && change.after.is_none() {
-                return Err(Error::InvalidOwner);
-            }
-            for owner in change.before.iter().chain(&change.after) {
-                if owner.stage() != self.stage || owner.resource() != entry.key {
-                    return Err(Error::InvalidOwner);
-                }
-            }
-            if let Some(after) = &change.after
-                && (after.operation() != p.operation
-                    || after.generation() != change.before.as_ref().map_or(1, Owner::generation)
-                    || change.before.as_ref().is_some_and(|old| {
-                        old.kind() != after.kind() || old.token() != after.token()
-                    }))
-            {
-                return Err(Error::InvalidOwner);
-            }
-            change.check_disposition(p.operation)?;
+            change.check(self.stage, p.operation, entry.key, existing(entry.key))?;
             changes.push((entry.key, change.after, change.disposition));
         }
         let exhausted = count == remaining.len();

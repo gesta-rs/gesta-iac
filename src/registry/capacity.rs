@@ -1,6 +1,7 @@
 //! The memory and file backends share a lock, but commit one participant transition
 //! at a time. No debit is rolled back just because the next transaction failed.
 mod journal;
+pub(super) use journal::{InventoryPage, version};
 use super::{Error, Grant, Mode, Registry, State};
 use crate::{
     capacity::{

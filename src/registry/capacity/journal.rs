@@ -3,6 +3,7 @@ mod existing;
 mod obligations;
 mod prepare;
 pub(super) use prepare::Published;
+pub(in crate::registry) use prepare::InventoryPage;
 mod replacement;
 use super::{Error, Grant, Ledger, Mode, Phase, Refusal, Registry, State, Work};
 use crate::{
@@ -61,7 +62,7 @@ struct Stored {
     not_applied_final: bool,
 }
 
-fn version(bytes: &[u8]) -> String {
+pub(in crate::registry) fn version(bytes: &[u8]) -> String {
     let mut id = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
         let _ = write!(id, "{byte:02x}");

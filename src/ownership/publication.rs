@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 pub use shadow::{CopyDisposition, OwnerChanges, Progress, Shadow};
+pub(crate) use shadow::Change;
 
 fn canonical(v: &Value) -> Result<Vec<u8>, Error> {
     transport::canonical(v).map_err(|_| Error::TooLarge)

@@ -22,6 +22,7 @@ mod reach;
 mod recovery;
 mod retention;
 pub(super) use inventory::Inventory;
+pub(in crate::registry) use inventory::Page as InventoryPage;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

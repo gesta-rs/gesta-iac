@@ -12,6 +12,7 @@ mod retention;
 pub use retention::{EdgeRelease, ReadPin, ReleaseTicket, ResourceCursor, ResourcePage};
 mod stage;
 mod state;
+pub mod verification;
 mod writer;
 use crate::identity::{
     OperationId, ProjectId, StackId, StageAddress, StageBinding, StageId, StoreId,

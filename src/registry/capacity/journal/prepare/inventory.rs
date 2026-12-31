@@ -8,17 +8,17 @@ use std::collections::BTreeMap;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Page {
+pub(in crate::registry) struct Page {
     kind: String,
-    next: Option<String>,
-    pages: Vec<String>,
-    versions: Vec<String>,
+    pub(in crate::registry) next: Option<String>,
+    pub(in crate::registry) pages: Vec<String>,
+    pub(in crate::registry) versions: Vec<String>,
 }
 fn ordered(ids: &[String]) -> bool {
     ids.iter().all(|v| transport::valid_hash(v)) && ids.windows(2).all(|w| matches!(w,[a,b] if a<b))
 }
 impl Page {
-    fn check(&self) -> Result<(), Denied> {
+    pub(in crate::registry) fn check(&self) -> Result<(), Denied> {
         if self.pages.len() + self.versions.len() > 256 {
             return Err(Denied::TooLarge);
         }

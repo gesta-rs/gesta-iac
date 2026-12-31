@@ -177,7 +177,10 @@ pub(crate) fn replacement_pair(first: &Map, next: Option<&Map>) -> Result<(), Er
     Ok(())
 }
 
-fn fields<'a, const N: usize>(value: &'a Value, names: [&str; N]) -> Result<[&'a Value; N], Error> {
+pub(crate) fn fields<'a, const N: usize>(
+    value: &'a Value,
+    names: [&str; N],
+) -> Result<[&'a Value; N], Error> {
     let object = value.as_object().filter(|m| m.len() == N).ok_or(Error::InvalidIndex)?;
     let mut result = [value; N];
     for (slot, name) in result.iter_mut().zip(names) {
@@ -186,7 +189,7 @@ fn fields<'a, const N: usize>(value: &'a Value, names: [&str; N]) -> Result<[&'a
     Ok(result)
 }
 
-fn digest(value: &Value) -> Result<&str, Error> {
+pub(crate) fn digest(value: &Value) -> Result<&str, Error> {
     value.as_str().filter(|s| transport::valid_hash(s)).ok_or(Error::InvalidIndex)
 }
 
@@ -343,7 +346,7 @@ fn checked_page(hash: &str, bytes: &[u8]) -> Result<Value, Error> {
     Ok(transport::parse(bytes)?)
 }
 
-fn rows<'a, K: Copy + Ord + FromStr>(
+pub(crate) fn rows<'a, K: Copy + Ord + FromStr>(
     page: &'a Value,
     first: Option<K>,
     end: Option<K>,
