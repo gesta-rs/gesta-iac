@@ -8,7 +8,10 @@ use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 struct Queue {
-    delay: u32,
+    delay: gesta_iac::Input<u32>,
+}
+fn queue(delay: u32) -> Queue {
+    Queue { delay: delay.into() }
 }
 impl Resource for Queue {
     const TYPE: &'static str = "Cloudflare.Queue";
@@ -25,11 +28,13 @@ impl Account {
     }
 }
 impl Provider<Queue> for Account {
+    const STABLE_ATTRS: &'static [&'static str] = &["route"];
     fn diff(&self, news: &Queue, olds: &Queue, _: Option<&Value>) -> gesta_iac::Diff {
-        if news.delay == olds.delay {
+        let delay = *news.delay.get().unwrap();
+        if delay == *olds.delay.get().unwrap() {
             gesta_iac::Diff::Noop
-        } else if news.delay >= 10 {
-            gesta_iac::Diff::Replace { delete_first: news.delay == 10 }
+        } else if delay >= 10 {
+            gesta_iac::Diff::Replace { delete_first: delay == 10 }
         } else {
             gesta_iac::Diff::Update
         }
@@ -58,13 +63,15 @@ impl Provider<Queue> for Account {
         cx: &Cx,
         r: Request<'_>,
     ) -> Result<gesta_iac::dispatch::Recovery<Value>, ProviderError> {
-        if r.props.delay == 13 {
+        if matches!(*r.props.delay.get().unwrap(), 6 | 13) {
             return Ok(gesta_iac::dispatch::Recovery::RefusedFinal);
         }
         assert_eq!(cx.resource_id(), Some(r.resource));
         assert_eq!(self.live.borrow().get(&r.instance).map(String::as_str), Some(cx.fqn()));
         assert_eq!(r.lookup, r.instance.to_string().as_bytes());
-        Ok(gesta_iac::dispatch::Recovery::Applied(serde_json::json!({"delay":r.props.delay})))
+        Ok(gesta_iac::dispatch::Recovery::Applied(
+            serde_json::json!({"delay":r.props.delay,"route":3}),
+        ))
     }
 }
 impl CreateProvider<Queue> for Account {
@@ -79,14 +86,14 @@ impl CreateProvider<Queue> for Account {
         assert_eq!(cx.address().stage(), cx.stage());
         assert_eq!(r.lookup, r.instance.to_string().as_bytes());
         self.sends.set(self.sends.get() + 1);
-        if r.props.delay == 13 {
+        if *r.props.delay.get().unwrap() == 13 {
             return Err(ProviderError::new("refused"));
         }
         assert!(self.live.borrow_mut().insert(r.instance, cx.fqn().to_owned()).is_none());
-        if r.props.delay == 9 {
+        if *r.props.delay.get().unwrap() == 9 {
             return Err(ProviderError::new("lost create reply"));
         }
-        Ok(serde_json::json!({"delay":r.props.delay}))
+        Ok(serde_json::json!({"delay":r.props.delay,"route":3}))
     }
 }
 impl ExistingProvider<Queue> for Account {
@@ -104,7 +111,10 @@ impl ExistingProvider<Queue> for Account {
     async fn update_copy(&self, cx: &Cx, r: &Request<'_>) -> Result<Value, ProviderError> {
         assert_eq!(self.live.borrow().get(&r.instance).map(String::as_str), Some(cx.fqn()));
         self.sends.set(self.sends.get() + 1);
-        Ok(serde_json::json!({"delay":r.props.delay}))
+        if *r.props.delay.get().unwrap() == 6 {
+            return Err(ProviderError::new("refused update"));
+        }
+        Ok(serde_json::json!({"delay":r.props.delay,"route":3}))
     }
     async fn delete_copy(&self, cx: &Cx, r: &Request<'_>) -> Result<(), ProviderError> {
         assert_eq!(self.live.borrow_mut().remove(&r.instance).as_deref(), Some(cx.fqn()));
@@ -137,7 +147,7 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
         let sends = Rc::new(Cell::new(0));
         let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
         let mut stack = Stack::new(binding.address().clone());
-        stack.add("mail", Queue { delay: 7 });
+        stack.add("mail", queue(7));
         let (preview, _) = a
             .deployment_snapshot(&binding, &key)
             .unwrap()
@@ -216,7 +226,7 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
         assert_eq!(next.steps()[0].action, gesta_iac::Action::Noop);
         assert_eq!(sends.get(), 1);
         let mut updated = Stack::new(binding.address().clone());
-        updated.add("mail", Queue { delay: 8 });
+        updated.add("mail", queue(8));
         let current = a.deployment_snapshot(&binding, &key).unwrap();
         let owner = current.owner(id).unwrap().clone();
         let (change, _) = current.plan(&updated, &providers, BTreeMap::new()).unwrap();
@@ -249,7 +259,7 @@ fn a_program_reserves_before_its_create_and_recovers_the_result() {
         ] {
             let mut desired = Stack::new(binding.address().clone());
             if let Some(name) = remaining {
-                desired.add(name, Queue { delay });
+                desired.add(name, queue(delay));
             }
             let snapshot = a.deployment_snapshot(&binding, &key).unwrap();
             let (plan, _) = snapshot.plan(&desired, &providers, BTreeMap::new()).unwrap();
@@ -346,9 +356,9 @@ fn deleting_a_replaced_resource_releases_its_old_copy_in_a_separate_revision() {
         for (revision, delay) in [(1, Some(1)), (2, Some(11)), (3, None), (4, None)] {
             let mut stack = Stack::new(binding.address().clone());
             if let Some(delay) = delay {
-                stack.add("mail", Queue { delay });
+                stack.add("mail", queue(delay));
             } else {
-                stack.add("other", Queue { delay: 1 });
+                stack.add("other", queue(1));
             }
             let (plan, _) = a
                 .deployment_snapshot(&binding, &key)
@@ -388,6 +398,66 @@ fn deleting_a_replaced_resource_releases_its_old_copy_in_a_separate_revision() {
 }
 
 #[test]
+fn a_refused_update_blocks_consumers_without_journaling_them() {
+    use gesta_iac::{
+        identity::OperationId,
+        registered::{Budget, Execution, Outcome},
+    };
+    use pollster::FutureExt;
+    both(QUOTA, |a, b, g| {
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        let secret = Key::generate().unwrap();
+        let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+        let sends = Rc::new(Cell::new(0));
+        let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
+        let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
+        for delay in [1, 6, 8] {
+            let mut stack = Stack::new(binding.address().clone());
+            let source = stack.add("source", queue(delay));
+            if delay != 1 {
+                stack.add("consumer", Queue { delay: source.output("route") });
+                stack.add("ambiguous", queue(9));
+                stack.add("sent", queue(7));
+            }
+            let (plan, _) = a
+                .deployment_snapshot(&binding, &key)
+                .unwrap()
+                .plan(&stack, &providers, BTreeMap::new())
+                .unwrap();
+            let op = OperationId::candidate().unwrap();
+            let run = plan
+                .compile(&writer, op, quote)
+                .unwrap()
+                .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+                .unwrap();
+            let result = run.execute(&writer).block_on().unwrap();
+            if delay != 6 {
+                assert!(matches!(result, Execution::Published(_)));
+                continue;
+            }
+            assert!(matches!(result, Execution::Stopped { outcome: Outcome::Unknown, .. }));
+            assert_eq!(sends.get(), 4);
+            let Execution::Partial { obligations, .. } =
+                run.execute(&Writer { registry: b, ..writer }).block_on().unwrap()
+            else {
+                panic!("expected partial")
+            };
+            let outstanding =
+                b.obligations(&g, op, Some(&obligations), None, 256, writer.clock).unwrap();
+            let rows = outstanding["entries"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(
+                rows.iter()
+                    .any(|r| r["value"]["reason"] == "blocked" && r["value"]["dispatch"].is_null())
+            );
+            assert!(rows.iter().any(|r| r["value"]["reason"] == "failed"));
+            assert_eq!(sends.get(), 4);
+        }
+        assert_eq!(sends.get(), 6);
+    });
+}
+
+#[test]
 fn independent_dispatches_finish_before_recovering_lost_answers() {
     use gesta_iac::registered::{Budget, Execution, Outcome};
     use pollster::FutureExt;
@@ -399,9 +469,9 @@ fn independent_dispatches_finish_before_recovering_lost_answers() {
         let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
         let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
         let mut stack = Stack::new(binding.address().clone());
-        stack.add("ambiguous", Queue { delay: 9 });
-        stack.add("refused", Queue { delay: 13 });
-        stack.add("sent", Queue { delay: 7 });
+        stack.add("ambiguous", queue(9));
+        stack.add("refused", queue(13));
+        stack.add("sent", queue(7));
         let (plan, _) = a
             .deployment_snapshot(&binding, &key)
             .unwrap()
@@ -460,9 +530,9 @@ fn partial_deployments_keep_proven_effects_and_refusals_separate() {
             let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
             let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
             let mut stack = Stack::new(binding.address().clone());
-            stack.add("refused", Queue { delay: 13 });
+            stack.add("refused", queue(13));
             if success {
-                stack.add("accepted", Queue { delay: 7 });
+                stack.add("accepted", queue(7));
             }
             let op = OperationId::candidate().unwrap();
             let (plan, _) = a
@@ -526,10 +596,10 @@ fn partial_deployments_keep_proven_effects_and_refusals_separate() {
             );
             let mut retry = Stack::new(binding.address().clone());
             if success {
-                retry.add("refused", Queue { delay: 8 });
+                retry.add("refused", queue(8));
             }
             if success {
-                retry.add("accepted", Queue { delay: 7 });
+                retry.add("accepted", queue(7));
             }
             let (plan, _) = b
                 .deployment_snapshot(&binding, &key)
@@ -578,7 +648,7 @@ fn no_op_deployments_advance_revisions_without_rewriting_the_graph() {
         let mut stack = Stack::new(binding.address().clone());
         for rev in 1..=3 {
             if rev == 2 {
-                stack.add("mail", Queue { delay: 5 });
+                stack.add("mail", queue(5));
             }
             let base = a.current_base(&binding).unwrap();
             let prior = serde_json::from_slice::<Value>(
@@ -652,7 +722,7 @@ fn retention_pins_evidence_after_reclaiming_the_old_head() {
                     .unwrap()
             }
             let mut initial = Stack::new(binding.address().clone());
-            let handle = initial.add("mail", Queue { delay: 7 });
+            let handle = initial.add("mail", queue(7));
             if !old {
                 initial.retain(&handle);
             }
@@ -661,7 +731,7 @@ fn retention_pins_evidence_after_reclaiming_the_old_head() {
             assert!(matches!(create.execute(&writer).block_on().unwrap(), Execution::Published(_)));
             let mut desired = Stack::new(binding.address().clone());
             if old {
-                let mail = desired.add("mail", Queue { delay: 11 });
+                let mail = desired.add("mail", queue(11));
                 assert!(matches!(
                     run(&desired, &providers, &writer, &binding)
                         .execute(&writer)
@@ -731,7 +801,7 @@ fn a_successor_needs_no_program_to_settle_a_lost_create_reply() {
         let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
         let dispatch = {
             let mut stack = Stack::new(binding.address().clone());
-            stack.add("mail", Queue { delay: 9 });
+            stack.add("mail", queue(9));
             let (preview, _) = a
                 .deployment_snapshot(&binding, &key)
                 .unwrap()
@@ -786,8 +856,8 @@ fn fresh_approvals_bind_typed_children_without_changing_the_store() {
         let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
         let mut stack = Stack::new(binding.address().clone());
         for name in ["left", "right"] {
-            let p = stack.add(name, Queue { delay: 1 });
-            stack.children(&p, |scope| scope.add("child", Queue { delay: 2 }));
+            let p = stack.add(name, queue(1));
+            stack.children(&p, |scope| scope.add("child", queue(2)));
         }
         let (preview, _) = a
             .deployment_snapshot(&binding, &key)
