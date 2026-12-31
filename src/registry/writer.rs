@@ -227,6 +227,33 @@ impl State {
             g.graph_generation,
         )
     }
+    pub(super) fn acquire_writer(
+        &mut self,
+        stage: StageId,
+        lease: Lease,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Grant, Error> {
+        self.permit(
+            lease.store,
+            stage,
+            lease.binding_generation,
+            lease.membership_generation,
+            lease.graph_generation,
+        )?;
+        let old = self.writers.get(&stage);
+        let pending = self
+            .pending
+            .get(&stage)
+            .map(super::stage::Pending::operation)
+            .or_else(|| self.ledger.as_ref()?.operation(stage));
+        let Some(writer) = Writer::acquire(old, stage, lease, clock(), pending)? else {
+            return Ok(old.ok_or(Error::Recovery)?.grant.clone());
+        };
+        let grant = writer.grant.clone();
+        self.writers.insert(stage, writer);
+        self.writer_changed = true;
+        Ok(grant)
+    }
 }
 
 impl Registry {
@@ -238,28 +265,7 @@ impl Registry {
         lease: Lease,
         clock: impl FnOnce() -> u64,
     ) -> Result<Grant, Error> {
-        self.update(false, |s| {
-            s.permit(
-                lease.store,
-                stage,
-                lease.binding_generation,
-                lease.membership_generation,
-                lease.graph_generation,
-            )?;
-            let old = s.writers.get(&stage);
-            let pending = s
-                .pending
-                .get(&stage)
-                .map(super::stage::Pending::operation)
-                .or_else(|| s.ledger.as_ref()?.operation(stage));
-            let Some(writer) = Writer::acquire(old, stage, lease, clock(), pending)? else {
-                return Ok(old.ok_or(Error::Recovery)?.grant.clone());
-            };
-            let grant = writer.grant.clone();
-            s.writers.insert(stage, writer);
-            s.writer_changed = true;
-            Ok(grant)
-        })
+        self.update(false, |s| s.acquire_writer(stage, lease, clock))
     }
 
     /// Propose an active grant after checking the stage's durable terminal receipt.

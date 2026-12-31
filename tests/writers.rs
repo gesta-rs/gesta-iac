@@ -91,6 +91,70 @@ fn admission_requires_an_existing_stage_and_current_permits() {
 }
 
 #[test]
+fn session_checks_the_preview_before_issuing_a_token() {
+    use gesta_iac::Stack;
+    both(|reg, other, stage, mut lease| {
+        let request = |name| {
+            from_value(
+                case(include_str!("fixtures/m32-1/v9/registry.jsonl"), name)["input"]["request"]
+                    .take(),
+            )
+            .unwrap()
+        };
+        let mut stack = Stack::new("bank/backend/prod".parse().unwrap());
+        let old = reg.bind_references(lease.store, &stack).unwrap();
+        let missing = Stack::new("bank/backend/test".parse().unwrap());
+        let preview = other.bind_references(lease.store, &missing).unwrap();
+        assert!(matches!(
+            reg.acquire_session(&preview, &missing, lease.clone(), || 1000),
+            Err(Error::UnknownStage)
+        ));
+        let producer = other.register(request("second-stage")).unwrap();
+        let replay = reg.register(request("register-first")).unwrap();
+        assert_eq!(replay.registered_at(), lease.membership_generation);
+        lease.membership_generation = producer.registered_at();
+        assert!(matches!(
+            other.acquire_session(&old, &stack, lease.clone(), || 1000),
+            Err(Error::StaleMembership)
+        ));
+
+        let source = stack.reference("backend", "test");
+        stack.output("url", source.output::<String>("url"));
+        let current = reg.bind_references(lease.store, &stack).unwrap();
+        let mut redirected = current.clone();
+        redirected.producers[0].binding = replay.clone();
+        assert!(matches!(
+            other.acquire_session(&redirected, &stack, lease.clone(), || 1000),
+            Err(Error::StaleBinding)
+        ));
+        let bad = Lease { binding_generation: lease.binding_generation + 1, ..lease.clone() };
+        assert!(matches!(
+            reg.acquire_session(&current, &stack, bad, || 1000),
+            Err(Error::StaleBinding)
+        ));
+        let bad = Lease { graph_generation: 2, ..lease.clone() };
+        assert!(matches!(
+            reg.acquire_session(&current, &stack, bad, || 1000),
+            Err(Error::StalePermit)
+        ));
+
+        let mut session = other.acquire_session(&current, &stack, lease.clone(), || 1000).unwrap();
+        assert_eq!(session.address(), stack.stage());
+        assert_eq!(session.binding(), &replay);
+        assert_eq!(session.producers()[0].binding, producer);
+        assert_eq!((session.grant().stage, session.grant().token), (stage, 1));
+        let retry = reg.acquire_session(&current, &stack, lease, || 1500).unwrap();
+        assert_eq!(session.grant(), retry.grant());
+        session.renew(60_000, || 2000).unwrap();
+        assert_eq!(retry.release(|| 3000), Err(Error::GrantMismatch));
+        reg.check_writer(session.grant(), || 3000).unwrap();
+        let closed = session.release(|| 3000).unwrap();
+        assert_eq!(session.release(|| 4000), Ok(closed));
+        assert_eq!(reg.check_writer(session.grant(), || 4000), Err(Error::StaleWriter));
+    });
+}
+
+#[test]
 fn ttl_bounds_apply_to_acquisition_and_renewal() {
     both(|reg, other, stage, lease| {
         for ttl_ms in [999, 600_001] {

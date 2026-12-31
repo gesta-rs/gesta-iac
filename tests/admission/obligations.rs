@@ -103,7 +103,14 @@ fn partial_trace(advanced: bool) {
             write(&g, i, &format!("record-multi-end-{i}"), now());
         }
         let later = || g.expires_ms;
-        let next = b.acquire(g.stage, from_value(body("takeover")).unwrap(), later).unwrap();
+        let stack = gesta_iac::Stack::new(binding.address().clone());
+        let preview = a.bind_references(g.store, &stack).unwrap();
+        let session = b
+            .acquire_session(&preview, &stack, from_value(body("takeover")).unwrap(), later)
+            .unwrap();
+        assert_eq!(session.binding(), &binding);
+        assert_eq!(session.grant().mode, Mode::RecoveryOnly);
+        let next = session.grant().clone();
         let recovered = b.recover_plan(&next, later).unwrap();
         let initial = update("recovery-obligations");
         let before = a.dispatch_roots(&next, &recovered, later).unwrap();
