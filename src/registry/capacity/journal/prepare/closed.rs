@@ -117,11 +117,6 @@ impl Registry {
         binding: &crate::StageBinding,
         key: &crate::record::RecordKey<'_>,
     ) -> Result<crate::registered::Snapshot, Error> {
-        use crate::{
-            dispatch,
-            record::{Slot, transport},
-            reservation::{DeclarationIndex, Pin},
-        };
         self.read(|s| {
             let stage = binding.stage();
             if !key.bound_to(binding.stack(), stage) {
@@ -129,66 +124,130 @@ impl Registry {
             }
             let (base, published) = Self::clean_publication(s, binding)?;
             let meta = s.discover(Some(binding.store()))?;
-            let mut head = [0; 32];
-            if !transport::valid_hash(&base.head) {
-                return Err(Error::Recovery);
-            }
-            for (pair, out) in base.head.as_bytes().chunks_exact(2).zip(&mut head) {
-                *out =
-                    u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| Error::Recovery)?, 16)
-                        .map_err(|_| Error::Recovery)?;
-            }
-            let pin = Pin {
-                binding: binding.clone(),
-                membership_generation: meta.membership_generation,
-                head,
-                ownership_epoch: base.ownership_epoch,
-            };
-            let mut records = BTreeMap::new();
+            let pin = planning_pin(binding, meta.membership_generation, &base)?;
             let Some(p) = published else {
                 return Ok(crate::registered::Snapshot {
                     pin,
-                    index: DeclarationIndex::new(stage),
-                    records,
+                    index: crate::reservation::DeclarationIndex::new(stage),
+                    records: BTreeMap::new(),
                     owners: BTreeMap::new(),
                 });
             };
-            let roots = p.head.get("roots").ok_or(Error::Recovery)?;
-            let root = roots.get("resources").ok_or(Error::Recovery)?;
-            let mut after = None;
-            loop {
-                let mut count = 0;
-                let more = dispatch::visit_range(
-                    root,
-                    after,
-                    |id| p.object(id),
-                    |id, entry, has_next| {
-                        let row = p.declarations.get(&id).ok_or(dispatch::Error::InvalidIndex)?;
-                        let bytes = super::recovery::frame(entry, |id| p.object(id))?;
-                        let record =
-                            key.open(&bytes, &Slot::new("resource", row.resource(), None)?)?;
-                        if records.insert(id, record).is_some() {
-                            return Err(dispatch::Error::InvalidIndex);
-                        }
-                        count += 1;
-                        after = Some(id);
-                        Ok(!has_next || count < 256)
-                    },
-                )?;
-                if !more {
-                    break;
-                }
-                if count == 0 {
-                    return Err(Error::Recovery);
-                }
+            snapshot(pin, key, &p.head, &p.declarations, p.owners.clone(), |id| p.object(id))
+        })
+    }
+}
+
+fn planning_pin(
+    binding: &StageBinding,
+    membership_generation: u64,
+    base: &Base,
+) -> Result<crate::reservation::Pin, Error> {
+    let mut head = [0; 32];
+    if !crate::record::transport::valid_hash(&base.head) {
+        return Err(Error::Recovery);
+    }
+    for (pair, out) in base.head.as_bytes().chunks_exact(2).zip(&mut head) {
+        *out = u8::from_str_radix(std::str::from_utf8(pair).map_err(|_| Error::Recovery)?, 16)
+            .map_err(|_| Error::Recovery)?;
+    }
+    Ok(crate::reservation::Pin {
+        binding: binding.clone(),
+        membership_generation,
+        head,
+        ownership_epoch: base.ownership_epoch,
+    })
+}
+
+fn snapshot(
+    pin: crate::reservation::Pin,
+    key: &crate::record::RecordKey<'_>,
+    head: &Value,
+    declarations: &BTreeMap<ResourceId, Row>,
+    owners: BTreeMap<ResourceId, Owner>,
+    read: impl Fn(&str) -> Result<Vec<u8>, crate::dispatch::Error>,
+) -> Result<crate::registered::Snapshot, Error> {
+    use crate::{dispatch, record::Slot, reservation::DeclarationIndex};
+    let root = head.pointer("/roots/resources").ok_or(Error::Recovery)?;
+    let mut records = BTreeMap::new();
+    let mut after = None;
+    loop {
+        let mut count = 0;
+        let more = dispatch::visit_range(root, after, &read, |id, entry, has_next| {
+            let row = declarations.get(&id).ok_or(dispatch::Error::InvalidIndex)?;
+            let bytes = super::recovery::frame(entry, &read)?;
+            let record = key.open(&bytes, &Slot::new("resource", row.resource(), None)?)?;
+            if records.insert(id, record).is_some() {
+                return Err(dispatch::Error::InvalidIndex);
             }
-            if records.len() != p.declarations.len() {
+            count += 1;
+            after = Some(id);
+            Ok(!has_next || count < 256)
+        })?;
+        if !more {
+            break;
+        }
+        if count == 0 {
+            return Err(Error::Recovery);
+        }
+    }
+    if records.len() != declarations.len() {
+        return Err(Error::Recovery);
+    }
+    let index = DeclarationIndex::restore(pin.binding.stage(), declarations.values().cloned(), [])
+        .map_err(|_| Error::Recovery)?;
+    Ok(crate::registered::Snapshot { pin, index, records, owners })
+}
+
+impl crate::registered::Snapshot {
+    /// Load a planning snapshot from a registry sample and its pinned stage projection.
+    /// The map must contain exactly the published declarations and their matching
+    /// registry owners. The resource index authenticates each sealed frame before planning.
+    /// The writer must still compare the pin again before reservation.
+    pub fn from_pinned(
+        binding: &StageBinding,
+        membership_generation: u64,
+        pin: &crate::registry::ReadPin,
+        head: &Value,
+        rows: impl IntoIterator<Item = (Row, Owner)>,
+        key: &crate::record::RecordKey<'_>,
+        read: impl Fn(&str) -> Result<Vec<u8>, crate::dispatch::Error>,
+    ) -> Result<Self, Error> {
+        if pin.stage != binding.stage() || !key.bound_to(binding.stack(), pin.stage) {
+            return Err(Error::StaleBinding);
+        }
+        if pin.dirty.root.is_some()
+            || !pin.gate_sequence.is_multiple_of(2)
+            || pin.head != hash(head)?
+            || head.get("stage").and_then(Value::as_str).and_then(|x| x.parse().ok())
+                != Some(pin.stage)
+            || super::counter(head, "revision")? != pin.revision
+            || super::counter(head, "ownership_epoch")? != pin.ownership_epoch
+            || head.pointer("/roots/availability") != Some(&serde_json::json!(pin.availability))
+        {
+            return Err(Error::Recovery);
+        }
+        let mut declarations = BTreeMap::new();
+        let mut owners = BTreeMap::new();
+        let mut instances = BTreeSet::new();
+        for (row, owner) in rows {
+            let id = row.resource();
+            if row.status() != Status::Published
+                || row.stage() != pin.stage
+                || owner.stage() != pin.stage
+                || owner.resource() != id
+                || owner.token() != &row.key().segment.token
+                || owner.instances().first().map(|c| c.id) != row.instance()
+                || owner.instances().iter().any(|copy| !instances.insert(copy.id))
+                || declarations.insert(id, row).is_some()
+            {
                 return Err(Error::Recovery);
             }
-            let index = DeclarationIndex::restore(stage, p.declarations.values().cloned(), [])
-                .map_err(|_| Error::Recovery)?;
-            Ok(crate::registered::Snapshot { pin, index, records, owners: p.owners.clone() })
-        })
+            owners.insert(id, owner);
+        }
+        let base = pin.base();
+        let scope = planning_pin(binding, membership_generation, &base)?;
+        snapshot(scope, key, head, &declarations, owners, read)
     }
 }
 

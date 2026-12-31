@@ -122,6 +122,27 @@ fn registration_publishes_an_empty_head_before_the_first_lease() {
         let stack = gesta_iac::Stack::new(binding.address().clone());
         let providers = gesta_iac::Providers::new();
         let snapshot = b.deployment_snapshot(&binding, &key).unwrap();
+        a.configure_capacity(store, QUOTA, COSTS).unwrap();
+        let pin = a.pin_resources(&binding, &base(), || 1000).unwrap();
+        let read = |p: &gesta_iac::registry::ReadPin| {
+            gesta_iac::registered::Snapshot::from_pinned(
+                &binding,
+                snapshot.pin().membership_generation,
+                p,
+                &serde_json::from_slice(empty.head()).unwrap(),
+                [],
+                &key,
+                |_| Err(gesta_iac::dispatch::Error::MissingObject),
+            )
+        };
+        assert_eq!(read(&pin).unwrap().pin(), snapshot.pin());
+        let mut changed = pin.clone();
+        changed.revision += 1;
+        assert!(read(&changed).is_err());
+        changed = pin.clone();
+        changed.dirty.root = Some("a".repeat(64));
+        assert!(read(&changed).is_err());
+        b.unpin_resources(&binding, pin.id, || 1001).unwrap();
         let (preview, rows) = snapshot.plan(&stack, &providers, BTreeMap::new()).unwrap();
         assert!(preview.steps().is_empty());
         assert_eq!(rows.rows().count(), 0);
@@ -130,7 +151,6 @@ fn registration_publishes_an_empty_head_before_the_first_lease() {
         lease.membership_generation -= 1;
         assert_eq!(b.acquire(binding.stage(), lease.clone(), || 1000), Err(Error::StaleMembership));
         assert_eq!(a.resolve(store, binding.address()).unwrap().as_ref(), Some(&binding));
-        a.configure_capacity(store, QUOTA, COSTS).unwrap();
         let pin = b.pin_resources(&binding, &base(), || 1100).unwrap();
         assert_eq!(pin.revision, 0);
         lease.membership_generation += 1;

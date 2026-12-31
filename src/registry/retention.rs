@@ -19,6 +19,19 @@ pub struct ReadPin {
     pub dirty: Dirty,
 }
 
+impl ReadPin {
+    /// The stage and registry preconditions captured together. This is a historical
+    /// sample, not permission to start work without rechecking the current writer.
+    pub fn base(&self) -> crate::capacity::Base {
+        crate::capacity::Base {
+            head: self.head.clone(),
+            gate_sequence: self.gate_sequence,
+            ownership_epoch: self.ownership_epoch,
+            dirty: self.dirty.clone(),
+        }
+    }
+}
+
 /// Resume strictly after this resource on the same read pin.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
