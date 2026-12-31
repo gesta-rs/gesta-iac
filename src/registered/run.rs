@@ -136,13 +136,34 @@ impl Deployment<'_> {
         let operation = self.batch.approvals.plan().operation();
         if !w.registry.checkpoint_accepted(w.grant, operation, self.reservation().id, w.clock)? {
             self.admit(w)?;
-            let plan = self.batch.approvals.plan();
-            let mut failed = std::collections::BTreeSet::new();
-            for &dispatch in self.batch.approvals.order() {
+            let approvals = &self.batch.approvals;
+            let plan = approvals.plan();
+            let mut unsettled = std::collections::BTreeMap::new();
+            let mut stopped = None;
+            let mut deferred = false;
+            for &dispatch in approvals.order() {
                 let step = plan.dispatch(dispatch).ok_or(Error::Inventory)?;
-                if step.requires.is_some_and(|id| failed.contains(&id)) {
-                    failed.insert(dispatch);
-                    continue;
+                if !unsettled.is_empty() && step.requires.is_some() {
+                    let intent = plan.open_intent(
+                        &self.batch.pin.binding,
+                        w.key,
+                        dispatch,
+                        approvals.intent(dispatch).ok_or(Error::Inventory)?,
+                    )?;
+                    let deps = field(intent.payload()?, "dependencies")?.array()?;
+                    for dep in deps {
+                        let id: DispatchId = dep.text()?.parse().map_err(|_| Error::Inventory)?;
+                        if let Some(&outcome) = unsettled.get(&id) {
+                            // Only the public prerequisite can justify a blocked
+                            // obligation. Never journal or send a dependent prematurely.
+                            deferred |= outcome != Outcome::Failed || step.requires != Some(id);
+                            unsettled.insert(dispatch, outcome);
+                            break;
+                        }
+                    }
+                    if unsettled.contains_key(&dispatch) {
+                        continue;
+                    }
                 }
                 let outcome = self.dispatch(w, dispatch).await?;
                 match outcome {
@@ -150,17 +171,29 @@ impl Deployment<'_> {
                     | Outcome::Deleted
                     | Outcome::DeletedPrior
                     | Outcome::Retained => {}
-                    Outcome::Failed => {
-                        failed.insert(dispatch);
-                    }
-                    Outcome::Unknown | Outcome::NotAppliedFinal => {
-                        return Ok(Execution::Stopped { dispatch, outcome });
+                    Outcome::Failed | Outcome::Unknown | Outcome::NotAppliedFinal => {
+                        unsettled.insert(dispatch, outcome);
+                        if outcome != Outcome::Failed {
+                            stopped.get_or_insert(Execution::Stopped { dispatch, outcome });
+                        }
                     }
                 }
             }
-            if !failed.is_empty() {
+            if !deferred
+                && (!unsettled.is_empty()
+                    || w.registry
+                        .dispatch_roots(w.grant, plan, w.clock)?
+                        .obligations_root
+                        .is_some())
+            {
                 let update = w.registry.outstanding(w.grant, plan, w.clock)?;
                 w.registry.record_obligations(w.grant, plan, &update, w.clock)?;
+            }
+            if let Some(result) = stopped {
+                return Ok(result);
+            }
+            if deferred {
+                return Err(dispatch::Error::Blocked.into());
             }
             self.checkpoint(w).await?.stage(w)?;
         }

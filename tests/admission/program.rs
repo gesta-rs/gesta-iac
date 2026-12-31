@@ -388,6 +388,63 @@ fn deleting_a_replaced_resource_releases_its_old_copy_in_a_separate_revision() {
 }
 
 #[test]
+fn independent_dispatches_finish_before_recovering_lost_answers() {
+    use gesta_iac::registered::{Budget, Execution, Outcome};
+    use pollster::FutureExt;
+    both(QUOTA, |a, b, g| {
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        let secret = Key::generate().unwrap();
+        let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+        let sends = Rc::new(Cell::new(0));
+        let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
+        let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
+        let mut stack = Stack::new(binding.address().clone());
+        stack.add("ambiguous", Queue { delay: 9 });
+        stack.add("refused", Queue { delay: 13 });
+        stack.add("sent", Queue { delay: 7 });
+        let (plan, _) = a
+            .deployment_snapshot(&binding, &key)
+            .unwrap()
+            .plan(&stack, &providers, BTreeMap::new())
+            .unwrap();
+        let run = plan
+            .compile(&writer, open().operation, quote)
+            .unwrap()
+            .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+            .unwrap();
+        assert!(matches!(
+            run.execute(&writer).block_on().unwrap(),
+            Execution::Stopped { outcome: Outcome::Unknown, .. }
+        ));
+        assert_eq!(sends.get(), 3);
+        let frozen = run.batch().approvals().plan();
+        let roots = b.dispatch_roots(&g, frozen, writer.clock).unwrap();
+        let pending = roots.obligations_root.unwrap();
+        let outstanding =
+            b.obligations(&g, frozen.operation(), Some(&pending), None, 256, writer.clock).unwrap();
+        let rows = outstanding["entries"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["value"]["reason"] == "unknown"));
+        let Execution::Partial { obligations, .. } =
+            run.execute(&Writer { registry: b, ..writer }).block_on().unwrap()
+        else {
+            panic!("expected partial result")
+        };
+        let remaining = a
+            .obligations(&g, frozen.operation(), Some(&obligations), None, 256, writer.clock)
+            .unwrap();
+        assert_eq!(remaining["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(remaining["entries"][0]["value"]["reason"], "failed");
+        let base = a.current_base(&binding).unwrap();
+        let pin = b.pin_resources(&binding, &base, writer.clock).unwrap();
+        let page = a.pinned_resources(&binding, &pin, None, 256, writer.clock).unwrap();
+        assert_eq!(page.entries.len(), 2);
+        assert_eq!(page.unavailable.len(), 2);
+        assert_eq!(sends.get(), 3);
+    });
+}
+
+#[test]
 fn partial_deployments_keep_proven_effects_and_refusals_separate() {
     use gesta_iac::{
         identity::OperationId,
