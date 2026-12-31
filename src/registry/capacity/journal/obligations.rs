@@ -3,7 +3,7 @@ use super::{
 };
 use crate::{
     dispatch::{Obligation, ObligationEntry, ObligationReason as Reason, ObligationUpdate},
-    identity::{DispatchId, ResourceId, StageId},
+    identity::{DispatchId, OperationId, ResourceId, StageId},
     registry::Action,
 };
 use serde::{Deserialize, Serialize};
@@ -20,9 +20,15 @@ pub(super) struct Index {
     pub(super) blocked: BTreeMap<DispatchId, Resolution>,
 }
 
+pub(super) type Rows = BTreeMap<ResourceId, Obligation>;
+
+pub(super) fn rows_root(rows: &Rows) -> Result<Option<String>, Denied> {
+    dispatch::ordered_root(rows.iter().map(|(&id, row)| (id, row)))
+}
+
 impl Index {
     pub(super) fn root(&self) -> Result<Option<String>, Denied> {
-        dispatch::ordered_root(self.rows.iter().map(|(&id, row)| (id, row)))
+        rows_root(&self.rows)
     }
     pub(super) fn is_empty(&self) -> bool {
         self.rows.is_empty()
@@ -185,12 +191,32 @@ impl Registry {
         })
     }
 
+    /// Recover the obligations root from a terminal operation, including during
+    /// capacity release. `None` means the operation finished without outstanding
+    /// work. A missing or unfinished operation returns `Incomplete`.
+    pub fn completed_obligations_root(
+        &self,
+        g: &Grant,
+        operation: OperationId,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Option<String>, Error> {
+        self.read(|s| {
+            s.check_writer(g, clock())?;
+            g.authorize(Action::Observe, operation, None, None)?;
+            let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+            let (root, _) =
+                book.completed_obligations(g.stage, operation).ok_or(Error::Incomplete)?;
+            Ok(root.map(str::to_owned))
+        })
+    }
+
     /// Read at most 256 outstanding resources after an exclusive key at the given root.
-    /// A completed partial deployment retains its rows under the original operation and plan.
+    /// Use the live dispatch roots for pending work or [`Self::completed_obligations_root`]
+    /// for a terminal operation. The immutable terminal index outlives the frozen plan.
     pub fn obligations(
         &self,
         g: &Grant,
-        plan: &FrozenPlan,
+        operation: OperationId,
         root: Option<&str>,
         after: Option<ResourceId>,
         limit: usize,
@@ -201,16 +227,20 @@ impl Registry {
         }
         self.read(|s| {
             s.check_writer(g, clock())?;
-            g.authorize(Action::Observe, plan.operation(), None, None)?;
+            g.authorize(Action::Observe, operation, None, None)?;
             let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
-            let entries = if let Some(rows) = book.completed_obligations(g.stage, plan)? {
-                rows
-            } else {
-                &book.checked(g, plan)?.journal.obligations.rows
-            };
-            if dispatch::ordered_root(entries.iter().map(|(&id, row)| (id, row)))?.as_deref()
-                != root
-            {
+            let live_root;
+            let (expected, entries) =
+                if let Some(completed) = book.completed_obligations(g.stage, operation) {
+                    completed
+                } else {
+                    book.require_admission(g.stage, operation)?;
+                    let w = book.operations.get(&g.stage).ok_or(Error::Recovery)?;
+                    w.check(g, operation, w.open.requested_capacity)?;
+                    live_root = w.journal.obligations.root()?;
+                    (live_root.as_deref(), &w.journal.obligations.rows)
+                };
+            if expected != root {
                 return Err(Denied::StaleCursor.into());
             }
             let mut rows = entries.range((after.map_or(Unbounded, Excluded), Unbounded));

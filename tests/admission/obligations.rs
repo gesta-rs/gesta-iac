@@ -135,7 +135,7 @@ fn partial_trace(advanced: bool) {
             let req = body(name);
             a.obligations(
                 &next,
-                &plan,
+                plan.operation(),
                 req["root"].as_str(),
                 from_value(req["after"].clone()).unwrap(),
                 2,
@@ -192,7 +192,7 @@ fn partial_trace(advanced: bool) {
             body("partial-checkpoint")["checkpoint"]["journal_root"]
         );
         assert_eq!(
-            b.obligations(&next, &plan, settled.as_deref(), None, 256, later).unwrap(),
+            b.obligations(&next, plan.operation(), settled.as_deref(), None, 256, later).unwrap(),
             json!({"entries":body("settle-obligations")["entries"],"next":null})
         );
         partial::publish(a, b, &next, &reader, name, &versions);

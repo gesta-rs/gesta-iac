@@ -776,6 +776,11 @@ fn cleanup(
     assert_eq!(call(b, &active, Step::FinishRelease(ack)), Ok(closed.clone()));
     assert_eq!(call(a, &active, Step::ChargeIndex), Err(C::Released.into()));
     assert_eq!(a.completed_operation(&active, op, now), Ok(Some(receipt.clone())));
+    assert_eq!(b.completed_obligations_root(&active, op, now), Ok(None));
+    assert_eq!(
+        a.obligations(&active, op, None, None, 1, now).unwrap(),
+        json!({"entries":[],"next":null})
+    );
     let mut fresh = open();
     fresh.predecessor = base.head.clone();
     assert_eq!(

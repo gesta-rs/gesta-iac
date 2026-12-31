@@ -16,14 +16,9 @@ struct Completed {
     capacity: CapacityId,
     receipt: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    partial: Option<Outstanding>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Outstanding {
-    plan: String,
-    rows: BTreeMap<ResourceId, crate::dispatch::Obligation>,
+    obligations_root: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    obligations: super::super::obligations::Rows,
 }
 
 // Current state outlives the operation slot. Receipts keep no journal or page pins.
@@ -45,20 +40,18 @@ impl Ledger {
     pub(in crate::registry::capacity::journal) fn completed_obligations(
         &self,
         stage: StageId,
-        plan: &crate::capacity::FrozenPlan,
-    ) -> Result<Option<&BTreeMap<ResourceId, crate::dispatch::Obligation>>, Error> {
-        let Some(index) = self
-            .published
-            .get(&stage)
-            .and_then(|p| p.completed.get(&plan.operation()))
-            .and_then(|c| c.partial.as_ref())
-        else {
-            return Ok(None);
-        };
-        if stage != plan.stage() || plan.root() != Some(index.plan.as_str()) {
-            return Err(Refusal::StalePlan.into());
+        operation: OperationId,
+    ) -> Option<(Option<&str>, &super::super::obligations::Rows)> {
+        if let Some(w) = self.operations.get(&stage).filter(|w| w.open.operation == operation) {
+            self.terminal(stage)?;
+            let checkpoint = &w.journal.prepared.as_ref()?.checkpoint;
+            return Some((
+                checkpoint.get("obligations_root")?.as_str(),
+                &w.journal.obligations.rows,
+            ));
         }
-        Ok(Some(&index.rows))
+        let completed = self.published.get(&stage)?.completed.get(&operation)?;
+        Some((completed.obligations_root.as_deref(), &completed.obligations))
     }
     pub(in crate::registry) fn files(&self, stage: StageId) -> impl Iterator<Item = &Objects> {
         let journal = self.operations.get(&stage).map(|w| &w.journal);
@@ -131,6 +124,9 @@ impl Ledger {
             }
             for (op, c) in &p.completed {
                 if !ids.insert(c.capacity)
+                    || super::super::obligations::rows_root(&c.obligations)
+                        .map_err(|_| Error::Recovery)?
+                        != c.obligations_root
                     || c.receipt
                         .get("operation")
                         .and_then(Value::as_str)
@@ -239,11 +235,6 @@ impl Ledger {
         let changes = publication.and_then(|a| a.0.visible_changes());
         let operation = w.open.operation;
         let capacity = w.open.requested_capacity;
-        let partial_plan = if w.journal.obligations.is_empty() {
-            None
-        } else {
-            Some(super::digest(&p.checkpoint, "plan_root")?.to_owned())
-        };
         let added = super::retention::Additions::plan(self.published.get(&stage), p)?;
         let journal = self.operations.remove(&stage).ok_or(Error::Recovery)?.journal;
         let mut p = journal.prepared.ok_or(Error::Recovery)?;
@@ -285,8 +276,17 @@ impl Ledger {
                 row.install(owner.instances().first().map(|copy| copy.id));
             }
         }
-        let partial = partial_plan.map(|plan| Outstanding { plan, rows: journal.obligations.rows });
-        completed.insert(operation, Completed { capacity, receipt, partial });
+        let obligations_root =
+            p.checkpoint.get("obligations_root").and_then(Value::as_str).map(str::to_owned);
+        completed.insert(
+            operation,
+            Completed {
+                capacity,
+                receipt,
+                obligations_root,
+                obligations: journal.obligations.rows,
+            },
+        );
         self.published.insert(
             stage,
             Published {

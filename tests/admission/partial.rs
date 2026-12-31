@@ -165,6 +165,7 @@ pub(super) fn publish(
     let stage = b.publish_stage(g, op, id, &ack, 1, now).unwrap();
     assert_eq!(a.current_base(reader.binding), Err(Error::Fenced));
     let gate = a.open_gate(g, op, id, &stage, now).unwrap();
+    assert_eq!(a.completed_obligations_root(g, op, now), Err(Error::Incomplete));
     let receipt = b.finish_publication(g, op, id, &gate, now).unwrap();
     assert_eq!(receipt, ok(&case("result"))["receipt"]);
     let base = a.current_base(reader.binding).unwrap();
@@ -176,6 +177,12 @@ pub(super) fn publish(
     let active = prepare::promote(a, b, g, &receipt);
     call(a, &active, Step::BeginRelease).unwrap();
     let Receipt::Release(ack) = call(b, &active, Step::ReleaseIndex).unwrap() else { panic!() };
+    let root = b.completed_obligations_root(&active, op, now).unwrap();
+    assert_eq!(json!(root), cp["obligations_root"]);
+    let first = a.obligations(&active, op, root.as_deref(), None, 1, now).unwrap();
+    let expected = body("settle-obligations");
+    assert_eq!(first["entries"], json!([expected["entries"][0]]));
+    assert_eq!(first["next"], expected["entries"][0]["key"]);
     call(a, &active, Step::FinishRelease(ack)).unwrap();
     assert_eq!(free(b, &active), QUOTA);
     let pin = b.pin_resources(reader.binding, &base, now).unwrap();
@@ -192,8 +199,37 @@ pub(super) fn publish(
     for (owner, frame) in owners.iter().zip(resources) {
         assert_eq!(b.pinned_resource(reader.binding, &pin, owner.resource(), now).unwrap(), frame);
     }
+    let mut lease = body("takeover");
+    lease["nonce"] = json!("0000000000000000000000000000fabd");
+    let later = || active.expires_ms;
+    let fresh = b.acquire(active.stage, from_value(lease).unwrap(), later).unwrap();
+    assert_eq!(fresh.operation, None);
+    assert_eq!(a.completed_obligations_root(&active, op, later), Err(Error::StaleWriter));
+    let recovered = a.completed_obligations_root(&fresh, op, later).unwrap();
+    assert_eq!(recovered, root);
+    assert_eq!(b.obligations(&fresh, op, None, None, 1, later), Err(D::StaleCursor.into()));
+    let after = from_value(first["next"].clone()).unwrap();
     assert_eq!(
-        a.obligations(&active, plan, cp["obligations_root"].as_str(), None, 256, now).unwrap()["entries"],
-        body("settle-obligations")["entries"]
+        b.obligations(&fresh, op, recovered.as_deref(), after, 1, later).unwrap(),
+        json!({"entries":[expected["entries"][1]],"next":null})
+    );
+    let mut next = open();
+    next.operation = from_value(json!("0000000000000000000000000000fafe")).unwrap();
+    next.requested_capacity = from_value(json!("0000000000000000000000000000faff")).unwrap();
+    next.predecessor = base.head.clone();
+    assert_eq!(a.completed_obligations_root(&fresh, next.operation, later), Err(Error::Incomplete));
+    b.open_operation(&fresh, next, base, later).unwrap();
+    assert_eq!(
+        a.obligations(&fresh, op, recovered.as_deref(), None, 256, later).unwrap()["entries"],
+        expected["entries"]
+    );
+    let mut lease = body("takeover");
+    lease["nonce"] = json!("0000000000000000000000000000fabe");
+    let expired = || fresh.expires_ms;
+    let scoped = a.acquire(fresh.stage, from_value(lease).unwrap(), expired).unwrap();
+    assert_eq!(b.completed_obligations_root(&scoped, op, expired), Err(Error::WrongOperation));
+    assert_eq!(
+        a.obligations(&scoped, op, recovered.as_deref(), None, 1, expired),
+        Err(Error::WrongOperation)
     );
 }
