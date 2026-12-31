@@ -26,6 +26,7 @@ fn proposal(approval: &Record, diff: Diff) -> Map {
 #[derive(Clone, Copy)]
 pub(super) enum Writer {
     Active,
+    LostUpdate,
     BeforeRelease,
     AfterRelease,
 }
@@ -49,9 +50,9 @@ pub(super) fn check(
         version: OBJECTS[plan.root().unwrap()]["entries"][0]["value"]["intent"]["version"]
             .as_str()
             .unwrap(),
-        physical: String::new(),
+        physical: proposed["preflight"].map().unwrap()["physical_id"].text().unwrap().into(),
         diff,
-        lose_reply: false,
+        lose_reply: matches!(writer, Writer::LostUpdate),
         observed: Cell::new(false),
         absent: Cell::new(false),
         sent: Cell::new(false),
@@ -74,7 +75,8 @@ pub(super) fn check(
     let roots = b.dispatch_roots(g, plan, now).unwrap();
     assert_eq!(to_value(&roots.resolution_root).unwrap(), expected["root"]);
     assert_eq!(roots.journal_root, None);
-    assert_eq!(roots.dirty.generation, 0);
+    let generation = roots.dirty.generation;
+    assert_eq!(generation, if account.lose_reply { 2 } else { 0 });
     let root = roots.resolution_root.as_deref();
     assert_eq!(a.resolutions(g, plan, None, None, 16, now), Err(D::StaleCursor.into()));
     assert_eq!(
@@ -86,15 +88,26 @@ pub(super) fn check(
     assert_eq!(a.confirm_instance_release(g, plan, &receipt, now), Err(Error::Incomplete));
     let mark = body("create-first-mark");
     let dirty = |r: &Registry, writer: &Grant, time| {
-        r.mark_dirty(writer, plan, 0, &[row().resource()], mark["root"].as_str().unwrap(), || time)
+        r.mark_dirty(
+            writer,
+            plan,
+            generation,
+            &[row().resource()],
+            mark["root"].as_str().unwrap(),
+            || time,
+        )
     };
     assert_eq!(dirty(a, g, now()), Err(D::Blocked.into()));
-    if matches!(writer, Writer::Active) {
+    if matches!(writer, Writer::Active | Writer::LostUpdate) {
         let answer = b.release_instance(g, plan, &pending, now).unwrap();
         assert_eq!(dirty(a, g, now()), Err(D::Blocked.into()));
         a.confirm_instance_release(g, plan, &answer, now).unwrap();
         match diff {
-            Diff::Update => assert_eq!(dirty(b, g, now()).unwrap().generation, 1),
+            Diff::Update => {
+                assert_eq!(dirty(b, g, now()).unwrap().generation, generation + 1);
+                update(a, b, g, c, &account, &proposed);
+                return;
+            }
             Diff::Noop => assert_eq!(dirty(b, g, now()), Err(D::Blocked.into())),
             _ => unreachable!(),
         }
@@ -132,6 +145,78 @@ pub(super) fn check(
         Err(if diff == Diff::Update { Error::RecoveryOnly } else { D::Blocked.into() })
     );
     assert!(!account.sent.get());
+}
+
+fn update(
+    a: &Registry,
+    b: &Registry,
+    g: &Grant,
+    c: &Existing<'_>,
+    account: &Account,
+    proposed: &Map,
+) {
+    let now = || 3000;
+    let frame = |name| decode(body(name)["record"].as_str().unwrap()).unwrap();
+    let generation = a.dispatch_roots(g, c.plan, now).unwrap().dirty.generation;
+    assert_eq!(
+        a.record_existing(g, c, &frame("record-create-first"), generation, now),
+        Err(D::IntentMismatch.into())
+    );
+    let bytes = frame("reduce-update-pending");
+    let entry = a.record_existing(g, c, &bytes, generation, now).unwrap();
+    assert_eq!(entry.version, ok("reduce-update-pending")["version"]);
+    assert_eq!(b.record_existing(g, c, &bytes, generation, now), Ok(entry.clone()));
+    let roots = b.dispatch_roots(g, c.plan, now).unwrap();
+    assert_eq!(roots.resolution_root.as_deref(), ok("reduce-update-resolve")["root"].as_str());
+    let page = b.resolutions(g, c.plan, roots.resolution_root.as_deref(), None, 1, now).unwrap();
+    assert!(page["next"].is_null());
+    assert_eq!(page["entries"], ok("reduce-update-read-resolution")["entries"]);
+    assert_eq!(page["releases"][0]["state"], "confirmed");
+    let run = |r: &Registry, p| r.execute_existing(g, c, account, p, generation, now).block_on();
+    assert_eq!(run(a, account.approval.payload().unwrap()), Err(D::PlanCeiling.into()));
+    assert!(!account.sent.get());
+    let result = run(b, proposed);
+    assert!(account.sent.get());
+    assert!(!account.absent.get());
+    let next;
+    let g = if account.lose_reply {
+        assert_eq!(result, Ok(Outcome::Unknown));
+        next = b.acquire(g.stage, from_value(body("takeover")).unwrap(), || g.expires_ms).unwrap();
+        let later = || g.expires_ms;
+        let plan = a.recover_plan(&next, later).unwrap();
+        let input = b.recover_existing_input(&next, &plan, c.dispatch, later).unwrap();
+        assert_eq!(input.intent, c.intent);
+        let restored =
+            Existing { plan: &plan, intent: &input.intent, prior: PriorProof { ..c.prior }, ..*c };
+        assert_eq!(
+            a.recover_existing(&next, &restored, account, later).block_on(),
+            Ok(Outcome::Observed)
+        );
+        assert!(account.recovered.get());
+        &next
+    } else {
+        assert_eq!(result, Ok(Outcome::Observed));
+        g
+    };
+    assert!(run(a, proposed).is_err());
+    let end = b.read_dispatch(g, c.plan, c.dispatch, || g.expires_ms - 1).unwrap();
+    let index = JournalIndex::new(
+        g.stage,
+        c.plan.operation(),
+        entry.resource,
+        c.dispatch,
+        entry.predecessor,
+    );
+    let slot = Slot::new("journal", entry.resource, Some(&index)).unwrap();
+    let actual = c.key.open(&end.frame, &slot).unwrap();
+    let expected = c.key.open(&frame("reduce-update-observed"), &slot).unwrap();
+    assert!(actual.payload().unwrap() == expected.payload().unwrap());
+    prepare::check(a, b, g, "reduce-update", c.binding, c.key, c.plan);
+}
+
+#[test]
+fn lost_reduced_update_recovers_the_prior_instance() {
+    replacement("create-first", false, false, Some((Diff::Update, Writer::LostUpdate)));
 }
 
 #[test]

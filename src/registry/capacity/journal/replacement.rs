@@ -168,6 +168,12 @@ impl Binding {
                 && matches!(slot.resolution.action.as_str(), "update" | "delete" | "cleanup");
         };
         match slot.resolution.action.as_str() {
+            "update" => {
+                slot.resolution.mode == "reduced"
+                    && hold.successor.is_none()
+                    && id == self.first
+                    && self.copies.first() == Some(&instance)
+            }
             "replace_create_first" => {
                 hold.successor.is_none() && id == self.first && instance == hold.instance
             }
@@ -242,11 +248,12 @@ pub(super) fn open<'a>(
     c: &Existing<'_>,
     frame: &[u8],
     deletion: Option<&Deletion>,
+    reduced: bool,
 ) -> Result<VerifiedJournal<'a>, Denied> {
     if let Some(d) = deletion {
         let prior = reader.open(&d.entry, &d.intent, &d.frame, &[])?;
         reader.open(entry, c.intent, frame, &[&prior])
     } else {
-        reader.open(entry, c.intent, frame, &[])
+        reader.open_effective(entry, c.intent, frame, &[], reduced)
     }
 }

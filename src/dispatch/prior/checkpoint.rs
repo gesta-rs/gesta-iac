@@ -48,7 +48,7 @@ impl CheckpointProof<'_> {
         owner: &Owner,
     ) -> Result<(), Error> {
         let (entry, deletion) = entries;
-        let action = field(approved, "action")?.text()?;
+        let action = field(journal, "action")?.text()?;
         if owner.resource() != entry.resource
             || owner.stage() != entry.stage
             || owner.token().as_str() != field(approved, "type")?.text()?

@@ -208,6 +208,7 @@ impl Registry {
 
     /// Install one authenticated pending update, delete, replacement or cleanup. Exact replay
     /// returns its original version and never grants permission to call the provider.
+    /// After a confirmed reduction, only an update of the prior instance is valid.
     pub fn record_existing(
         &self,
         g: &Grant,
@@ -221,9 +222,7 @@ impl Registry {
             let w = bound(s, g, c)?;
             let step = c.plan.dispatch(c.dispatch).ok_or(Denied::MissingObject)?;
             w.journal.covers(step.resource, dirty_generation)?;
-            if w.journal.reductions.contains_key(&c.dispatch) {
-                return Err(Denied::DispatchConflict.into());
-            }
+            let reduction = w.journal.reductions.get(&c.dispatch);
             let intent = c.plan.open_intent(c.binding, c.key, c.dispatch, c.intent)?;
             let p = intent.payload().map_err(Denied::from)?;
             let (predecessor, _) = c.prior.verify(c.key, &w.base, p)?;
@@ -248,7 +247,7 @@ impl Registry {
                 reservation: w.reservation()?,
             };
             let deletion = Deletion::load(w, c)?;
-            replacement::open(&reader, &entry, c, pending, deletion.as_ref())?;
+            replacement::open(&reader, &entry, c, pending, deletion.as_ref(), reduction.is_some())?;
             if let Some(current) = w.journal.slots.get(&c.dispatch) {
                 return if current.entry == entry {
                     Ok(entry)
@@ -263,7 +262,15 @@ impl Registry {
             let outcome_limit = field(limits, "outcome_bytes")?.uint().map_err(Denied::from)?;
             let locator_limit = field(limits, "locator_bytes")?.uint().map_err(Denied::from)?;
             let frame = transport::encode(pending).map_err(Denied::from)?;
-            let intent = transport::encode(c.intent).map_err(Denied::from)?;
+            let encoded = if reduction.is_none() {
+                Some(transport::encode(c.intent).map_err(Denied::from)?)
+            } else {
+                None
+            };
+            let intent = encoded
+                .as_ref()
+                .or_else(|| reduction.and_then(|r| r.intent.as_ref()))
+                .ok_or(Error::Recovery)?;
             w.check_limits(
                 c.dispatch,
                 step.resource,
@@ -272,12 +279,19 @@ impl Registry {
                 pending.len(),
                 intent.len() + frame.len(),
             )?;
-            let resolution = Resolution {
-                mode: "approved".into(),
-                action: step.action().into(),
-                instance: step.instance,
-                intent: step.version.clone(),
+            let resolution = match reduction {
+                Some(r) => r.resolution.clone(),
+                None => Resolution {
+                    mode: "approved".into(),
+                    action: step.action().into(),
+                    instance: step.instance,
+                    intent: step.version.clone(),
+                },
             };
+            let journal = &mut edit(s, g)?.journal;
+            let intent = encoded
+                .or_else(|| journal.reductions.get_mut(&c.dispatch)?.intent.take())
+                .ok_or(Error::Recovery)?;
             let stored = Stored {
                 entry: entry.clone(),
                 resolution,
@@ -289,7 +303,6 @@ impl Registry {
                 attempt: 0,
                 not_applied_final: false,
             };
-            let journal = &mut edit(s, g)?.journal;
             if step.action() == "create_replacement" {
                 let hold = journal
                     .existing
@@ -343,7 +356,7 @@ impl Registry {
     ) -> Result<Outcome, Error> {
         let snapshot = self.read_dispatch(g, c.plan, c.dispatch, &clock)?;
         let entry = &snapshot.entry;
-        let (base, reservation, limit, deletion) = self.read(|s| {
+        let (base, reservation, limit, deletion, reduced) = self.read(|s| {
             s.check_writer(g, clock())?;
             let w = bound(s, g, c)?;
             let slot = w.journal.slots.get(&c.dispatch).ok_or(Denied::MissingObject)?;
@@ -358,6 +371,7 @@ impl Registry {
                 w.reservation()?,
                 slot.outcome_limit.min(MAX_FRAME as u64) as usize,
                 Deletion::load(w, c)?,
+                slot.resolution.mode == "reduced",
             ))
         })?;
         let reader = JournalReader {
@@ -367,7 +381,8 @@ impl Registry {
             predecessor: entry.predecessor,
             reservation,
         };
-        let journal = replacement::open(&reader, entry, c, &snapshot.frame, deletion.as_ref())?;
+        let journal =
+            replacement::open(&reader, entry, c, &snapshot.frame, deletion.as_ref(), reduced)?;
         let p = journal.approval().payload().map_err(Denied::from)?;
         let (revision, resource) = c.prior.verify(c.key, &base, p)?;
         if revision != entry.predecessor
@@ -434,9 +449,12 @@ impl Registry {
             if g.mode != Mode::Active && deletion.is_none() {
                 return Err(Error::RecoveryOnly);
             }
-            if dispatch::check_intent(journal.approval(), proposed)?
-                != dispatch::ResolutionMode::Approved
-            {
+            let mode = if reduced {
+                dispatch::ResolutionMode::Reduced
+            } else {
+                dispatch::ResolutionMode::Approved
+            };
+            if dispatch::check_intent(journal.approval(), proposed)? != mode {
                 return Err(Denied::PlanCeiling.into());
             }
             let row = preflight_row(resource)?;
@@ -555,7 +573,7 @@ impl Registry {
                 );
                 let record =
                     c.key.open(&frame, &Slot::new("journal", entry.resource, Some(&index))?)?;
-                let outcome = dispatch::check_payload(record.payload()?, reservation, p)?;
+                let outcome = journal.check_settlement(record.payload()?)?;
                 Ok((
                     JournalEntry {
                         outcome,

@@ -41,7 +41,7 @@ struct Reduction {
     resolution: Resolution,
     expected_root: Option<String>,
     release: dispatch::InstanceRelease,
-    intent: String,
+    intent: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -67,6 +67,28 @@ fn version(bytes: &[u8]) -> String {
 }
 
 impl Journal {
+    fn check_slot(&self, plan: &FrozenPlan, slot: &Stored) -> Result<(), Denied> {
+        let step = plan.dispatch(slot.entry.dispatch).ok_or(Denied::MissingObject)?;
+        let matches = match self.reductions.get(&slot.entry.dispatch) {
+            Some(r) => {
+                step.action() == "replace_create_first"
+                    && step.instance == r.release.instance
+                    && slot.resolution == r.resolution
+                    && r.release.state == dispatch::ReleaseState::Confirmed
+            }
+            None => {
+                step.action() == slot.resolution.action && step.instance == slot.resolution.instance
+            }
+        };
+        if step.resource != slot.entry.resource
+            || !matches
+            || step.version != slot.resolution.intent
+        {
+            return Err(Denied::IntentMismatch);
+        }
+        Ok(())
+    }
+
     pub(super) fn release_inventory(&mut self) {
         let prior = std::mem::take(&mut self.inventory);
         self.inventory.files.discard(prior.files);
@@ -130,7 +152,7 @@ impl Journal {
                 || e.operation != w.open.operation
                 || !self.members.contains(&e.resource)
                 || !owned
-                || slot.resolution.mode != "approved"
+                || (slot.resolution.mode != "approved" && !self.reductions.contains_key(id))
                 || slot.admitted_by.is_some() != (slot.attempt != 0)
                 || slot.attempt > MAX_COUNTER
                 || (slot.not_applied_final && e.outcome != "unknown")
@@ -571,13 +593,7 @@ impl Registry {
             s.check_writer(g, clock())?;
             let w = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?.checked(g, plan)?;
             let stored = w.journal.slots.get(&id).ok_or(Denied::MissingObject)?;
-            let step = plan.dispatch(id).ok_or(Denied::MissingObject)?;
-            if step.version != stored.resolution.intent
-                || step.resource != stored.entry.resource
-                || step.instance != stored.resolution.instance
-            {
-                return Err(Error::Recovery);
-            }
+            w.journal.check_slot(plan, stored)?;
             Ok(dispatch::Snapshot {
                 entry: stored.entry.clone(),
                 intent: transport::decode(&stored.intent).map_err(Denied::from)?,

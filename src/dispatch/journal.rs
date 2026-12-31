@@ -27,12 +27,35 @@ pub(crate) fn check_payload(
     reservation: Reservation,
     approved: &Map,
 ) -> Result<String, Error> {
-    for (name, basis) in
-        [("type", "type"), ("action", "action"), ("prior", "prior"), ("proposed", "proposal")]
-    {
-        if field(p, name)? != field(approved, basis)? {
+    check_effective(p, reservation, approved, false)
+}
+
+fn check_effective(
+    p: &Map,
+    reservation: Reservation,
+    approved: &Map,
+    reduced: bool,
+) -> Result<String, Error> {
+    for name in ["type", "prior"] {
+        if field(p, name)? != field(approved, name)? {
             return Err(Error::IntentMismatch);
         }
+    }
+    if reduced {
+        if field(approved, "action")?.text()? != "replace_create_first"
+            || field(p, "action")?.text()? != "update"
+        {
+            return Err(Error::IntentMismatch);
+        }
+        super::approval::check_update(
+            field(approved, "prior")?.map()?,
+            field(approved, "proposal")?.map()?,
+            field(p, "proposed")?,
+        )?;
+    } else if field(p, "action")? != field(approved, "action")?
+        || field(p, "proposed")? != field(approved, "proposal")?
+    {
+        return Err(Error::IntentMismatch);
     }
     let cap = field(p, "capacity")?.map()?;
     if field(cap, "id")?.text()?.parse() != Ok(reservation.id)
@@ -115,6 +138,17 @@ impl<'a> JournalReader<'a> {
         frame: &[u8],
         dependencies: &[&VerifiedJournal<'_>],
     ) -> Result<VerifiedJournal<'a>, Error> {
+        self.open_effective(entry, intent, frame, dependencies, false)
+    }
+
+    pub(crate) fn open_effective(
+        &'a self,
+        entry: &'a JournalEntry,
+        intent: &[u8],
+        frame: &[u8],
+        dependencies: &[&VerifiedJournal<'_>],
+        reduced: bool,
+    ) -> Result<VerifiedJournal<'a>, Error> {
         if entry.stage != self.plan.stage()
             || entry.operation != self.plan.operation()
             || entry.predecessor != self.predecessor
@@ -140,7 +174,7 @@ impl<'a> JournalReader<'a> {
         index.outcome = Some(entry.outcome.clone());
         let journal = self.key.open(frame, &Slot::new("journal", entry.resource, Some(&index))?)?;
         index.outcome = None;
-        check_payload(journal.payload()?, self.reservation, p)?;
+        check_effective(journal.payload()?, self.reservation, p, reduced)?;
         let limits = field(p, "provider_bounds")?.map()?;
         let limit = field(limits, "outcome_bytes")?.uint()?.min(MAX_FRAME as u64) as usize;
         let locator = field(limits, "locator_bytes")?.uint()?;
@@ -190,6 +224,12 @@ impl VerifiedJournal<'_> {
         &self.approval
     }
 
+    pub(crate) fn check_settlement(&self, p: &Map) -> Result<String, Error> {
+        let approved = self.approval.payload()?;
+        let reduced = field(self.journal.payload()?, "action")? != field(approved, "action")?;
+        check_effective(p, self.reader.reservation, approved, reduced)
+    }
+
     /// Check an observed resource or confirmed old-copy cleanup before publication.
     /// Supply both digests from the pinned manifest and the candidate owner.
     /// An update keeps the owner unchanged.
@@ -219,17 +259,22 @@ impl VerifiedJournal<'_> {
     pub fn correlation(&self) -> Result<Correlation<'_>, Error> {
         let step = self.reader.plan.dispatch(self.entry.dispatch).ok_or(Error::MissingObject)?;
         let p = self.approval.payload()?;
-        let target = match step.action() {
-            "delete" | "cleanup" | "replace_delete_first" => "prior",
-            _ => "proposal",
-        };
+        let action = field(self.journal.payload()?, "action")?.text()?;
+        let copy = match action {
+            "delete" | "cleanup" | "replace_delete_first" => field(p, "prior")?,
+            _ => field(self.journal.payload()?, "proposed")?,
+        }
+        .map()?;
         Ok(Correlation {
             dispatch: self.entry.dispatch,
             intent: &step.version,
-            action: step.action(),
-            instance: step.instance,
+            action,
+            instance: field(copy, "instance")?
+                .text()?
+                .parse()
+                .map_err(|_| Error::IntentMismatch)?,
             scope: field(p, "scope")?.bytes()?,
-            lookup: field(field(p, target)?.map()?, "lookup")?.bytes()?,
+            lookup: field(copy, "lookup")?.bytes()?,
         })
     }
 

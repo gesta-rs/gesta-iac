@@ -46,7 +46,12 @@ impl Account {
         let json = |bytes: &[u8]| serde_json::from_slice::<Value>(bytes).unwrap();
         assert_eq!(r.attempt, 1);
         assert_eq!(r.intent, self.version);
-        assert_eq!(r.action, p["action"].text().unwrap());
+        if self.diff == Diff::Update {
+            assert_eq!(r.action, "update");
+            assert_eq!(target, "prior");
+        } else {
+            assert_eq!(r.action, p["action"].text().unwrap());
+        }
         assert_eq!(r.dispatch.to_string(), p["dispatch"].text().unwrap());
         assert_eq!(r.operation.to_string(), p["operation"].text().unwrap());
         assert_eq!(r.stage.to_string(), p["stage"].text().unwrap());
@@ -55,7 +60,8 @@ impl Account {
         assert!(r.instance.to_string() == copy["instance"].text().unwrap());
         assert!(r.scope == self.scope());
         assert!(r.lookup == copy["lookup"].bytes().unwrap());
-        assert!(r.props.0 == json(copy["props"].bytes().unwrap()));
+        let desired = if r.action == "update" { p["proposal"].map().unwrap() } else { copy };
+        assert!(r.props.0 == json(desired["props"].bytes().unwrap()));
         assert!(r.prior == Some(&json(prior["attrs"].bytes().unwrap())));
     }
 
@@ -95,7 +101,7 @@ impl Provider<Queue> for Account {
             self.check(cx, &r, "prior");
             Ok(Recovery::Deleted)
         } else {
-            self.check(cx, &r, "proposal");
+            self.check(cx, &r, if r.action == "update" { "prior" } else { "proposal" });
             Ok(Recovery::Applied(serde_json::json!({"name":"archive"})))
         }
     }
@@ -131,8 +137,13 @@ impl ExistingProvider<Queue> for Account {
         self.observed.set(true);
         Ok((Owner::Ours, self.physical.to_owned()))
     }
-    async fn update_copy(&self, _: &Cx, _: &Request<'_>) -> Result<Value, ProviderError> {
-        panic!("replacement cannot update in place")
+    async fn update_copy(&self, cx: &Cx, r: &Request<'_>) -> Result<Value, ProviderError> {
+        self.check(cx, r, "prior");
+        assert_eq!(r.action, "update");
+        assert!(self.observed.get());
+        assert!(!self.absent.get());
+        self.send()?;
+        Ok(serde_json::json!({"name":"archive"}))
     }
     async fn delete_copy(&self, cx: &Cx, r: &Request<'_>) -> Result<(), ProviderError> {
         assert_eq!(r.action, "replace_delete_first");
@@ -219,7 +230,8 @@ fn replacement(
 ) {
     both_roots(QUOTA, |a, b, mut g, local| {
         let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
-        let fresh = name == "replacement" && lose_reply;
+        let fresh = name == "replacement" && lose_reply
+            || matches!(reduction, Some((_, reduction::Writer::LostUpdate)));
         if fresh {
             publish_prior(a, b, &g, &binding);
         }
@@ -228,7 +240,11 @@ fn replacement(
         let opening: Open = from_value(opening).unwrap();
         let head = &OBJECTS[&opening.predecessor];
         let mark = body(&format!("{name}-mark"));
-        let generation = mark["expected_generation"].as_u64().unwrap();
+        let generation = if fresh {
+            b.current_base(&binding).unwrap().dirty.generation
+        } else {
+            mark["expected_generation"].as_u64().unwrap()
+        };
         let base = Base {
             head: opening.predecessor.clone(),
             gate_sequence: 14,

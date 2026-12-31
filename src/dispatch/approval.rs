@@ -71,7 +71,7 @@ pub fn check_intent(approved: &Record, proposed: &Map) -> Result<ResolutionMode,
     Ok(mode)
 }
 
-fn check_update(prior: &Map, approved: &Map, candidate: &Value) -> Result<(), Error> {
+pub(super) fn check_update(prior: &Map, approved: &Map, candidate: &Value) -> Result<(), Error> {
     let Value::Map(update) = candidate else {
         return Err(Error::ProposalChanged);
     };

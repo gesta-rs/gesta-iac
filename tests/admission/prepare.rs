@@ -31,6 +31,9 @@ pub(super) fn check(
     let input = body(&case);
     let mut manifest = input["manifest"].clone();
     let mut cp = input["checkpoint"].clone();
+    if name == "reduce-update" {
+        cp["dirty"]["generation"] = json!(a.dispatch_roots(g, plan, now).unwrap().dirty.generation);
+    }
     let prior = canonical(&OBJECTS[manifest["predecessor_head"].as_str().unwrap()]).unwrap();
     let reader = JournalReader {
         binding,
@@ -42,16 +45,17 @@ pub(super) fn check(
     let head = &OBJECTS[manifest["candidate_head"].as_str().unwrap()];
     let roots = &head["roots"];
     let page = |id: &Value| &OBJECTS[id.as_str().unwrap()];
-    let first = body("first-prepare");
-    let delta =
-        if name == "update" { &first["manifest"]["delta_root"] } else { &manifest["delta_root"] };
+    let local = manifest["delta_root"].is_null();
+    let source = if name == "reduce-update" { "prior-prepare" } else { "first-prepare" };
+    let delta = if local {
+        &W[source]["input"]["request"]["body"]["manifest"]["delta_root"]
+    } else {
+        &manifest["delta_root"]
+    };
     let change = &page(delta)["entries"][0]["value"];
     let after: Owner = from_value(change["after"].clone()).unwrap();
-    let before: Option<Owner> = if name == "update" {
-        Some(after.clone())
-    } else {
-        from_value(change["before"].clone()).unwrap()
-    };
+    let before: Option<Owner> =
+        if local { Some(after.clone()) } else { from_value(change["before"].clone()).unwrap() };
     // Runtime settlement uses a fresh nonce. Rebuild the two journal pages from the
     // exact stored versions, leaving the candidate and ownership indexes untouched.
     let mut outer = page(&cp["journal_root"]).clone();
@@ -224,7 +228,6 @@ pub(super) fn check(
     wrong.manifest = "0".repeat(64);
     assert_eq!(b.verify_inventory(g, &wrong, now), Err(D::StaleCursor.into()));
     let op = plan.operation();
-    let local = name == "update";
     let before = a.current_base(binding).unwrap();
     assert_eq!(before.head, manifest["predecessor_head"]);
     assert_eq!(to_value(&before.dirty).unwrap(), cp["dirty"]);
@@ -291,7 +294,8 @@ pub(super) fn check(
         if local { b.decide_publication(g, op, id, now) } else { b.swap_stage(g, op, id, now) };
     assert_eq!(wrong_path, Err(Error::DecisionMismatch));
     assert_eq!(a.current_base(binding), Ok(before.clone()));
-    let mut result = if local { ok("update-swap") } else { ok(&format!("{name}-decide")) }.clone();
+    let verb = if local { "swap" } else { "decide" };
+    let mut result = ok(&format!("{name}-{verb}")).clone();
     if name != "first" {
         result["manifest"] = json!(id);
     }

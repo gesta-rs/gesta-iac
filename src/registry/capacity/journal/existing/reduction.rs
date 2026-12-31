@@ -18,6 +18,7 @@ impl Journal {
     ) -> impl Iterator<Item = (DispatchId, &Resolution)> {
         self.slots
             .iter()
+            .filter(|(_, s)| s.resolution.mode == "approved")
             .map(|(&id, s)| (id, &s.resolution))
             .chain(self.reductions.iter().map(|(&id, r)| (id, &r.resolution)))
     }
@@ -40,7 +41,16 @@ impl Journal {
                 || binding.first != id
                 || hold.instance != release.instance
                 || binding.copies.first() != Some(&r.resolution.instance)
-                || self.slots.contains_key(&id)
+                || match (self.slots.get(&id), &r.intent) {
+                    (Some(s), None) => {
+                        s.resolution != r.resolution || s.entry.resource != release.resource
+                    }
+                    (None, Some(intent)) => {
+                        version(&transport::decode(intent).map_err(|_| Error::Recovery)?)
+                            != release.intent
+                    }
+                    _ => true,
+                }
                 || !matches!(
                     (r.resolution.mode.as_str(), r.resolution.action.as_str()),
                     ("reduced", "update") | ("satisfied", "noop")
@@ -48,8 +58,6 @@ impl Journal {
                 || release.intent != r.resolution.intent
                 || !transport::valid_hash(&release.resolution_root)
                 || r.expected_root.as_ref().is_some_and(|root| !transport::valid_hash(root))
-                || version(&transport::decode(&r.intent).map_err(|_| Error::Recovery)?)
-                    != release.intent
                 || (self.members.contains(&release.resource)
                     && (r.resolution.mode == "satisfied"
                         || release.state != ReleaseState::Confirmed))
@@ -173,7 +181,7 @@ impl Registry {
                 resolution,
                 expected_root: expected_root.map(str::to_owned),
                 release: release.clone(),
-                intent: transport::encode(c.intent).map_err(Denied::from)?,
+                intent: Some(transport::encode(c.intent).map_err(Denied::from)?),
             };
             edit(s, g)?.journal.reductions.insert(c.dispatch, row);
             s.writer_changed = true;
@@ -203,7 +211,8 @@ impl Registry {
                 return Err(Denied::StaleCursor.into());
             }
             let range = (after.map_or(Unbounded, Excluded), Unbounded);
-            let mut slots = j.slots.range(range).peekable();
+            let mut slots =
+                j.slots.range(range).filter(|(_, s)| s.resolution.mode == "approved").peekable();
             let mut reductions = j.reductions.range(range).peekable();
             let mut entries = Vec::new();
             let mut releases = Vec::new();

@@ -162,11 +162,12 @@ fn open<'a>(
     slot: &'a Stored,
     deps: &[&VerifiedJournal<'_>],
 ) -> Result<VerifiedJournal<'a>, Denied> {
-    reader.open(
+    reader.open_effective(
         &slot.entry,
         &transport::decode(&slot.intent)?,
         &transport::decode(&slot.frame)?,
         deps,
+        slot.resolution.mode == "reduced",
     )
 }
 
@@ -378,9 +379,8 @@ impl Registry {
             let mut slots=BTreeMap::new();
             for slot in j.slots.values(){
                 remaining=remaining.checked_sub((slot.intent.len()+slot.frame.len()) as u64).ok_or(Denied::Capacity)?;
-                let step=reader.plan.dispatch(slot.entry.dispatch).ok_or(Denied::Blocked)?;
-                if step.resource!=slot.entry.resource || step.action()!=slot.resolution.action || step.instance!=slot.resolution.instance || step.version!=slot.resolution.intent{return Err(Denied::IntentMismatch.into());}
-                if (slot.entry.outcome=="observed" || step.action()=="cleanup") && slots.insert(step.resource,slot).is_some(){return Err(Denied::DispatchConflict.into());}
+                j.check_slot(reader.plan,slot)?;
+                if (slot.entry.outcome=="observed" || slot.resolution.action=="cleanup") && slots.insert(slot.entry.resource,slot).is_some(){return Err(Denied::DispatchConflict.into());}
             }
             let mut delta=Vec::new();
             for c in candidates{
