@@ -84,6 +84,7 @@ impl Registry {
                     pin,
                     index: DeclarationIndex::new(stage),
                     records,
+                    owners: BTreeMap::new(),
                 });
             };
             let roots = p.head.get("roots").ok_or(Error::Recovery)?;
@@ -123,7 +124,7 @@ impl Registry {
             }
             let index = DeclarationIndex::restore(stage, p.declarations.values().cloned(), [])
                 .map_err(|_| Error::Recovery)?;
-            Ok(crate::registered::Snapshot { pin, index, records })
+            Ok(crate::registered::Snapshot { pin, index, records, owners: p.owners.clone() })
         })
     }
 }

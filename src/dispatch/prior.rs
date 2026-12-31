@@ -84,6 +84,18 @@ impl PriorProof<'_> {
         let action = field(approved, "action")?.text()?;
         let matches_copy = match action {
             "update" | "delete" => field(payload, "current")? == prior,
+            "retain" => {
+                if field(approved, "recorded_basis")?.text()? != base.head {
+                    return Err(Error::IntentMismatch);
+                }
+                if field(field(payload, "policy")?.map()?, "protect")?
+                    != &crate::record::Value::Bool(false)
+                {
+                    return Err(Error::Preflight);
+                }
+                field(payload, "current")? == prior
+                    || field(payload, "old")?.array()?.contains(prior)
+            }
             "cleanup" | "replace_create_first" | "replace_delete_first" | "create_replacement" => {
                 if field(approved, "recorded_basis")?.text()? != base.head {
                     return Err(Error::IntentMismatch);

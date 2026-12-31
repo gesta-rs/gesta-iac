@@ -1,0 +1,141 @@
+use super::*;
+use gesta_iac::{
+    Cx, Observed, Owner, Prior, Provider, ProviderError, Providers, Resource, Stack,
+    dispatch::{CreateProvider, ExistingProvider, RecoveryRequest},
+    registered::{Destination, Quote, Writer},
+};
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
+struct Queue {
+    delay: u32,
+}
+impl Resource for Queue {
+    const TYPE: &'static str = "Cloudflare.Queue";
+    type Attrs = Value;
+}
+type Request<'a> = RecoveryRequest<'a, Queue, Value>;
+struct Account(Rc<Cell<usize>>);
+impl Provider<Queue> for Account {
+    async fn read(
+        &self,
+        _: &Cx,
+        _: &Queue,
+        _: Option<&Value>,
+    ) -> Result<Observed<Value>, ProviderError> {
+        panic!("legacy read")
+    }
+    async fn reconcile(
+        &self,
+        _: &Cx,
+        _: &Queue,
+        _: Option<Prior<'_, Queue>>,
+    ) -> Result<Value, ProviderError> {
+        panic!("legacy reconcile")
+    }
+    async fn delete(&self, _: &Cx, _: &Queue, _: Option<&Value>) -> Result<(), ProviderError> {
+        panic!("legacy delete")
+    }
+}
+impl CreateProvider<Queue> for Account {
+    fn scope(&self) -> &[u8] {
+        b"test-account"
+    }
+    async fn absent(&self, cx: &Cx, r: &Request<'_>) -> Result<bool, ProviderError> {
+        assert_eq!(cx.resource_id(), Some(r.resource));
+        Ok(self.0.get() == 0)
+    }
+    async fn create(&self, cx: &Cx, r: &Request<'_>) -> Result<Value, ProviderError> {
+        assert_eq!(cx.address().stage(), cx.stage());
+        assert_eq!(r.lookup, r.instance.to_string().as_bytes());
+        self.0.set(self.0.get() + 1);
+        Ok(serde_json::json!({"delay":r.props.delay}))
+    }
+}
+impl ExistingProvider<Queue> for Account {
+    async fn observe_copy(
+        &self,
+        _: &Cx,
+        _: &Request<'_>,
+    ) -> Result<(Owner, String), ProviderError> {
+        panic!("unexpected prior copy")
+    }
+    async fn update_copy(&self, _: &Cx, _: &Request<'_>) -> Result<Value, ProviderError> {
+        panic!("unexpected update")
+    }
+    async fn delete_copy(&self, _: &Cx, _: &Request<'_>) -> Result<(), ProviderError> {
+        panic!("unexpected delete")
+    }
+}
+fn quote(d: Destination<'_>) -> Result<Quote, gesta_iac::registered::Error> {
+    assert_eq!(d.scope, b"test-account");
+    assert!(d.pinned.is_none());
+    Ok(Quote {
+        lookup: d.instance.to_string().into_bytes(),
+        locator_bytes: 256,
+        outcome_bytes: 8192,
+    })
+}
+#[test]
+fn fresh_approvals_bind_typed_children_without_changing_the_store() {
+    both(QUOTA, |a, b, g| {
+        let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+        let key = Key::generate().unwrap();
+        let key = RecordKey::new(binding.stack(), g.stage, "test-1", &key).unwrap();
+        let sends = Rc::new(Cell::new(0));
+        let providers = Providers::new().with_registered::<Queue>(Account(sends.clone()));
+        let mut stack = Stack::new(binding.address().clone());
+        for name in ["left", "right"] {
+            let p = stack.add(name, Queue { delay: 1 });
+            stack.children(&p, |scope| scope.add("child", Queue { delay: 2 }));
+        }
+        let (preview, _) = a
+            .deployment_snapshot(&binding, &key)
+            .unwrap()
+            .plan(&stack, &providers, BTreeMap::new())
+            .unwrap();
+        let writer = Writer { registry: b, grant: &g, key: &key, clock: &|| 2000 };
+        let batch = preview.compile(&writer, open().operation, quote).unwrap();
+        let approvals = batch.approvals();
+        let mut lookups = std::collections::BTreeSet::new();
+        let mut children = std::collections::BTreeSet::new();
+        for &id in approvals.order() {
+            let record = approvals
+                .plan()
+                .open_intent(&binding, &key, id, approvals.intent(id).unwrap())
+                .unwrap();
+            let p = record.payload().unwrap();
+            let row = batch
+                .declarations()
+                .iter()
+                .find(|r| r.resource().to_string() == p["resource"].text().unwrap())
+                .unwrap();
+            let copy = p["proposal"].map().unwrap();
+            assert_eq!(p["action"].text().unwrap(), "create");
+            assert_eq!(
+                copy["lookup"].bytes().unwrap(),
+                row.instance().unwrap().to_string().as_bytes()
+            );
+            assert!(lookups.insert(row.instance().unwrap()));
+            if let Some(parent) = row.key().parent {
+                assert!(children.insert(parent));
+                assert_eq!(copy["props"].bytes().unwrap(), br#"{"delay":2}"#);
+            }
+        }
+        assert_eq!(lookups.len(), 4);
+        assert_eq!(children.len(), 2);
+        assert!(
+            preview
+                .compile(&writer, open().operation, |d| Ok(Quote { locator_bytes: 1, ..quote(d)? }))
+                .is_err()
+        );
+        assert!(
+            preview
+                .compile(&Writer { clock: &|| g.expires_ms, ..writer }, open().operation, quote)
+                .is_err()
+        );
+        assert_eq!(sends.get(), 0);
+        assert_eq!(free(a, &g), QUOTA);
+        assert_eq!(a.deployment_snapshot(&binding, &key).unwrap().declarations().rows().count(), 0);
+    });
+}

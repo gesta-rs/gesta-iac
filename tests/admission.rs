@@ -4,6 +4,8 @@ mod existing;
 mod obligations;
 #[path = "admission/prepare.rs"]
 mod prepare;
+#[path = "admission/program.rs"]
+mod program;
 #[path = "admission/provider.rs"]
 mod provider;
 #[path = "admission/replacement.rs"]

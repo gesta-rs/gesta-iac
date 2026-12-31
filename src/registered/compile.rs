@@ -1,0 +1,382 @@
+use super::{
+    Action, Error, Grant, Json, Map, OperationId, Plan, Record, Registry, Removal, ResourceId,
+    ResourcePath, Step, reservation,
+};
+use crate::{
+    capacity::Base,
+    dispatch::{Approvals, field},
+    identity::{DispatchId, EvidenceId, InstanceId},
+    record::{RecordKey, Slot, Value, transport},
+    registry::DispatchBasis,
+    reservation::{BoundPlan, Row},
+};
+use std::collections::BTreeMap;
+
+/// One grant and key. Every registry transaction samples the clock independently.
+pub struct Writer<'a> {
+    pub registry: &'a Registry,
+    pub grant: &'a Grant,
+    pub key: &'a RecordKey<'a>,
+    pub clock: &'a dyn Fn() -> u64,
+}
+
+/// Input to a pure provider quote. A pinned lookup cannot be changed in place.
+pub struct Destination<'a> {
+    pub path: &'a ResourcePath,
+    pub resource: ResourceId,
+    pub instance: InstanceId,
+    pub scope: &'a [u8],
+    pub props: &'a Json,
+    pub pinned: Option<&'a [u8]>,
+}
+
+/// Lookup bytes and worst-case charges for one provider dispatch, including sealing.
+pub struct Quote {
+    pub lookup: Vec<u8>,
+    pub locator_bytes: u64,
+    pub outcome_bytes: u64,
+}
+
+/// Candidate identities and exact approvals. Compilation makes no durable reservation.
+pub struct Batch<'a> {
+    pub(super) base: Base,
+    pub(super) declarations: Vec<Row>,
+    pub(super) bound: BoundPlan<'a>,
+    pub(super) approvals: Approvals,
+    pub(super) basis: DispatchBasis,
+    pub(super) copies: BTreeMap<DispatchId, EvidenceId>,
+}
+impl<'a> Batch<'a> {
+    pub fn approvals(&self) -> &Approvals {
+        &self.approvals
+    }
+    pub fn bound(&self) -> &BoundPlan<'a> {
+        &self.bound
+    }
+    pub fn declarations(&self) -> &[Row] {
+        &self.declarations
+    }
+    pub fn predecessor(&self) -> &Base {
+        &self.base
+    }
+    pub fn basis(&self) -> &DispatchBasis {
+        &self.basis
+    }
+    pub fn evidence(&self, id: DispatchId) -> Option<EvidenceId> {
+        self.copies.get(&id).copied()
+    }
+}
+
+fn text(value: impl ToString) -> Value {
+    Value::Text(value.to_string())
+}
+fn policy(removal: Removal) -> Value {
+    Value::Map(Map::from([
+        ("protect".into(), Value::Bool(removal == Removal::Protect)),
+        ("removal".into(), text(if removal == Removal::Retain { "retain" } else { "destroy" })),
+    ]))
+}
+fn instance(value: &Value) -> Result<InstanceId, Error> {
+    field(value.map()?, "instance")?.text()?.parse().map_err(|_| Error::Inventory)
+}
+
+struct Call<'a> {
+    step: &'a Step,
+    id: ResourceId,
+    token: &'a str,
+    scope: &'a [u8],
+    prior: Option<&'a Value>,
+    proposal: Value,
+    physical: Value,
+    generation: Value,
+    quote: Quote,
+    evidence: Option<EvidenceId>,
+}
+impl Call<'_> {
+    fn record(
+        &self,
+        operation: OperationId,
+        stage: crate::StageId,
+        head: &str,
+        action: &str,
+        dependencies: &[DispatchId],
+    ) -> Result<(DispatchId, Record), Error> {
+        let dispatch = DispatchId::candidate().map_err(|_| reservation::Error::Allocation)?;
+        let prior = self.prior.unwrap_or(&Value::Null);
+        let destructive = matches!(action, "delete" | "cleanup" | "replace_delete_first");
+        let target =
+            instance(if destructive || action == "retain" { prior } else { &self.proposal })?;
+        let order = match action {
+            "replace_create_first" => text("create_first"),
+            "replace_delete_first" | "create_replacement" => text("delete_first"),
+            _ => Value::Null,
+        };
+        let absent = matches!(action, "create" | "create_replacement");
+        let preflight = Value::Map(Map::from([
+            ("ownership".into(), text(if absent { "absent" } else { "ours" })),
+            ("physical_id".into(), if absent { Value::Null } else { self.physical.clone() }),
+        ]));
+        let bounds = Value::Map(Map::from([
+            ("locator_bytes".into(), Value::Uint(self.quote.locator_bytes)),
+            ("outcome_bytes".into(), Value::Uint(self.quote.outcome_bytes)),
+        ]));
+        let fields = Map::from([
+            ("stage".into(), text(stage)),
+            ("operation".into(), text(operation)),
+            ("resource".into(), text(self.id)),
+            ("dispatch".into(), text(dispatch)),
+            ("type".into(), text(self.token)),
+            ("scope".into(), Value::Bytes(self.scope.to_vec())),
+            ("prior".into(), prior.clone()),
+            ("proposal".into(), self.proposal.clone()),
+            ("instance".into(), text(target)),
+            (
+                "prior_instance".into(),
+                self.prior.map(instance).transpose()?.map_or(Value::Null, text),
+            ),
+            ("action".into(), text(action)),
+            ("maximum".into(), text(action)),
+            ("policy".into(), policy(self.step.removal)),
+            ("order".into(), order),
+            (
+                "destroys".into(),
+                Value::Array(if destructive {
+                    vec![text(format!("delete:{target}"))]
+                } else {
+                    vec![]
+                }),
+            ),
+            ("preflight".into(), preflight),
+            ("dependencies".into(), Value::Array(dependencies.iter().map(text).collect())),
+            ("recorded_basis".into(), text(head)),
+            ("provider_bounds".into(), bounds),
+            ("owner_generation".into(), self.generation.clone()),
+        ]);
+        Ok((dispatch, Record::new("approved_intent", fields, Map::new(), true)?))
+    }
+}
+
+impl<'a> Plan<'a> {
+    /// Recheck the authenticated preview and allocate candidates under the current writer.
+    /// Only literal inputs can be frozen. A dependency on a future value needs a later plan.
+    pub fn compile<'p>(
+        &'p self,
+        writer: &Writer<'_>,
+        operation: OperationId,
+        mut quote: impl FnMut(Destination<'_>) -> Result<Quote, Error>,
+    ) -> Result<Batch<'a>, Error> {
+        let binding = &self.pin.binding;
+        let registry = writer.registry;
+        let mut snapshot = registry.deployment_snapshot(binding, writer.key)?;
+        self.check_scope(registry, writer.grant, &snapshot.pin, operation, writer.clock)?;
+        let base = registry.current_base(binding)?;
+        if !transport::matches_digest(&base.head, &self.pin.head) {
+            return Err(Error::Stale);
+        }
+        let mut targets = Vec::new();
+        let mut held = BTreeMap::new();
+        for (&id, old) in &self.previous {
+            if snapshot.resource(id).ok_or(Error::Stale)?.payload()? != old.record.payload()? {
+                return Err(Error::Stale);
+            }
+            let owner = snapshot.owner(id).ok_or(Error::Inventory)?;
+            for copy in owner.instances() {
+                held.insert((id, copy.id), copy.evidence);
+            }
+        }
+        let mut declarations = Vec::new();
+        let bound = self.declarations(&snapshot.index)?.reserve(
+            &mut snapshot.index,
+            &self.pin,
+            operation,
+            |r| {
+                declarations.push(r.clone());
+                Ok(())
+            },
+        )?;
+        let mut work = Vec::new();
+        for step in &self.steps {
+            if !step.unknown.is_empty() {
+                return Err(Error::Invalid(format!("{}: unresolved provider input", step.path)));
+            }
+            let entry = bound.get(&step.path);
+            let id = step.existing.or_else(|| entry.map(|e| e.resource)).ok_or(Error::Inventory)?;
+            let old =
+                step.existing.map(|id| self.previous(id).ok_or(Error::Inventory)).transpose()?;
+            let mut push = |action, prior: Option<&'p Value>| -> Result<(), Error> {
+                let evidence = prior
+                    .map(|copy| held.get(&(id, instance(copy)?)).copied().ok_or(Error::Inventory))
+                    .transpose()?;
+                if let Some(e) = evidence {
+                    targets.push((id, e))
+                }
+                work.push((step, entry, id, action, prior, evidence));
+                Ok(())
+            };
+            let current = old.map(|p| field(p, "current")).transpose()?;
+            match step.action {
+                Action::Noop => {}
+                Action::Create => push("create", None)?,
+                Action::Update => push("update", current)?,
+                Action::Replace { delete_first } => push(
+                    if delete_first { "replace_delete_first" } else { "replace_create_first" },
+                    current,
+                )?,
+                Action::Cleanup { .. } | Action::Delete | Action::Forget => {
+                    let old = old.ok_or(Error::Inventory)?;
+                    let retain = step.action == Action::Forget
+                        || step.removal == Removal::Retain
+                        || self
+                            .stack
+                            .declared(&step.path)
+                            .is_some_and(|d| d.removal == Removal::Retain);
+                    for copy in field(old, "old")?.array()? {
+                        let captured = field(copy.map()?, "safeguard")?.map()?;
+                        let forget = retain || field(captured, "removal")?.text()? == "retain";
+                        push(if forget { "retain" } else { "cleanup" }, Some(copy))?;
+                    }
+                    if !matches!(step.action, Action::Cleanup { .. }) {
+                        push(if retain { "retain" } else { "delete" }, current)?;
+                    }
+                }
+                Action::Adopt => return Err(Error::Ceiling(step.path.clone())),
+            }
+        }
+        let basis = registry.dispatch_basis(binding, &base, &targets)?;
+        let mut records = Vec::with_capacity(work.len());
+        let mut copies = BTreeMap::new();
+        let mut last = BTreeMap::new();
+        let mut reverse = BTreeMap::<ResourceId, Vec<DispatchId>>::new();
+        for (step, entry, id, action, prior, evidence) in work {
+            let token = step.path.segments().last().ok_or(Error::Inventory)?.token.as_str();
+            let scope = self
+                .providers
+                .registered(token)
+                .ok_or_else(|| Error::Invalid(format!("missing journaled provider for {token}")))?
+                .scope();
+            let replacing = matches!(step.action, Action::Replace { .. });
+            let pinned =
+                prior.map(|p| Ok::<_, Error>(field(p.map()?, "lookup")?.bytes()?)).transpose()?;
+            let target = if replacing {
+                crate::names::new_instance_id(&id.to_string())
+                    .parse()
+                    .map_err(|_| reservation::Error::Allocation)?
+            } else if let Some(old) = prior {
+                instance(old)?
+            } else {
+                entry.ok_or(Error::Inventory)?.instance
+            };
+            let old_props;
+            let props = if let Some(props) = &step.props {
+                props
+            } else {
+                old_props = serde_json::from_slice(
+                    field(prior.ok_or(Error::Inventory)?.map()?, "props")?.bytes()?,
+                )
+                .map_err(|_| Error::Inventory)?;
+                &old_props
+            };
+            if !crate::input::references(props).is_empty() {
+                return Err(Error::Ceiling(step.path.clone()));
+            }
+            let lookup = if replacing { None } else { pinned };
+            let mut q = quote(Destination {
+                path: &step.path,
+                resource: id,
+                instance: target,
+                scope,
+                props,
+                pinned: lookup,
+            })?;
+            if lookup.is_some_and(|p| p != q.lookup)
+                || q.lookup.is_empty()
+                || q.lookup.len() as u64 > q.locator_bytes
+                || q.outcome_bytes == 0
+                || pinned.is_some_and(|p| p.len() as u64 > q.locator_bytes)
+            {
+                return Err(Error::Ceiling(step.path.clone()));
+            }
+            let proposal = if step.props.is_some() {
+                Value::Map(Map::from([
+                    ("instance".into(), text(target)),
+                    ("lookup".into(), Value::Bytes(std::mem::take(&mut q.lookup))),
+                    (
+                        "props".into(),
+                        Value::Bytes(serde_json::to_vec(props).map_err(|_| Error::Inventory)?),
+                    ),
+                    ("safeguard".into(), policy(step.removal)),
+                ]))
+            } else {
+                Value::Null
+            };
+            let physical = if let Some(e) = evidence {
+                let observation = basis
+                    .prior(id, e, |p| {
+                        writer.key.open(p.evidence, &Slot::new("evidence", id, None)?)
+                    })
+                    .ok_or(Error::Inventory)??;
+                let data = observation.payload()?;
+                if field(data, "scope")?.bytes()? != scope
+                    || field(data, "owner")?.text()? != "ours"
+                    || field(data, "lookup")?.bytes()? != pinned.ok_or(Error::Inventory)?
+                {
+                    return Err(Error::Stale);
+                }
+                field(data, "physical_id")?.clone()
+            } else {
+                Value::Null
+            };
+            let call = Call {
+                step,
+                id,
+                token,
+                scope,
+                prior,
+                proposal,
+                physical,
+                generation: basis.generation(id).map_or(Value::Null, Value::Uint),
+                quote: q,
+                evidence,
+            };
+            let mut dependencies = if step.props.is_some() {
+                entry
+                    .ok_or(Error::Inventory)?
+                    .upstream
+                    .iter()
+                    .filter_map(|id| last.get(id).copied())
+                    .collect()
+            } else {
+                reverse.remove(&id).unwrap_or_default()
+            };
+            if let Some(&previous) = last.get(&id) {
+                dependencies.push(previous)
+            }
+            dependencies.sort_unstable();
+            dependencies.dedup();
+            let mut add = |kind, deps: &[DispatchId]| -> Result<DispatchId, Error> {
+                let (dispatch, record) =
+                    call.record(operation, binding.stage(), &base.head, kind, deps)?;
+                if let Some(e) = call.evidence {
+                    basis
+                        .prior(id, e, |p| p.verify(writer.key, &base, record.payload()?))
+                        .ok_or(Error::Inventory)??;
+                    copies.insert(dispatch, e);
+                }
+                records.push(record);
+                Ok(dispatch)
+            };
+            let mut dispatch = add(action, &dependencies)?;
+            if action == "replace_delete_first" {
+                dispatch = add("create_replacement", &[dispatch])?;
+            }
+            last.insert(id, dispatch);
+            if let Some(old) = self.previous.get(&id) {
+                for parent in &old.upstream {
+                    reverse.entry(*parent).or_default().push(dispatch)
+                }
+            }
+        }
+        let approvals = Approvals::seal(binding, writer.key, operation, records)?;
+        Ok(Batch { base, declarations, bound, approvals, basis, copies })
+    }
+}

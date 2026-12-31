@@ -1,6 +1,8 @@
 //! Read-only planning against a registered stage. Paths identify declarations, never
 //! provider copies. Only the reservation transaction binds new paths to durable ids.
 
+mod compile;
+pub use compile::{Batch, Destination, Quote, Writer};
 mod dispatcher;
 pub use dispatcher::Dispatcher;
 mod previous;
@@ -28,6 +30,8 @@ pub enum Error {
     Registry(#[from] registry::Error),
     #[error(transparent)]
     Record(#[from] record::Error),
+    #[error(transparent)]
+    Dispatch(#[from] crate::dispatch::Error),
     #[error("registered provider inventory does not match the published graph")]
     Inventory,
     #[error("registered plan is stale")]
@@ -84,6 +88,7 @@ pub struct Snapshot {
     pub(crate) pin: Pin,
     pub(crate) index: DeclarationIndex,
     pub(crate) records: BTreeMap<ResourceId, Record>,
+    pub(crate) owners: BTreeMap<ResourceId, crate::ownership::Owner>,
 }
 
 impl Snapshot {
@@ -95,6 +100,10 @@ impl Snapshot {
     }
     pub fn resource(&self, id: ResourceId) -> Option<&Record> {
         self.records.get(&id)
+    }
+    /// Held instances and evidence pointers from the same revision as `resource`.
+    pub fn owner(&self, id: ResourceId) -> Option<&crate::ownership::Owner> {
+        self.owners.get(&id)
     }
 
     /// Keep the declaration index for allocating candidates after plan approval.
