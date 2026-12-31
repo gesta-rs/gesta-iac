@@ -139,6 +139,33 @@ impl Index {
 }
 
 impl Registry {
+    pub(crate) fn outstanding(
+        &self,
+        g: &Grant,
+        plan: &FrozenPlan,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<ObligationUpdate, Error> {
+        self.read(|s| {
+            s.check_writer(g, clock())?;
+            g.authorize(Action::Observe, plan.operation(), None, None)?;
+            let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
+            let work = book.checked(g, plan)?;
+            let journal = &work.journal;
+            let index = Index::derive(journal, plan)?;
+            Ok(ObligationUpdate {
+                operation: plan.operation(),
+                phase: if g.mode == Mode::RecoveryOnly { "recovering" } else { "reserved" }.into(),
+                expected_journal: dispatch::journal_root(journal.slots.values().map(|s| &s.entry))?,
+                expected_root: journal.obligations.root()?,
+                entries: index
+                    .rows
+                    .into_iter()
+                    .map(|(key, value)| ObligationEntry { key, value })
+                    .collect(),
+            })
+        })
+    }
+
     /// Replace the complete outstanding set at one phase, journal root and prior
     /// obligations root. Re-read the roots after a stale comparison or lost answer.
     pub fn record_obligations(

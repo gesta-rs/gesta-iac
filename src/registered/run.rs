@@ -114,6 +114,12 @@ impl Writer<'_> {
 #[non_exhaustive]
 pub enum Execution {
     Published(super::Json),
+    /// The receipt covers only proven effects. Read the remaining obligations
+    /// by operation before replanning. No deployment revision was issued.
+    Partial {
+        receipt: super::Json,
+        obligations: String,
+    },
     /// Only old copies were released. Plan again before issuing further work.
     Maintenance(super::Json),
     Stopped {
@@ -130,21 +136,40 @@ impl Deployment<'_> {
         let operation = self.batch.approvals.plan().operation();
         if !w.registry.checkpoint_accepted(w.grant, operation, self.reservation().id, w.clock)? {
             self.admit(w)?;
+            let plan = self.batch.approvals.plan();
+            let mut failed = std::collections::BTreeSet::new();
             for &dispatch in self.batch.approvals.order() {
+                let step = plan.dispatch(dispatch).ok_or(Error::Inventory)?;
+                if step.requires.is_some_and(|id| failed.contains(&id)) {
+                    failed.insert(dispatch);
+                    continue;
+                }
                 let outcome = self.dispatch(w, dispatch).await?;
                 match outcome {
                     Outcome::Observed
                     | Outcome::Deleted
                     | Outcome::DeletedPrior
                     | Outcome::Retained => {}
-                    Outcome::Unknown | Outcome::Failed | Outcome::NotAppliedFinal => {
+                    Outcome::Failed => {
+                        failed.insert(dispatch);
+                    }
+                    Outcome::Unknown | Outcome::NotAppliedFinal => {
                         return Ok(Execution::Stopped { dispatch, outcome });
                     }
                 }
             }
+            if !failed.is_empty() {
+                let update = w.registry.outstanding(w.grant, plan, w.clock)?;
+                w.registry.record_obligations(w.grant, plan, &update, w.clock)?;
+            }
             self.checkpoint(w).await?.stage(w)?;
         }
         let (_, receipt) = w.registry.finish_deployment(w.grant, operation, w.clock)?;
+        if let Some(obligations) =
+            w.registry.completed_obligations_root(w.grant, operation, w.clock)?
+        {
+            return Ok(Execution::Partial { receipt, obligations });
+        }
         Ok(if self.batch.maintenance() {
             Execution::Maintenance(receipt)
         } else {

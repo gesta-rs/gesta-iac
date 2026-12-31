@@ -58,6 +58,9 @@ impl Provider<Queue> for Account {
         cx: &Cx,
         r: Request<'_>,
     ) -> Result<gesta_iac::dispatch::Recovery<Value>, ProviderError> {
+        if r.props.delay == 13 {
+            return Ok(gesta_iac::dispatch::Recovery::RefusedFinal);
+        }
         assert_eq!(cx.resource_id(), Some(r.resource));
         assert_eq!(self.live.borrow().get(&r.instance).map(String::as_str), Some(cx.fqn()));
         assert_eq!(r.lookup, r.instance.to_string().as_bytes());
@@ -76,6 +79,9 @@ impl CreateProvider<Queue> for Account {
         assert_eq!(cx.address().stage(), cx.stage());
         assert_eq!(r.lookup, r.instance.to_string().as_bytes());
         self.sends.set(self.sends.get() + 1);
+        if r.props.delay == 13 {
+            return Err(ProviderError::new("refused"));
+        }
         assert!(self.live.borrow_mut().insert(r.instance, cx.fqn().to_owned()).is_none());
         if r.props.delay == 9 {
             return Err(ProviderError::new("lost create reply"));
@@ -379,6 +385,63 @@ fn deleting_a_replaced_resource_releases_its_old_copy_in_a_separate_revision() {
         }
         assert_eq!(sends.get(), 5);
     });
+}
+
+#[test]
+fn partial_deployments_keep_proven_effects_and_refusals_separate() {
+    use gesta_iac::{
+        identity::OperationId,
+        registered::{Budget, Execution, Outcome},
+    };
+    use pollster::FutureExt;
+    for success in [true, false] {
+        both(QUOTA, |a, b, g| {
+            let binding = a.register(from_value(registration("register-first")).unwrap()).unwrap();
+            let secret = Key::generate().unwrap();
+            let key = RecordKey::new(binding.stack(), g.stage, "test-1", &secret).unwrap();
+            let sends = Rc::new(Cell::new(0));
+            let providers = Providers::new().with_registered::<Queue>(Account::new(sends.clone()));
+            let writer = Writer { registry: a, grant: &g, key: &key, clock: &|| 2000 };
+            let mut stack = Stack::new(binding.address().clone());
+            stack.add("refused", Queue { delay: 13 });
+            if success {
+                stack.add("accepted", Queue { delay: 7 });
+            }
+            let op = OperationId::candidate().unwrap();
+            let (plan, _) = a
+                .deployment_snapshot(&binding, &key)
+                .unwrap()
+                .plan(&stack, &providers, BTreeMap::new())
+                .unwrap();
+            let run = plan
+                .compile(&writer, op, quote)
+                .unwrap()
+                .prepare(&writer, Budget { publication_bytes: 131072, emergency_bytes: 8192 })
+                .unwrap();
+            let Execution::Stopped { dispatch, outcome: Outcome::Unknown } =
+                run.execute(&writer).block_on().unwrap()
+            else {
+                panic!("expected lost acknowledgement")
+            };
+            let other = Writer { registry: b, ..writer };
+            let result = run.execute(&other).block_on().unwrap();
+            assert_eq!(run.execute(&writer).block_on().unwrap(), result);
+            let Execution::Partial { obligations, .. } = result else {
+                panic!("expected partial publication")
+            };
+            let rows = a.obligations(&g, op, Some(&obligations), None, 256, writer.clock).unwrap();
+            assert_eq!(rows["entries"][0]["value"]["dispatch"], dispatch.to_string());
+            assert_eq!(rows["entries"][0]["value"]["reason"], "failed");
+            let base = a.current_base(&binding).unwrap();
+            let pin = b.pin_resources(&binding, &base, writer.clock).unwrap();
+            assert!(pin.availability.is_some());
+            let page = a.pinned_resources(&binding, &pin, None, 256, writer.clock).unwrap();
+            assert_eq!(page.entries.len(), usize::from(success));
+            assert_eq!(page.unavailable.len(), usize::from(success));
+            assert_eq!(sends.get(), 1 + usize::from(success));
+            assert_eq!(free(a, &g), QUOTA);
+        });
+    }
 }
 
 #[test]

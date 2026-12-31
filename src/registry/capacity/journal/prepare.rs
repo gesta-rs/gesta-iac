@@ -159,7 +159,12 @@ impl Prepared {
         let (affected, evidence) = if frozen.plan_root.is_none() {
             (None, head_roots.get("evidence").ok_or(Denied::InvalidIndex)?.as_str())
         } else {
-            (Some(digest(cp, "affected")?), Some(digest(cp, "evidence_root")?))
+            let evidence = if partial && cp.get("evidence_root") == Some(&Value::Null) {
+                None
+            } else {
+                Some(digest(cp, "evidence_root")?)
+            };
+            (Some(digest(cp, "affected")?), evidence)
         };
         let expected = json!({"store":w.store,"stage":stage,"operation":w.open.operation,"binding_generation":w.binding_generation,"membership_generation":w.membership_generation,"graph_generation":w.graph_generation,"ownership_epoch":w.base.ownership_epoch,"predecessor_head":w.base.head,"dirty":roots.dirty,"capacity":w.reservation()?,"plan_root":frozen.plan_root,"journal_root":roots.journal_root,"resolution_root":roots.resolution_root,"obligations_root":roots.obligations_root,"result":result,"availability":availability,"affected":affected,"evidence_root":evidence});
         if *cp != expected
@@ -320,8 +325,10 @@ fn verify_satisfied(
     Ok(())
 }
 
+type Unchanged<'a> = (&'a [u8], &'a [u8], &'a [&'a [u8]]);
+
 struct Candidates<'a> {
-    unchanged: Option<(&'a [u8], &'a [u8])>,
+    unchanged: Option<Unchanged<'a>>,
     observed: &'a [ObservedCandidate<'a>],
     deleted: Option<dispatch::DeletionProof<'a>>,
 }
@@ -440,12 +447,9 @@ impl Registry {
         reader: &JournalReader<'_>,
         predecessor: &[u8],
         manifest: &[u8],
-        unchanged: (&[u8], &[u8]),
+        unchanged: Unchanged<'_>,
         clock: impl FnOnce() -> u64,
     ) -> Result<Value, Error> {
-        if reader.plan.root().is_some() {
-            return Err(Denied::Blocked.into());
-        }
         self.prepare_success(
             g,
             reader,
@@ -501,9 +505,13 @@ impl Registry {
             if accounted!=reader.plan.dispatch_count() || members.len() as u64!=reader.plan.resources() || s.pending.get(&g.stage).is_some_and(|p|p.rows().any(|r|!members.contains(&r.resource()))){return Err(Denied::Blocked.into());}
             let affected=inputs.affected(&members,&outstanding)?;
             let candidates=inputs.observed;
-            let (checkpoint,head,epoch)=if let Some((checkpoint,head))=inputs.unchanged{
-                if j.dirty.is_some() || w.base.dirty.root.is_some() || j.obligations.root()?.is_some(){return Err(Denied::Blocked.into())}
-                let expected=json!({"stage":g.stage,"revision":reader.predecessor+1,"deployment":counter(&base,"deployment")?+1,"ownership_epoch":w.base.ownership_epoch,"roots":base.get("roots").ok_or(Denied::InvalidIndex)?});
+            let (checkpoint,head,epoch)=if let Some((checkpoint,head,_))=inputs.unchanged{
+                if w.base.dirty.root.is_some() || partial!=j.dirty.is_some() || partial!=reader.plan.root().is_some() || outstanding.len()!=members.len(){return Err(Denied::Blocked.into())}
+                let mut roots=base.get("roots").ok_or(Denied::InvalidIndex)?.clone();
+                if partial{
+                    *roots.get_mut("availability").ok_or(Denied::InvalidIndex)?=object(checkpoint)?.get("availability").ok_or(Denied::InvalidIndex)?.clone();
+                }
+                let expected=json!({"stage":g.stage,"revision":reader.predecessor+1,"deployment":counter(&base,"deployment")?+u64::from(!partial),"ownership_epoch":w.base.ownership_epoch,"roots":roots});
                 if object(head)?!=expected{return Err(Denied::IntentMismatch.into())}
                 (checkpoint,head,w.base.ownership_epoch)
             }else if let Some(proof)=&inputs.deleted {
@@ -521,6 +529,10 @@ impl Registry {
                 return Err(Denied::InventoryMismatch.into());
             }
             let mut remaining=w.engine_remaining()?;
+            if let Some((_,_,pages))=inputs.unchanged{
+                if pages.len()>members.len().saturating_mul(16){return Err(Denied::TooLarge.into())}
+                for page in pages{p.pin(page,&mut remaining)?;}
+            }
             let graph=graph::Graph::open(reader,j,&mut remaining)?;
             let mut slots=BTreeMap::new();
             for slot in j.slots.values(){

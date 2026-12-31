@@ -283,13 +283,14 @@ impl Checkpoint<'_> {
         for page in &self.inventory.pages {
             w.registry.stage_inventory(w.grant, self.reader.plan, page, w.clock)?;
         }
-        if self.reader.plan.root().is_none() {
+        if self.survivors.is_empty() && self.deleted.is_empty() {
+            let pages: Vec<_> = self.pages.values().map(Vec::as_slice).collect();
             return Ok(w.registry.prepare_unchanged(
                 w.grant,
                 &self.reader,
                 self.predecessor,
                 &self.manifest,
-                (&self.checkpoint, &self.head),
+                (&self.checkpoint, &self.head, &pages),
                 w.clock,
             )?);
         }
@@ -416,13 +417,33 @@ impl Deployment<'_> {
         };
         let g = w.grant;
         let roots = w.registry.dispatch_roots(g, plan, w.clock)?;
-        if roots.obligations_root.is_some() {
-            return Err(Error::Inventory);
+        let mut outstanding = BTreeMap::new();
+        let partial = roots.obligations_root.is_some();
+        if partial {
+            let update = w.registry.outstanding(g, plan, w.clock)?;
+            if update.expected_root != roots.obligations_root
+                || update.expected_journal != roots.journal_root
+            {
+                return Err(Error::Stale);
+            }
+            for row in update.entries {
+                if row.value.reason == crate::dispatch::ObligationReason::Unknown {
+                    return Err(crate::dispatch::Error::Blocked.into());
+                }
+                outstanding.insert(row.key, row.value);
+            }
         }
         let mut entries = Vec::new();
-        let graph = reader.open_graph(&mut entries, roots.journal_root.as_deref(), |id| {
-            w.registry.read_dispatch(g, plan, id, w.clock)
-        })?;
+        let graph = reader.open_present(
+            &mut entries,
+            roots.journal_root.as_deref(),
+            |id| {
+                plan.dispatch(id).is_some_and(|step| {
+                    outstanding.get(&step.resource).is_some_and(|o| o.dispatch.is_none())
+                })
+            },
+            |id| w.registry.read_dispatch(g, plan, id, w.clock),
+        )?;
         let bound: BTreeMap<_, _> = self.batch.bound.entries().map(|d| (d.resource, d)).collect();
         let mut survivors = BTreeMap::new();
         let mut removals = BTreeMap::new();
@@ -458,6 +479,16 @@ impl Deployment<'_> {
         for &dispatch in graph.order() {
             let journal = graph.get(dispatch).ok_or(Error::Inventory)?;
             let id = journal.entry().resource;
+            if journal.entry().outcome == "failed" {
+                if outstanding.get(&id).and_then(|o| o.dispatch) != Some(dispatch) {
+                    return Err(crate::dispatch::Error::Blocked.into());
+                }
+                inner.insert(
+                    id,
+                    ordered_root([(dispatch, journal.entry())])?.ok_or(Error::Inventory)?,
+                );
+                continue;
+            }
             if field(journal.payload()?, "action")?.text()? == "cleanup" {
                 if journal.entry().outcome != "deleted"
                     || survivors
@@ -572,9 +603,8 @@ impl Deployment<'_> {
         if journal.as_ref().map(|j| j.root.as_str()) != roots.journal_root.as_deref() {
             return Err(Error::Stale);
         }
-        let affected = ordered_root(generations.iter().map(|(&id, &n)| (id, n)))?;
         let root = |name: &str| base.get("roots").and_then(|v| v.get(name)).and_then(Json::as_str);
-        let (resources, ownership, evidence, all_evidence, pages) =
+        let (resources, ownership, evidence, all_evidence, mut pages) =
             w.registry.with_predecessor(g, plan, w.clock, |read| {
                 let rows: Vec<_> = generations
                     .keys()
@@ -646,16 +676,42 @@ impl Deployment<'_> {
                     all_evidence.map(Json::String).unwrap_or_else(|| evidence.clone());
                 Ok((resources, ownership, evidence, all_evidence, pages))
             })?;
+        for &id in outstanding.keys() {
+            if generations
+                .insert(id, self.batch.owners.get(&id).map_or(1, Owner::generation))
+                .is_some()
+            {
+                return Err(Error::Inventory);
+            }
+        }
+        let affected = ordered_root(generations.iter().map(|(&id, &n)| (id, n)))?;
+        let availability = if partial {
+            let mut index = BTreeMap::new();
+            let root = crate::dispatch::ordered_pages(
+                generations.into_keys().map(|id| (id, true)),
+                Some(&mut index),
+            )?;
+            inventory.index(
+                Role::Availability,
+                None,
+                root.as_deref(),
+                index.iter().map(|(id, v)| (id.as_str(), v.as_bytes())),
+            )?;
+            pages.extend(index.into_iter().map(|(id, v)| (id, v.into_bytes())));
+            root
+        } else {
+            None
+        };
         let inventory = inventory.finish()?;
         let maintenance = plan.root().is_some()
             && plan.dispatch_ids().all(|id| {
                 plan.dispatch(id).is_some_and(|s| matches!(s.action(), "cleanup" | "retain"))
             });
         let head = transport::canonical(
-            &json!({"stage":g.stage,"deployment":deployment+u64::from(!maintenance),"revision":revision+1,"ownership_epoch":if delta.is_none(){epoch}else if removals.is_empty(){epoch.max(1)}else{epoch+1},"roots":{"resources":resources,"evidence":evidence,"ownership":ownership,"availability":null}}),
+            &json!({"stage":g.stage,"deployment":deployment+u64::from(!maintenance&&!partial),"revision":revision+1,"ownership_epoch":if delta.is_none(){epoch}else if removals.is_empty(){epoch.max(1)}else{epoch+1},"roots":{"resources":resources,"evidence":evidence,"ownership":ownership,"availability":availability}}),
         )?;
         let checkpoint = transport::canonical(
-            &json!({"store":g.store,"stage":g.stage,"operation":plan.operation(),"binding_generation":g.binding_generation,"membership_generation":g.membership_generation,"graph_generation":g.graph_generation,"ownership_epoch":epoch,"predecessor_head":self.batch.base.head,"dirty":roots.dirty,"capacity":reader.reservation,"plan_root":plan.root(),"journal_root":roots.journal_root,"resolution_root":roots.resolution_root,"obligations_root":null,"result":if maintenance{"maintenance"}else{"success"},"availability":null,"affected":affected,"evidence_root":all_evidence}),
+            &json!({"store":g.store,"stage":g.stage,"operation":plan.operation(),"binding_generation":g.binding_generation,"membership_generation":g.membership_generation,"graph_generation":g.graph_generation,"ownership_epoch":epoch,"predecessor_head":self.batch.base.head,"dirty":roots.dirty,"capacity":reader.reservation,"plan_root":plan.root(),"journal_root":roots.journal_root,"resolution_root":roots.resolution_root,"obligations_root":roots.obligations_root,"result":if partial{"partial"}else if maintenance{"maintenance"}else{"success"},"availability":availability,"affected":affected,"evidence_root":all_evidence}),
         )?;
         let acks = if delta.is_some() { &["stage", "registry"][..] } else { &["stage"][..] };
         let manifest = transport::canonical(
