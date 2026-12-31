@@ -128,11 +128,15 @@ impl Call<'_> {
         action: &str,
         dependencies: &[DispatchId],
     ) -> Result<(DispatchId, Record), Error> {
-        let dispatch = DispatchId::candidate().map_err(|_| reservation::Error::Allocation)?;
         let prior = self.prior.unwrap_or(&Value::Null);
         let destructive = matches!(action, "delete" | "cleanup" | "replace_delete_first");
         let target =
             instance(if destructive || action == "retain" { prior } else { &self.proposal })?;
+        let dispatch = if dependencies.len() > 1 {
+            Approvals::dependent_id(operation, self.id, target, action, dependencies)?
+        } else {
+            DispatchId::candidate().map_err(|_| reservation::Error::Allocation)?
+        };
         let order = match action {
             "replace_create_first" => text("create_first"),
             "replace_delete_first" | "create_replacement" => text("delete_first"),

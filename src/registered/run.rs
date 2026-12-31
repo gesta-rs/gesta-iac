@@ -153,29 +153,27 @@ impl Deployment<'_> {
             let approvals = &self.batch.approvals;
             let plan = approvals.plan();
             let mut unsettled = std::collections::BTreeMap::new();
+            let mut proofs = std::collections::BTreeMap::new();
+            let calls = self.calls(w.key)?;
             let mut stopped = None;
             let mut deferred = false;
             for &dispatch in approvals.order() {
                 let step = plan.dispatch(dispatch).ok_or(Error::Inventory)?;
-                if !unsettled.is_empty() && step.requires.is_some() {
-                    let intent = plan.open_intent(
-                        &self.batch.pin.binding,
-                        w.key,
-                        dispatch,
-                        approvals.intent(dispatch).ok_or(Error::Inventory)?,
-                    )?;
-                    let deps = field(intent.payload()?, "dependencies")?.array()?;
-                    for dep in deps {
-                        let id: DispatchId = dep.text()?.parse().map_err(|_| Error::Inventory)?;
-                        if let Some(&outcome) = unsettled.get(&id) {
-                            // Only the public prerequisite can justify a blocked
-                            // obligation. Never journal or send a dependent prematurely.
-                            deferred |= outcome != Outcome::Failed || step.requires != Some(id);
-                            unsettled.insert(dispatch, outcome);
-                            break;
+                if !unsettled.is_empty()
+                    && step.requires.is_some()
+                    && self.reductions.get(&dispatch) != Some(&dispatch::ResolutionMode::Satisfied)
+                {
+                    let dependencies = calls.dependencies(dispatch)?;
+                    if let Some((dep, outcome)) = dependencies
+                        .iter()
+                        .filter_map(|&id| unsettled.get(&id).map(|&result| (id, result)))
+                        .min_by_key(|(_, result)| *result != Outcome::Failed)
+                    {
+                        deferred |= outcome != Outcome::Failed;
+                        if outcome == Outcome::Failed && Some(dep) != step.requires {
+                            proofs.insert(dispatch, (dep, dependencies));
                         }
-                    }
-                    if unsettled.contains_key(&dispatch) {
+                        unsettled.insert(dispatch, outcome);
                         continue;
                     }
                 }
@@ -201,14 +199,10 @@ impl Deployment<'_> {
                         .obligations_root
                         .is_some())
             {
-                let update = w.registry.outstanding(w.grant, plan, w.clock)?;
-                w.registry.record_obligations(w.grant, plan, &update, w.clock)?;
+                w.registry.settle_outstanding(w.grant, plan, proofs, w.clock)?;
             }
             if let Some(result) = stopped {
                 return Ok(result);
-            }
-            if deferred {
-                return Err(dispatch::Error::Blocked.into());
             }
             self.checkpoint(w).await?.stage(w)?;
         }
@@ -218,7 +212,13 @@ impl Deployment<'_> {
         {
             return Ok(Execution::Partial { receipt, obligations });
         }
-        Ok(if self.batch.maintenance() {
+        let plan = self.batch.approvals.plan();
+        let maintenance = self.batch.maintenance()
+            || plan.root().is_some()
+                && plan.dispatch_ids().all(|id| {
+                    plan.dispatch(id).is_some_and(|s| matches!(s.action(), "cleanup" | "retain"))
+                });
+        Ok(if maintenance {
             Execution::Maintenance(receipt)
         } else {
             Execution::Published(receipt)

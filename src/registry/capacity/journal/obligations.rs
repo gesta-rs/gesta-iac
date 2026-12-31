@@ -18,9 +18,12 @@ use std::{
 pub(super) struct Index {
     pub(super) rows: BTreeMap<ResourceId, Obligation>,
     pub(super) blocked: BTreeMap<DispatchId, Resolution>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    proofs: Proofs,
 }
 
 pub(super) type Rows = BTreeMap<ResourceId, Obligation>;
+type Proofs = BTreeMap<DispatchId, (DispatchId, Vec<DispatchId>)>;
 
 pub(super) fn rows_root(rows: &Rows) -> Result<Option<String>, Denied> {
     dispatch::ordered_root(rows.iter().map(|(&id, row)| (id, row)))
@@ -34,8 +37,52 @@ impl Index {
         self.rows.is_empty()
     }
 
-    fn derive(j: &Journal, plan: &FrozenPlan) -> Result<Self, Denied> {
-        let mut index = Self::default();
+    fn check_blocked(
+        j: &Journal,
+        plan: &FrozenPlan,
+        blocked: &BTreeMap<DispatchId, Resolution>,
+        proofs: &Proofs,
+    ) -> Result<(), Denied> {
+        for (&id, (selected, deps)) in proofs {
+            if !blocked.contains_key(&id)
+                || !deps.get(1..).is_some_and(|rest| rest.contains(selected))
+            {
+                return Err(Denied::InvalidObligations);
+            }
+            dispatch::Approvals::check_dependencies(plan, id, deps)?;
+        }
+        // A missing slot is not evidence. Follow the selected edges to a failed
+        // slot, rejecting cycles even through edges absent from the public index.
+        let mut visited = BTreeMap::new();
+        for &start in blocked.keys() {
+            let mut id = start;
+            while blocked.contains_key(&id) {
+                if let Some(&previous) = visited.get(&id) {
+                    if previous == start {
+                        return Err(Denied::Blocked);
+                    }
+                    break;
+                }
+                visited.insert(id, start);
+                let step = plan.dispatch(id).ok_or(Denied::MissingObject)?;
+                id = proofs.get(&id).map(|p| p.0).or(step.requires).ok_or(Denied::Blocked)?;
+            }
+            if !blocked.contains_key(&id)
+                && j.slots.get(&id).is_none_or(|s| s.entry.outcome != "failed")
+            {
+                return Err(Denied::Blocked);
+            }
+        }
+        Ok(())
+    }
+
+    fn derive(
+        j: &Journal,
+        plan: &FrozenPlan,
+        proofs: &Proofs,
+    ) -> Result<(Rows, BTreeMap<DispatchId, Resolution>), Denied> {
+        let mut rows = Rows::new();
+        let mut blocked = BTreeMap::new();
         for id in plan.dispatch_ids() {
             let step = plan.dispatch(id).ok_or(Denied::MissingObject)?;
             let value = if let Some(slot) = j.slots.get(&id) {
@@ -52,43 +99,33 @@ impl Index {
             {
                 continue;
             } else {
-                // Frozen prerequisites can point forward. Stop at the first journal
-                // record or a chain already proven to end in a definitive refusal.
-                let mut next = id;
-                while !index.blocked.contains_key(&next) {
-                    if let Some(slot) = j.slots.get(&next) {
-                        if slot.entry.outcome != "failed" {
-                            return Err(Denied::Blocked);
-                        }
-                        break;
-                    }
-                    let missing = plan.dispatch(next).ok_or(Denied::MissingObject)?;
-                    if j.reductions.contains_key(&next) || j.retained.contains_key(&next) {
-                        return Err(Denied::Blocked);
-                    }
-                    index.blocked.insert(
-                        next,
-                        Resolution {
-                            action: missing.action().into(),
-                            instance: missing.instance,
-                            intent: missing.version.clone(),
-                            mode: "blocked".into(),
-                        },
-                    );
-                    next = missing.requires.ok_or(Denied::Blocked)?;
+                if j.reductions.contains_key(&id) {
+                    return Err(Denied::Blocked);
                 }
+                blocked.insert(
+                    id,
+                    Resolution {
+                        action: step.action().into(),
+                        instance: step.instance,
+                        intent: step.version.clone(),
+                        mode: "blocked".into(),
+                    },
+                );
                 Obligation { dispatch: None, reason: Reason::Blocked }
             };
-            if index.rows.insert(step.resource, value).is_some() {
+            if rows.insert(step.resource, value).is_some() {
                 return Err(Denied::InvalidObligations);
             }
         }
-        Ok(index)
+        Self::check_blocked(j, plan, &blocked, proofs)?;
+        Ok((rows, blocked))
     }
 
     pub(super) fn settled(&self, j: &Journal, plan: &FrozenPlan) -> Result<(), Denied> {
+        let (rows, blocked) = Self::derive(j, plan, &self.proofs)?;
         if self.rows.values().any(|r| r.reason == Reason::Unknown)
-            || *self != Self::derive(j, plan)?
+            || self.rows != rows
+            || self.blocked != blocked
         {
             return Err(Denied::Blocked);
         }
@@ -115,7 +152,6 @@ impl Index {
         let mut blocked = 0;
         for (&id, r) in &self.blocked {
             let step = plan.dispatch(id).ok_or(Error::Recovery)?;
-            let dep = step.requires.ok_or(Error::Recovery)?;
             if j.slots.contains_key(&id)
                 || j.reductions.contains_key(&id)
                 || j.retained.contains_key(&id)
@@ -124,8 +160,6 @@ impl Index {
                 || r.action != step.action()
                 || r.instance != step.instance
                 || self.rows.get(&step.resource).is_none_or(|row| row.reason != Reason::Blocked)
-                || !(self.blocked.contains_key(&dep)
-                    || j.slots.get(&dep).is_some_and(|s| s.entry.outcome == "failed"))
             {
                 return Err(Error::Recovery);
             }
@@ -134,7 +168,7 @@ impl Index {
         if blocked != self.rows.values().filter(|row| row.reason == Reason::Blocked).count() {
             return Err(Error::Recovery);
         }
-        Ok(())
+        Self::check_blocked(j, plan, &self.blocked, &self.proofs).map_err(|_| Error::Recovery)
     }
 }
 
@@ -145,20 +179,42 @@ impl Registry {
         plan: &FrozenPlan,
         clock: impl FnOnce() -> u64,
     ) -> Result<ObligationUpdate, Error> {
+        self.propose_obligations(g, plan, None, clock)
+    }
+
+    pub(crate) fn settle_outstanding(
+        &self,
+        g: &Grant,
+        plan: &FrozenPlan,
+        proofs: Proofs,
+        clock: &dyn Fn() -> u64,
+    ) -> Result<(), Error> {
+        let update = self.propose_obligations(g, plan, Some(&proofs), clock)?;
+        self.replace_obligations(g, plan, &update, Some(proofs), clock)?;
+        Ok(())
+    }
+
+    fn propose_obligations(
+        &self,
+        g: &Grant,
+        plan: &FrozenPlan,
+        proofs: Option<&Proofs>,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<ObligationUpdate, Error> {
         self.read(|s| {
             s.check_writer(g, clock())?;
             g.authorize(Action::Observe, plan.operation(), None, None)?;
             let book = s.ledger.as_ref().ok_or(Refusal::BoundsPending)?;
             let work = book.checked(g, plan)?;
             let journal = &work.journal;
-            let index = Index::derive(journal, plan)?;
+            let (rows, _) =
+                Index::derive(journal, plan, proofs.unwrap_or(&journal.obligations.proofs))?;
             Ok(ObligationUpdate {
                 operation: plan.operation(),
                 phase: if g.mode == Mode::RecoveryOnly { "recovering" } else { "reserved" }.into(),
                 expected_journal: dispatch::journal_root(journal.slots.values().map(|s| &s.entry))?,
                 expected_root: journal.obligations.root()?,
-                entries: index
-                    .rows
+                entries: rows
                     .into_iter()
                     .map(|(key, value)| ObligationEntry { key, value })
                     .collect(),
@@ -173,6 +229,17 @@ impl Registry {
         g: &Grant,
         plan: &FrozenPlan,
         update: &ObligationUpdate,
+        clock: impl FnOnce() -> u64,
+    ) -> Result<Option<String>, Error> {
+        self.replace_obligations(g, plan, update, None, clock)
+    }
+
+    fn replace_obligations(
+        &self,
+        g: &Grant,
+        plan: &FrozenPlan,
+        update: &ObligationUpdate,
+        proofs: Option<Proofs>,
         clock: impl FnOnce() -> u64,
     ) -> Result<Option<String>, Error> {
         self.update(false, |s| {
@@ -197,19 +264,31 @@ impl Registry {
             if update.entries.len() as u64 > plan.resources() {
                 return Err(Denied::InvalidObligations.into());
             }
-            let index = Index::derive(j, plan)?;
-            if !index
-                .rows
+            let edges = proofs.as_ref().unwrap_or(&j.obligations.proofs);
+            let (rows, blocked) = Index::derive(j, plan, edges)?;
+            if !rows
                 .iter()
                 .map(|(&key, &value)| ObligationEntry { key, value })
                 .eq(update.entries.iter().copied())
             {
                 return Err(Denied::InvalidObligations.into());
             }
-            let root = index.root()?;
-            if index != j.obligations {
-                book.operations.get_mut(&g.stage).ok_or(Error::Recovery)?.journal.obligations =
-                    index;
+            let root = rows_root(&rows)?;
+            if rows != j.obligations.rows
+                || blocked != j.obligations.blocked
+                || *edges != j.obligations.proofs
+            {
+                let index = &mut book
+                    .operations
+                    .get_mut(&g.stage)
+                    .ok_or(Error::Recovery)?
+                    .journal
+                    .obligations;
+                index.rows = rows;
+                index.blocked = blocked;
+                if let Some(proofs) = proofs {
+                    index.proofs = proofs;
+                }
                 s.writer_changed = true;
             }
             Ok(root)

@@ -96,11 +96,13 @@ impl Calls<'_> {
             id,
             self.intent(id)?,
         )?;
-        field(approved.payload()?, "dependencies")?
+        let dependencies = field(approved.payload()?, "dependencies")?
             .array()?
             .iter()
             .map(|v| v.text()?.parse().map_err(|_| dispatch::Error::InvalidIndex))
-            .collect()
+            .collect::<Result<Vec<_>, _>>()?;
+        dispatch::Approvals::check_dependencies(self.reader.plan, id, &dependencies)?;
+        Ok(dependencies)
     }
 
     /// Reopen a pending or recovered call and authenticate each direct

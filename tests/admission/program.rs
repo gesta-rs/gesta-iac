@@ -8,6 +8,8 @@ use std::{cell::Cell, rc::Rc};
 
 #[path = "program/budget.rs"]
 mod budget;
+#[path = "program/edges.rs"]
+mod edges;
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]
 struct Queue {

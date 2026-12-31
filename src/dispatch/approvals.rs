@@ -12,6 +12,30 @@ pub struct Approvals {
 }
 
 impl Approvals {
+    // The v9 plan exposes only the first edge. For fan-in, bind the rest to
+    // the dispatch id so a keyless stage can verify a secondary blocker.
+    pub(crate) fn dependent_id(
+        operation: OperationId,
+        resource: ResourceId,
+        instance: crate::identity::InstanceId,
+        action: &str,
+        dependencies: &[DispatchId],
+    ) -> Result<DispatchId, Error> {
+        let bytes = serde_json::to_vec(&(
+            "gesta-prerequisites-v1",
+            operation,
+            resource,
+            instance,
+            action,
+            dependencies,
+        ))
+        .map_err(|_| Error::InvalidIndex)?;
+        index::finish(super::Sha256::default(), &bytes)
+            .get(..32)
+            .ok_or(Error::InvalidIndex)?
+            .parse()
+            .map_err(|_| Error::InvalidIndex)
+    }
     /// Records arrive in call order. Every prerequisite must already be in the batch,
     /// including the approved prior deletion of a delete-first replacement. Only the
     /// dispatch index sorts by id. Nothing is uploaded or reserved by this method.
@@ -62,6 +86,30 @@ impl Approvals {
                 .map_err(|_| Error::InvalidIndex)?,
         };
         Ok(Self { plan, frames, order })
+    }
+
+    pub(crate) fn check_dependencies(
+        plan: &FrozenPlan,
+        id: DispatchId,
+        dependencies: &[DispatchId],
+    ) -> Result<(), Error> {
+        let step = plan.dispatch(id).ok_or(Error::MissingObject)?;
+        if dependencies.first().copied() != step.requires
+            || dependencies.len() > 256
+            || !dependencies.is_sorted_by(|a, b| a < b)
+            || dependencies.iter().any(|&dep| dep == id || plan.dispatch(dep).is_none())
+            || dependencies.len() > 1
+                && Self::dependent_id(
+                    plan.operation(),
+                    step.resource,
+                    step.instance,
+                    step.action(),
+                    dependencies,
+                )? != id
+        {
+            return Err(Error::IntentMismatch);
+        }
+        Ok(())
     }
 
     pub fn plan(&self) -> &FrozenPlan {
