@@ -4,6 +4,7 @@
 
 mod capacity;
 mod grant;
+pub mod intent;
 mod local;
 mod references;
 pub use references::{Producer, ReferenceBindings, RegisteredSession};
