@@ -1,6 +1,8 @@
 //! Dispatch preparation. A public plan proves membership, not consent. Authenticate
 //! the exact sealed approval before comparing a provider's proposed action.
 mod approval;
+mod approvals;
+pub use approvals::Approvals;
 mod evidence;
 pub use evidence::*;
 mod index;
@@ -15,7 +17,9 @@ pub(crate) enum CheckpointBasis<'a> {
 pub use prior::{
     CheckpointProof, CopyObservation, PriorProof, RecoveredExisting, ResourceIndexPlan,
 };
-pub(crate) use prior::{digest, fields, read_path, replacement_pair, rows, visit_range, visit_unavailable};
+pub(crate) use prior::{
+    digest, fields, read_path, replacement_pair, rows, visit_range, visit_unavailable,
+};
 mod provider;
 use crate::{
     capacity::FrozenPlan,

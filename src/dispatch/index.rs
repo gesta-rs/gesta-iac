@@ -161,11 +161,19 @@ pub fn resolution_root<'a>(
 pub(crate) fn ordered_root<K: Copy + Ord + Serialize, V: Serialize>(
     entries: impl IntoIterator<Item = (K, V)>,
 ) -> Result<Option<String>, Error> {
+    ordered_pages(entries, None)
+}
+
+pub(crate) fn ordered_pages<K: Copy + Ord + Serialize, V: Serialize>(
+    entries: impl IntoIterator<Item = (K, V)>,
+    mut output: Option<&mut std::collections::BTreeMap<String, String>>,
+) -> Result<Option<String>, Error> {
     let mut level = pages(
         entries,
         br#"{"entries":["#,
         br#"],"kind":"leaf"}"#,
         |key, value| json!({"key": key, "value": value}),
+        &mut output,
     )?;
     while level.len() > 1 {
         level = pages(
@@ -173,6 +181,7 @@ pub(crate) fn ordered_root<K: Copy + Ord + Serialize, V: Serialize>(
             br#"{"children":["#,
             br#"],"kind":"branch"}"#,
             |first, page| json!({"first": first, "page": page}),
+            &mut output,
         )?;
     }
     Ok(level.pop().map(|(_, digest)| digest))
@@ -185,6 +194,7 @@ fn pages<K: Copy + Ord, V>(
     prefix: &[u8],
     suffix: &[u8],
     encode: impl Fn(K, V) -> Value,
+    output: &mut Option<&mut std::collections::BTreeMap<String, String>>,
 ) -> Result<Vec<(K, String)>, Error> {
     const MAX_BYTES: usize = 65_536;
     const MAX_ENTRIES: usize = 256;
@@ -194,7 +204,20 @@ fn pages<K: Copy + Ord, V>(
     let mut previous = None;
     let mut count = 0;
     let mut size = overhead;
+    let mut buffer = output.as_ref().map(|_| prefix.to_vec());
     let mut hash = Sha256::new_with_prefix(prefix);
+    let mut emit = |hash: Sha256, buffer: Option<Vec<u8>>| -> Result<String, Error> {
+        let digest = finish(hash, suffix);
+        if let (Some(pages), Some(mut bytes)) = (output.as_deref_mut(), buffer) {
+            if pages.len() >= 4096 {
+                return Err(Error::TooLarge);
+            }
+            bytes.extend_from_slice(suffix);
+            pages
+                .insert(digest.clone(), String::from_utf8(bytes).map_err(|_| Error::InvalidIndex)?);
+        }
+        Ok(digest)
+    };
     for (key, value) in entries {
         if previous.is_some_and(|prev| prev >= key) {
             return Err(Error::InvalidIndex);
@@ -207,7 +230,8 @@ fn pages<K: Copy + Ord, V>(
         if let Some(min) = first
             && (count == MAX_ENTRIES || size + 1 + bytes.len() > MAX_BYTES)
         {
-            pages.push((min, finish(hash, suffix)));
+            let completed = buffer.as_mut().map(|b| std::mem::replace(b, prefix.to_vec()));
+            pages.push((min, emit(hash, completed)?));
             count = 0;
             size = overhead;
             hash = Sha256::new_with_prefix(prefix);
@@ -216,14 +240,20 @@ fn pages<K: Copy + Ord, V>(
             first = Some(key);
         } else {
             hash.update(b",");
+            if let Some(b) = &mut buffer {
+                b.push(b',');
+            }
             size += 1;
         }
         hash.update(&bytes);
+        if let Some(b) = &mut buffer {
+            b.extend_from_slice(&bytes);
+        }
         size += bytes.len();
         count += 1;
     }
     if let Some(min) = first {
-        pages.push((min, finish(hash, suffix)));
+        pages.push((min, emit(hash, buffer)?));
     }
     Ok(pages)
 }

@@ -240,6 +240,63 @@ fn initial_create(test: impl Fn(&Registry, &Registry, Grant, Create<'_>)) {
 }
 
 #[test]
+fn sealed_approvals_preserve_call_order_across_sorted_pages() {
+    use gesta_iac::{
+        dispatch::Approvals,
+        identity::DispatchId,
+        record::{Map, Record, Value as Field},
+    };
+    initial_create(|_, _, _, c| {
+        let record = c.plan.open_intent(c.binding, c.key, c.dispatch, c.intent).unwrap();
+        let make = |n: usize, dependency: Option<usize>| {
+            let mut p = record.payload().unwrap().clone();
+            p.insert("dispatch".into(), Field::Text(format!("{n:032x}")));
+            p.insert("resource".into(), Field::Text(format!("{:032x}", n + 1024)));
+            p.insert(
+                "dependencies".into(),
+                Field::Array(
+                    dependency.map(|d| Field::Text(format!("{d:032x}"))).into_iter().collect(),
+                ),
+            );
+            Record::new("approved_intent", p, Map::new(), true).unwrap()
+        };
+        let op = c.plan.operation();
+        assert!(Approvals::seal(c.binding, c.key, op, [make(2, Some(1)), make(1, None)]).is_err());
+        assert!(Approvals::seal(c.binding, c.key, op, [make(2, None), make(2, None)]).is_err());
+        let batch = Approvals::seal(
+            c.binding,
+            c.key,
+            op,
+            (1..=257).rev().map(|n| make(n, (n < 257).then_some(n + 1))),
+        )
+        .unwrap();
+        let pages = batch.pages().unwrap();
+        let mut staged = BTreeMap::new();
+        for (id, bytes) in pages {
+            let page: Value = serde_json::from_slice(bytes).unwrap();
+            if let Some(children) = page["children"].as_array() {
+                assert!(
+                    children.iter().all(|edge| staged.contains_key(edge["page"].as_str().unwrap()))
+                );
+            }
+            staged.insert(id, bytes);
+        }
+        let plan = FrozenPlan::verify(c.binding.stage(), op, batch.plan().root().unwrap(), |id| {
+            staged.get(id).copied()
+        })
+        .unwrap();
+        assert_eq!(plan.resources(), 257);
+        let first: DispatchId = format!("{:032x}", 257).parse().unwrap();
+        let last: DispatchId = format!("{:032x}", 1).parse().unwrap();
+        assert_eq!(batch.order().first(), Some(&first));
+        assert_eq!(batch.order().last(), Some(&last));
+        let bytes = batch.intent(first).unwrap();
+        plan.open_intent(c.binding, c.key, first, bytes).unwrap();
+        assert!(plan.open_intent(c.binding, c.key, last, bytes).is_err());
+    });
+}
+
+#[test]
 fn create_journal_is_durable_but_not_a_replayable_dispatch_permit() {
     initial_create(|a, b, g, c| {
         let Create { binding, plan, key, intent, .. } = c;
