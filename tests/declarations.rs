@@ -96,10 +96,8 @@ fn same_named_parents_match_children_by_parent_id_and_reject_only_exact_duplicat
         (key(Some(id(2)), "data"), id(4)),
     ]);
     let matches = stack.match_declarations(&previous).unwrap();
-    let children: BTreeMap<_, _> = matches
-        .iter()
-        .filter_map(|item| Some((item.parent?.to_string(), item.existing)))
-        .collect();
+    let children: BTreeMap<_, _> =
+        matches.iter().filter_map(|item| Some((item.parent?.to_string(), item.existing))).collect();
     assert_eq!(children["Fake.Bucket=root"], Some(id(3)));
     assert_eq!(children["Fake.Queue=root"], Some(id(4)));
 
