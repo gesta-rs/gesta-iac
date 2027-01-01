@@ -116,6 +116,29 @@ fn check(action: &str, input: &Json) -> Result<Json> {
 }
 
 #[test]
+fn generated_state_cannot_be_copied_to_an_unsealed_stage() {
+    let step = cases(include_str!("../../tests/fixtures/m32-1/v9/steps.jsonl"))
+        .find(|s| s["case"] == "sealed-state-only")
+        .unwrap();
+    let input = &step["input"];
+    let version = text(&input["version"]);
+    let versions: Json =
+        serde_json::from_str(include_str!("../../tests/fixtures/m32-1/v9/versions.json")).unwrap();
+    let source = cases(IDENTITY).find(|case| case["input"]["record"] == versions[version]).unwrap();
+    let record = opened(&source["input"], None).unwrap();
+    assert_eq!(
+        field(record.payload().unwrap(), "id").unwrap().text().unwrap(),
+        text(&input["resource"])
+    );
+    let result = payload::validate(
+        "resource",
+        record.payload().unwrap(),
+        input["sealed_stage"].as_bool().unwrap(),
+    );
+    assert_eq!(result.unwrap_err().0, step["expect"]["error"]);
+}
+
+#[test]
 fn frozen_private_records_and_transport() {
     let mut failures = Vec::new();
     for file in [IDENTITY, JOURNAL, CAPACITY] {

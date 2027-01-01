@@ -60,6 +60,23 @@ fn apply(input: &Value) -> Result<Claim, Error> {
 }
 
 #[test]
+fn pending_declaration_blocks_a_second_operation_before_it_can_claim_another_id() {
+    let step: Value = include_str!("fixtures/m32-1/v9/steps.jsonl")
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|step| step["case"] == "pending-claim")
+        .unwrap();
+    let mut attempt = step["input"].clone();
+    let key = attempt.as_object_mut().unwrap().remove("key").unwrap();
+    attempt["stage"] = key["stage"].clone();
+    let prior = cases().find(|item| item["case"] == "race").unwrap();
+    let result = apply(
+        &json!({"action":"reserve","before":prior["input"]["before"],"key":key,"request":attempt}),
+    );
+    assert_eq!(result.unwrap_err().to_string(), step["expect"]["error"]);
+}
+
+#[test]
 fn v9_claim_transactions() {
     let mut checked = 0;
     for case in cases().filter(|case| case["check"] == "claim") {
