@@ -62,7 +62,7 @@ pub(super) fn has_registry(root: &Path) -> Result<bool, Error> {
     Ok(entry(&root.join(ADMIN))?.is_some())
 }
 
-fn require_file(path: &Path) -> Result<(), Error> {
+fn require_file(path: &Path) -> Result<fs::Metadata, Error> {
     let meta = entry(path)?.ok_or(Error::Recovery)?;
     if !meta.is_file() {
         return Err(Error::Recovery);
@@ -74,7 +74,7 @@ fn require_file(path: &Path) -> Result<(), Error> {
             return Err(Error::Recovery);
         }
     }
-    Ok(())
+    Ok(meta)
 }
 
 fn load(root: &Path, dir: &Path) -> Result<(State, Option<PathBuf>), Error> {

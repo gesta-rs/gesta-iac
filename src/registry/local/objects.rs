@@ -54,12 +54,7 @@ impl Objects {
             return Err(Error::Recovery);
         }
         self.edges.keys().try_fold(0u64, |total, id| {
-            let path = dir.join(id);
-            require_file(&path)?;
-            let len = File::open(path)
-                .and_then(|file| file.metadata())
-                .map_err(|_| Error::Recovery)?
-                .len();
+            let len = require_file(&dir.join(id))?.len();
             if len == 0 || len > MAX_FRAME as u64 {
                 return Err(Error::Recovery);
             }
@@ -147,8 +142,7 @@ fn read_file(dir: &Path, id: &str) -> Result<Vec<u8>, Error> {
         return Err(Error::Recovery);
     }
     let path = dir.join(id);
-    require_file(&path)?;
-    if fs::metadata(&path).map_err(|_| Error::Io)?.len() > MAX_FRAME as u64 {
+    if require_file(&path)?.len() > MAX_FRAME as u64 {
         return Err(Error::Recovery);
     }
     fs::read(path).map_err(|_| Error::Io)

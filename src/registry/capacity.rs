@@ -464,6 +464,9 @@ fn request(row: &Row) -> ClaimRequest {
 impl Registry {
     /// Install immutable store quotas and schema costs before the first operation. The
     /// store operator, not the deploying program, supplies these limits.
+    /// Retained stage data has a separate allowance of four times the stage
+    /// work pool. A new debit must fit alongside pinned and unreclaimed data.
+    /// A refusal does not prevent reading, recovering or reclaiming the stage.
     pub fn configure_capacity(
         &self,
         store: StoreId,
@@ -508,7 +511,8 @@ impl Registry {
         })
     }
 
-    /// Read the uncharged allowances. Only a successful debit reserves space.
+    /// Read the uncharged work pools. A new debit must also fit the retained-data
+    /// allowance. Only a successful debit reserves space.
     pub fn available_capacity(&self, store: StoreId, stage: StageId) -> Result<Quota, Error> {
         self.read(|s| {
             s.discover(Some(store))?;
