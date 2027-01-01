@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json};
 
+use crate::StageAddress;
 use crate::input::{Input, Reference, pick, references};
-use crate::names::StageId;
 use crate::seal::{KeyWrapper, Keyring, OpenKeyring, SealError};
 use crate::secret::{SECRET_KEY, Secret, secret_in};
 use crate::state::{Codec, OUTPUTS_NAME, StateStore, StoreError};
@@ -93,21 +93,45 @@ impl Record {
 /// record, which its last fully successful deploy wrote.
 #[derive(Clone, Debug)]
 pub struct StackRef {
-    pub(crate) fqn: String,
+    fqn: String,
 }
 
 impl StackRef {
-    /// The stage, as `stack/stage`.
+    pub(crate) fn new(
+        project: Option<&str>,
+        stack: &str,
+        stage: &str,
+        errors: &mut Vec<String>,
+    ) -> Self {
+        let mut fqn = match project {
+            Some(project) => format!("@{project}/{stack}/{stage}"),
+            None => format!("@{stack}/{stage}"),
+        };
+        if let Err(e) =
+            project.into_iter().chain([stack, stage]).try_for_each(crate::identity::check_name)
+        {
+            errors.push(format!("cannot reference {}: {e}", fqn.strip_prefix('@').unwrap_or(&fqn)));
+            // A slash inside a relative name must not turn it into a valid qualified read.
+            if stack.contains('/') || stage.contains('/') {
+                fqn = fqn.replace('/', "%2F");
+            }
+        }
+        Self { fqn }
+    }
+
+    /// The supplied spelling: `stack/stage` or `project/stack/stage`.
     pub fn stage(&self) -> &str {
         self.fqn.strip_prefix('@').unwrap_or(&self.fqn)
     }
 
     /// The output at `path`: its name, then keys and array indices inside its value, joined by
     /// `.` (`"url"`, `"routes.0"`). Read a secret output as an `Input<Secret>`; it arrives as a
-    /// [`Secret`] named `stack/stage:name`. Plans refuse a secret read as anything else, and a
+    /// [`Secret`] named `project/stack/stage:name`. Plans refuse a secret read as anything else, and a
     /// plain value read as a `Secret`.
     pub fn output<T: 'static>(&self, path: &str) -> Input<T> {
         Input::Ref(Reference {
+            target: None,
+            evaluation: None,
             fqn: self.fqn.clone(),
             path: path.split('.').map(str::to_owned).collect(),
             secret: TypeId::of::<T>() == TypeId::of::<Secret>(),
@@ -124,7 +148,7 @@ pub(crate) fn is_external(reference: &Reference) -> bool {
 /// A stage a plan read outputs from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Read {
-    /// `stack/stage`.
+    /// The resolved `project/stack/stage` address.
     pub stage: String,
     /// When its outputs record was written, in milliseconds since the Unix epoch.
     pub deployed_at_ms: u64,
@@ -145,24 +169,46 @@ impl Externals {
     }
 }
 
-/// Read every stage that the references in `json` point into, opening each outputs record with
-/// `wrappers`. Every problem is returned, so a plan reports them together.
-pub(crate) async fn read<'j, S: StateStore>(
-    store: &S,
+pub(crate) fn group<'j>(
+    project: &str,
     json: impl Iterator<Item = &'j Json>,
-    wrappers: &[&dyn KeyWrapper],
-) -> (Externals, Vec<String>) {
-    let mut by_stage: BTreeMap<String, Vec<Reference>> = BTreeMap::new();
+) -> (BTreeMap<StageAddress, Vec<Reference>>, Vec<String>) {
+    let mut by_stage: BTreeMap<StageAddress, Vec<Reference>> = BTreeMap::new();
+    let mut errors = Vec::new();
     for reference in json.flat_map(references).filter(is_external) {
-        let refs = by_stage.entry(reference.fqn.clone()).or_default();
+        let name = reference.fqn.strip_prefix('@').unwrap_or(&reference.fqn);
+        let address = match name.split_once('/') {
+            Some((stack, stage)) if !stage.contains('/') => {
+                StageAddress::in_project(project, stack, stage)
+            }
+            _ => name.parse(),
+        };
+        let Ok(address) = address else {
+            errors.push(format!(
+                "{name:?} is not a stage (write it as stack/stage or project/stack/stage)"
+            ));
+            continue;
+        };
+        let refs = by_stage.entry(address).or_default();
         if !refs.contains(&reference) {
             refs.push(reference);
         }
     }
+    (by_stage, errors)
+}
+
+/// Read every stage that the references in `json` point into, opening each outputs record with
+/// `wrappers`. Every problem is returned, so a plan reports them together.
+pub(crate) async fn read<'j, S: StateStore>(
+    store: &S,
+    project: &str,
+    json: impl Iterator<Item = &'j Json>,
+    wrappers: &[&dyn KeyWrapper],
+) -> (Externals, Vec<String>) {
+    let (by_stage, mut errors) = group(project, json);
     let mut externals = Externals::default();
-    let mut errors = Vec::new();
-    for (fqn, refs) in by_stage {
-        match read_stage(store, &fqn, &refs, wrappers).await {
+    for (stage, refs) in by_stage {
+        match read_stage(store, stage, &refs, wrappers).await {
             Ok((values, read)) => {
                 externals.values.extend(values);
                 externals.reads.push(read);
@@ -175,15 +221,10 @@ pub(crate) async fn read<'j, S: StateStore>(
 
 async fn read_stage<S: StateStore>(
     store: &S,
-    fqn: &str,
+    stage: StageAddress,
     refs: &[Reference],
     wrappers: &[&dyn KeyWrapper],
 ) -> Result<(BTreeMap<Reference, Json>, Read), Vec<String>> {
-    let name = fqn.strip_prefix('@').unwrap_or(fqn);
-    let stage = name
-        .split_once('/')
-        .and_then(|(stack, stage)| StageId::new(stack, stage).ok())
-        .ok_or_else(|| vec![format!("{name:?} is not a stage (write it as stack/stage)")])?;
     let one = |message: String| vec![message];
     // A stage marked as moved is read where it went, never here.
     match store.moved(&stage).await {
@@ -244,7 +285,7 @@ async fn read_stage<S: StateStore>(
 
 /// The value `reference` reads from `record`, and whether it is a secret.
 fn resolve(
-    stage: &StageId,
+    stage: &StageAddress,
     record: &Record,
     reference: &Reference,
 ) -> Result<(Json, bool), String> {

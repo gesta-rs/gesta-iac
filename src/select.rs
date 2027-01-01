@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::str::FromStr;
 
+use crate::StageAddress;
 use crate::engine::Error;
-use crate::names::StageId;
 use crate::secret::SecretError;
 use crate::secrets::Secrets;
 use crate::state::{History, LocalFileStore, Lock, StateStore, StoreError};
@@ -342,73 +342,73 @@ impl SelectedStore {
 pub trait DynStore {
     fn dyn_lock(
         &self,
-        stage: StageId,
+        stage: StageAddress,
         holder: String,
     ) -> BoxFuture<'_, Result<Lock<'_>, StoreError>>;
     fn dyn_list<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
     ) -> BoxFuture<'a, Result<BTreeMap<String, Vec<u8>>, StoreError>>;
     fn dyn_put<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         fqn: &'a str,
         row: &'a [u8],
     ) -> BoxFuture<'a, Result<(), StoreError>>;
     fn dyn_delete<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         fqn: &'a str,
     ) -> BoxFuture<'a, Result<(), StoreError>>;
     fn dyn_keyring<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>>;
     fn dyn_put_keyring<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         keyring: &'a [u8],
     ) -> BoxFuture<'a, Result<(), StoreError>>;
     fn dyn_outputs<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>>;
     fn dyn_put_outputs<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         record: &'a [u8],
     ) -> BoxFuture<'a, Result<(), StoreError>>;
     fn dyn_delete_outputs<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
     ) -> BoxFuture<'a, Result<(), StoreError>>;
     fn dyn_force_unlock<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
     ) -> BoxFuture<'a, Result<Option<String>, StoreError>>;
     fn dyn_moved<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
     ) -> BoxFuture<'a, Result<Option<String>, StoreError>>;
     fn dyn_set_moved<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         to: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), StoreError>>;
     fn dyn_migrated<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         from: &'a str,
     ) -> BoxFuture<'a, Result<(), StoreError>>;
     fn dyn_history<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         before: Option<u64>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<History>, StoreError>>;
     fn dyn_reseal_entry<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         seq: u64,
         bytes: &'a [u8],
     ) -> BoxFuture<'a, Result<(), StoreError>>;
@@ -417,20 +417,20 @@ pub trait DynStore {
 impl<S: StateStore> DynStore for S {
     fn dyn_lock(
         &self,
-        stage: StageId,
+        stage: StageAddress,
         holder: String,
     ) -> BoxFuture<'_, Result<Lock<'_>, StoreError>> {
         Box::pin(async move { StateStore::lock(self, &stage, &holder).await })
     }
     fn dyn_list<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
     ) -> BoxFuture<'a, Result<BTreeMap<String, Vec<u8>>, StoreError>> {
         Box::pin(StateStore::list(self, stage))
     }
     fn dyn_put<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         fqn: &'a str,
         row: &'a [u8],
     ) -> BoxFuture<'a, Result<(), StoreError>> {
@@ -438,72 +438,72 @@ impl<S: StateStore> DynStore for S {
     }
     fn dyn_delete<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         fqn: &'a str,
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(StateStore::delete(self, stage, fqn))
     }
     fn dyn_keyring<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(StateStore::keyring(self, stage))
     }
     fn dyn_put_keyring<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         keyring: &'a [u8],
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(StateStore::put_keyring(self, stage, keyring))
     }
     fn dyn_outputs<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
     ) -> BoxFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(StateStore::outputs(self, stage))
     }
     fn dyn_put_outputs<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         record: &'a [u8],
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(StateStore::put_outputs(self, stage, record))
     }
     fn dyn_delete_outputs<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(StateStore::delete_outputs(self, stage))
     }
     fn dyn_force_unlock<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
     ) -> BoxFuture<'a, Result<Option<String>, StoreError>> {
         Box::pin(StateStore::force_unlock(self, stage))
     }
     fn dyn_moved<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
     ) -> BoxFuture<'a, Result<Option<String>, StoreError>> {
         Box::pin(StateStore::moved(self, stage))
     }
     fn dyn_set_moved<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         to: Option<&'a str>,
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(StateStore::set_moved(self, stage, to))
     }
     fn dyn_migrated<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         from: &'a str,
     ) -> BoxFuture<'a, Result<(), StoreError>> {
         Box::pin(StateStore::migrated(self, stage, from))
     }
     fn dyn_history<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         before: Option<u64>,
         limit: usize,
     ) -> BoxFuture<'a, Result<Option<History>, StoreError>> {
@@ -511,7 +511,7 @@ impl<S: StateStore> DynStore for S {
     }
     fn dyn_reseal_entry<'a>(
         &'a self,
-        stage: &'a StageId,
+        stage: &'a StageAddress,
         seq: u64,
         bytes: &'a [u8],
     ) -> BoxFuture<'a, Result<(), StoreError>> {
@@ -520,48 +520,48 @@ impl<S: StateStore> DynStore for S {
 }
 
 impl StateStore for Box<dyn DynStore> {
-    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+    async fn lock(&self, stage: &StageAddress, holder: &str) -> Result<Lock<'_>, StoreError> {
         DynStore::dyn_lock(self.as_ref(), stage.clone(), holder.to_owned()).await
     }
-    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+    async fn list(&self, stage: &StageAddress) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         DynStore::dyn_list(self.as_ref(), stage).await
     }
-    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+    async fn put(&self, stage: &StageAddress, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         DynStore::dyn_put(self.as_ref(), stage, fqn, row).await
     }
-    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+    async fn delete(&self, stage: &StageAddress, fqn: &str) -> Result<(), StoreError> {
         DynStore::dyn_delete(self.as_ref(), stage, fqn).await
     }
-    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn keyring(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         DynStore::dyn_keyring(self.as_ref(), stage).await
     }
-    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+    async fn put_keyring(&self, stage: &StageAddress, keyring: &[u8]) -> Result<(), StoreError> {
         DynStore::dyn_put_keyring(self.as_ref(), stage, keyring).await
     }
-    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn outputs(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         DynStore::dyn_outputs(self.as_ref(), stage).await
     }
-    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
+    async fn put_outputs(&self, stage: &StageAddress, record: &[u8]) -> Result<(), StoreError> {
         DynStore::dyn_put_outputs(self.as_ref(), stage, record).await
     }
-    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
+    async fn delete_outputs(&self, stage: &StageAddress) -> Result<(), StoreError> {
         DynStore::dyn_delete_outputs(self.as_ref(), stage).await
     }
-    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn force_unlock(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         DynStore::dyn_force_unlock(self.as_ref(), stage).await
     }
-    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn moved(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         DynStore::dyn_moved(self.as_ref(), stage).await
     }
-    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
+    async fn set_moved(&self, stage: &StageAddress, to: Option<&str>) -> Result<(), StoreError> {
         DynStore::dyn_set_moved(self.as_ref(), stage, to).await
     }
-    async fn migrated(&self, stage: &StageId, from: &str) -> Result<(), StoreError> {
+    async fn migrated(&self, stage: &StageAddress, from: &str) -> Result<(), StoreError> {
         DynStore::dyn_migrated(self.as_ref(), stage, from).await
     }
     async fn history(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         before: Option<u64>,
         limit: usize,
     ) -> Result<Option<History>, StoreError> {
@@ -569,7 +569,7 @@ impl StateStore for Box<dyn DynStore> {
     }
     async fn reseal_entry(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         seq: u64,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
@@ -578,48 +578,48 @@ impl StateStore for Box<dyn DynStore> {
 }
 
 impl StateStore for SelectedStore {
-    async fn lock(&self, stage: &StageId, holder: &str) -> Result<Lock<'_>, StoreError> {
+    async fn lock(&self, stage: &StageAddress, holder: &str) -> Result<Lock<'_>, StoreError> {
         DynStore::dyn_lock(self.store()?, stage.clone(), holder.to_owned()).await
     }
-    async fn list(&self, stage: &StageId) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
+    async fn list(&self, stage: &StageAddress) -> Result<BTreeMap<String, Vec<u8>>, StoreError> {
         self.store()?.dyn_list(stage).await
     }
-    async fn put(&self, stage: &StageId, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
+    async fn put(&self, stage: &StageAddress, fqn: &str, row: &[u8]) -> Result<(), StoreError> {
         self.store()?.dyn_put(stage, fqn, row).await
     }
-    async fn delete(&self, stage: &StageId, fqn: &str) -> Result<(), StoreError> {
+    async fn delete(&self, stage: &StageAddress, fqn: &str) -> Result<(), StoreError> {
         self.store()?.dyn_delete(stage, fqn).await
     }
-    async fn keyring(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn keyring(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         self.store()?.dyn_keyring(stage).await
     }
-    async fn put_keyring(&self, stage: &StageId, keyring: &[u8]) -> Result<(), StoreError> {
+    async fn put_keyring(&self, stage: &StageAddress, keyring: &[u8]) -> Result<(), StoreError> {
         self.store()?.dyn_put_keyring(stage, keyring).await
     }
-    async fn outputs(&self, stage: &StageId) -> Result<Option<Vec<u8>>, StoreError> {
+    async fn outputs(&self, stage: &StageAddress) -> Result<Option<Vec<u8>>, StoreError> {
         self.store()?.dyn_outputs(stage).await
     }
-    async fn put_outputs(&self, stage: &StageId, record: &[u8]) -> Result<(), StoreError> {
+    async fn put_outputs(&self, stage: &StageAddress, record: &[u8]) -> Result<(), StoreError> {
         self.store()?.dyn_put_outputs(stage, record).await
     }
-    async fn delete_outputs(&self, stage: &StageId) -> Result<(), StoreError> {
+    async fn delete_outputs(&self, stage: &StageAddress) -> Result<(), StoreError> {
         self.store()?.dyn_delete_outputs(stage).await
     }
-    async fn force_unlock(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn force_unlock(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         self.store()?.dyn_force_unlock(stage).await
     }
-    async fn moved(&self, stage: &StageId) -> Result<Option<String>, StoreError> {
+    async fn moved(&self, stage: &StageAddress) -> Result<Option<String>, StoreError> {
         self.store()?.dyn_moved(stage).await
     }
-    async fn set_moved(&self, stage: &StageId, to: Option<&str>) -> Result<(), StoreError> {
+    async fn set_moved(&self, stage: &StageAddress, to: Option<&str>) -> Result<(), StoreError> {
         self.store()?.dyn_set_moved(stage, to).await
     }
-    async fn migrated(&self, stage: &StageId, from: &str) -> Result<(), StoreError> {
+    async fn migrated(&self, stage: &StageAddress, from: &str) -> Result<(), StoreError> {
         self.store()?.dyn_migrated(stage, from).await
     }
     async fn history(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         before: Option<u64>,
         limit: usize,
     ) -> Result<Option<History>, StoreError> {
@@ -627,7 +627,7 @@ impl StateStore for SelectedStore {
     }
     async fn reseal_entry(
         &self,
-        stage: &StageId,
+        stage: &StageAddress,
         seq: u64,
         bytes: &[u8],
     ) -> Result<(), StoreError> {

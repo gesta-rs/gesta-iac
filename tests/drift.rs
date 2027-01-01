@@ -43,7 +43,7 @@ fn a_read_after_a_clean_deploy_equals_the_stored_attributes() {
     assert_eq!(drift.exit_code(), 0);
     assert_eq!(
         drift.to_string(),
-        "Drift for app/test:\n  in sync  logs    Fake.Bucket\n  in sync  photos  Fake.Bucket\n  \
+        "Drift for default/app/test:\n  in sync  logs    Fake.Bucket\n  in sync  photos  Fake.Bucket\n  \
          in sync  thumbs  Fake.Function\n3 in sync.\n"
     );
     // Reading changes nothing.
@@ -58,7 +58,7 @@ fn drift_reports_each_change_made_outside_gesta() {
     assert_eq!(verdict(&drift, "logs"), Verdict::Missing);
     assert_eq!(
         drift.to_string(),
-        "Drift for app/test:\n  \
+        "Drift for default/app/test:\n  \
          missing  logs    Fake.Bucket\n  \
          drifted  photos  Fake.Bucket    tags: [] → [\"x\"]\n  \
          drifted  thumbs  Fake.Function  memory: 128 → 512\n\

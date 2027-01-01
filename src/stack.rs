@@ -1,15 +1,21 @@
 //! The program's side: declaring resources and outputs.
 
+mod declarations;
+use declarations::Declarations;
+pub use declarations::{DeclarationMatch, Scope};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::Arc;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
+use crate::StageAddress;
 use crate::generated::{GeneratedSecret, MAX_GENERATED_BYTES, MIN_GENERATED_BYTES, generate};
 use crate::input::{Input, Reference, references, resolve_known};
-use crate::names::{StageId, check_id};
+use crate::names::check_id;
 use crate::outputs::{self, Read, StackRef, is_external};
 use crate::resource::Resource;
 use crate::seal::KeyWrapper;
@@ -23,8 +29,9 @@ pub struct Declared {
     pub fqn: String,
     pub resource_type: &'static str,
     pub props: Json,
-    /// The resources its props reference, sorted.
+    /// Legacy names for flat providers. Use [`DeclarationMatch::upstream`] for typed edges.
     pub upstream: Vec<String>,
+    typed_upstream: Vec<crate::identity::ResourcePath>,
     /// See [`Stack::retain`] and [`Stack::protect`].
     pub removal: Removal,
 }
@@ -39,7 +46,7 @@ pub struct Declared {
 /// duplicate ids, unserializable props) are collected and reported together when planning.
 #[derive(Debug)]
 pub struct Stack {
-    stage: StageId,
+    stage: StageAddress,
     dev: bool,
     resources: Vec<Declared>,
     outputs: BTreeMap<String, Json>,
@@ -50,14 +57,27 @@ pub struct Stack {
     /// The generated secrets in state, by fqn: a later run declaring the same one gets its value.
     stored: BTreeMap<String, GeneratedSecret>,
     /// The generated secrets declared, by the SHA-256 of their value.
-    generated: BTreeMap<String, String>,
-    /// What each [`Stack::handle`] named: the fqn and the resource type.
-    handles: Vec<(String, &'static str)>,
+    generated: BTreeMap<String, Handle<GeneratedSecret>>,
+    declarations: Declarations,
+}
+
+/// A project selected for output reads in the same store. See [`Stack::project`].
+pub struct ProjectRef<'a> {
+    project: &'a str,
+    errors: &'a mut Vec<String>,
+}
+
+impl ProjectRef<'_> {
+    /// Reference a stage in the selected project, even when its name matches
+    /// a stage in the caller's project.
+    pub fn reference(&mut self, stack: &str, stage: &str) -> StackRef {
+        StackRef::new(Some(self.project), stack, stage, self.errors)
+    }
 }
 
 impl Stack {
     /// An empty stack for `stage`, whose secrets come from the process environment.
-    pub fn new(stage: StageId) -> Self {
+    pub fn new(stage: StageAddress) -> Self {
         Self {
             stage,
             dev: false,
@@ -68,12 +88,12 @@ impl Stack {
             sealed: false,
             stored: BTreeMap::new(),
             generated: BTreeMap::new(),
-            handles: Vec::new(),
+            declarations: Declarations::new(),
         }
     }
 
     /// The stack for a stage whose state is sealed or not, and holds `rows`.
-    pub(crate) fn from_state(stage: StageId, sealed: bool, rows: &[ResourceState]) -> Self {
+    pub(crate) fn from_state(stage: StageAddress, sealed: bool, rows: &[ResourceState]) -> Self {
         crate::generated::remember_values(rows);
         let stored = rows
             .iter()
@@ -98,7 +118,7 @@ impl Stack {
     }
 
     /// A stack declared to run locally (e.g. under `wrangler dev`), never deployed.
-    pub fn for_dev(stage: StageId) -> Self {
+    pub fn for_dev(stage: StageAddress) -> Self {
         Self { dev: true, ..Self::new(stage) }
     }
 
@@ -108,7 +128,7 @@ impl Stack {
         self.dev
     }
 
-    pub fn stage(&self) -> &StageId {
+    pub fn stage(&self) -> &StageAddress {
         &self.stage
     }
 
@@ -118,25 +138,28 @@ impl Stack {
         self.errors.push(message.into());
     }
 
-    /// Declare a resource under `id` (unique in the stack; `/` separates namespaces).
+    /// Declare a root resource. The type and decoded name identify a sibling.
+    /// A slash belongs to the name. Use [`Stack::children`] for a parent relationship.
     pub fn add<R: Resource>(&mut self, id: &str, props: R) -> Handle<R> {
-        let handle = Handle { fqn: id.to_owned(), _resource: PhantomData };
-        if let Err(e) = check_id(id) {
-            self.errors.push(e.to_string());
+        let handle = self.handle(id);
+        self.declare(handle, props)
+    }
+
+    fn declare<R: Resource>(&mut self, handle: Handle<R>, props: R) -> Handle<R> {
+        let Some(path) = handle.path.as_deref() else { return handle };
+        let id = handle.fqn.as_str();
+        if !self.declarations.begin(path) {
+            self.errors.push(format!("resource {id:?} is declared twice at {path}"));
             return handle;
         }
-        if self.resources.iter().any(|r| r.fqn == id) {
-            self.errors.push(format!("resource {id:?} is declared twice"));
-            return handle;
-        }
-        let props = match serde_json::to_value(&props) {
+        let mut props = match serde_json::to_value(&props) {
             Ok(props) => props,
             Err(e) => {
                 self.errors.push(format!("cannot encode the props of {id:?}: {e}"));
                 return handle;
             }
         };
-        let mut upstream = match self.upstream_of(id, &props) {
+        let mut typed_upstream = match self.upstream_of(id, &mut props) {
             Ok(upstream) => upstream,
             Err(e) => {
                 self.errors.push(e);
@@ -144,17 +167,20 @@ impl Stack {
             }
         };
         // A generated secret in the props: apply it first, so its value is kept before use.
-        for fqn in self.generated_in(&props) {
-            if !upstream.contains(&fqn) {
-                upstream.push(fqn);
-            }
-        }
+        typed_upstream.extend(self.generated_in(&props));
+        let mut upstream: Vec<_> = typed_upstream
+            .iter()
+            .filter_map(|path| path.segments().last().map(|s| s.name.as_str().to_owned()))
+            .collect();
         upstream.sort();
+        upstream.dedup();
+        self.declarations.bind(path, self.resources.len());
         self.resources.push(Declared {
             fqn: id.to_owned(),
             resource_type: R::TYPE,
             props,
             upstream,
+            typed_upstream: typed_upstream.into_iter().collect(),
             removal: Removal::Destroy,
         });
         handle
@@ -165,7 +191,7 @@ impl Stack {
     /// does not delete it either. To lift it, deploy without this call (with the resource still
     /// declared), or run the CLI's `unprotect` command.
     pub fn protect<R: Resource>(&mut self, handle: &Handle<R>) {
-        self.set_removal(&handle.fqn, Removal::Protect);
+        self.set_removal(handle, Removal::Protect);
     }
 
     /// Retain a resource: a plan that no longer declares it, or `destroy`, forgets it instead of
@@ -174,12 +200,18 @@ impl Stack {
     /// deletes first is refused. The policy is kept in its state, like
     /// [`protect`](Stack::protect)'s; deploying without this call lifts it.
     pub fn retain<R: Resource>(&mut self, handle: &Handle<R>) {
-        self.set_removal(&handle.fqn, Removal::Retain);
+        self.set_removal(handle, Removal::Retain);
     }
 
-    fn set_removal(&mut self, fqn: &str, removal: Removal) {
+    fn set_removal<R>(&mut self, handle: &Handle<R>, removal: Removal) {
         let verb = if removal == Removal::Protect { "protect" } else { "retain" };
-        match self.resources.iter_mut().find(|r| r.fqn == fqn) {
+        let fqn = &handle.fqn;
+        if !self.declarations.owns(handle) {
+            self.error(format!("cannot {verb} {fqn:?} through a foreign or invalid handle"));
+            return;
+        }
+        let index = handle.path.as_deref().and_then(|path| self.declarations.index(path));
+        match index.and_then(|i| self.resources.get_mut(i)) {
             Some(resource) if resource.removal.is_destroy() || resource.removal == removal => {
                 resource.removal = removal
             }
@@ -231,8 +263,8 @@ impl Stack {
             }),
         };
         let handle = Secret::new(id, value.clone());
-        self.add(id, secret.with_value(value));
-        self.generated.insert(handle.sha256().to_owned(), id.to_owned());
+        let declaration = self.add(id, secret.with_value(value));
+        self.generated.insert(handle.sha256().to_owned(), declaration);
         handle
     }
 
@@ -252,8 +284,10 @@ impl Stack {
         }
         // A generated secret's output resolves from its row, so it exists once that does.
         let value = match self.generated.get(secret.sha256()) {
-            Some(fqn) => serde_json::to_value(Input::<Secret>::Ref(Reference {
-                fqn: fqn.clone(),
+            Some(handle) => serde_json::to_value(Input::<Secret>::Ref(Reference {
+                evaluation: None,
+                target: handle.path.clone(),
+                fqn: handle.fqn.clone(),
                 path: vec!["secret".to_owned()],
                 secret: false,
                 recorded: false,
@@ -270,15 +304,20 @@ impl Stack {
         }
     }
 
+    /// Select another project for a reference, as in
+    /// `stack.project("platform").reference("storage", "prod")`.
+    /// This neither creates a project nor changes the declaring stack's project.
+    pub fn project<'a>(&'a mut self, project: &'a str) -> ProjectRef<'a> {
+        ProjectRef { project, errors: &mut self.errors }
+    }
+
     /// Another stage's outputs: `stack.reference("bank", "prod").output::<String>("url")` is an
     /// [`Input`] that plans resolve from that stage's outputs record, which its last fully
     /// successful deploy wrote. The record is opened with this run's keys, so one of them must
-    /// be in the other stage's keyring. A bad stack or stage name is a stack error.
+    /// be in the other stage's keyring. The stage belongs to this stack's project.
+    /// Use [`Self::project`] to qualify it. Invalid names are stack errors.
     pub fn reference(&mut self, stack: &str, stage: &str) -> StackRef {
-        if let Err(e) = StageId::new(stack, stage) {
-            self.errors.push(format!("cannot reference {stack}/{stage}: {e}"));
-        }
-        StackRef { fqn: format!("@{stack}/{stage}") }
+        StackRef::new(None, stack, stage, &mut self.errors)
     }
 
     /// Publish a value after deploying, e.g. a URL. It may contain [`Handle::output`] references,
@@ -291,7 +330,7 @@ impl Stack {
                      run, so use Handle::output"
                 ));
             }
-            Ok(value) => match self.upstream_of(&format!("output {name:?}"), &value) {
+            Ok(mut value) => match self.upstream_of(&format!("output {name:?}"), &mut value) {
                 Ok(_) => {
                     self.outputs.insert(name.to_owned(), value);
                 }
@@ -302,8 +341,11 @@ impl Stack {
     }
 
     /// The generated secrets declared here whose [`Secret`] appears in `json`.
-    fn generated_in(&self, json: &Json) -> Vec<String> {
+    fn generated_in(&self, json: &Json) -> Vec<crate::identity::ResourcePath> {
         let mut found = Vec::new();
+        if self.generated.is_empty() {
+            return found;
+        }
         let mut stack = vec![json];
         while let Some(json) = stack.pop() {
             match json {
@@ -311,7 +353,7 @@ impl Stack {
                     let sha256 = map.get("sha256").and_then(Json::as_str);
                     let fqn = sha256.and_then(|sha256| self.generated.get(sha256));
                     match fqn.filter(|_| map.len() == 2 && map.contains_key("name")) {
-                        Some(fqn) => found.push(fqn.clone()),
+                        Some(handle) => found.extend(handle.path().cloned()),
                         None => stack.extend(map.values()),
                     }
                 }
@@ -322,20 +364,39 @@ impl Stack {
         found
     }
 
-    fn upstream_of(&self, who: &str, json: &Json) -> Result<Vec<String>, String> {
+    fn upstream_of(
+        &self,
+        who: &str,
+        json: &mut Json,
+    ) -> Result<BTreeSet<crate::identity::ResourcePath>, String> {
         let mut upstream = BTreeSet::new();
-        for Reference { fqn, recorded, .. } in references(json) {
-            // Another stage's outputs are read when planning, not deployed in this run, and a
-            // recorded reference reads state from before it: neither is a dependency.
-            if fqn.starts_with('@') || recorded {
-                continue;
+        let mut pending = vec![json];
+        while let Some(value) = pending.pop() {
+            match value {
+                Json::Object(map) if map.len() == 1 && map.contains_key(crate::REF_KEY) => {
+                    let Some(raw) = map.get_mut(crate::REF_KEY) else { continue };
+                    let reference = Reference::deserialize(&*raw)
+                        .map_err(|e| format!("{who} has an invalid reference: {e}"))?;
+                    if is_external(&reference)
+                        && reference.target.is_none()
+                        && reference.evaluation.is_none()
+                    {
+                        continue;
+                    }
+                    self.declarations.check_reference(who, &reference)?;
+                    if let Some(fields) = raw.as_object_mut() {
+                        fields.remove("evaluation");
+                    }
+                    if !reference.recorded {
+                        upstream.extend(reference.target.map(Arc::unwrap_or_clone));
+                    }
+                }
+                Json::Object(map) => pending.extend(map.values_mut()),
+                Json::Array(items) => pending.extend(items),
+                _ => {}
             }
-            if !self.resources.iter().any(|r| r.fqn == fqn) {
-                return Err(format!("{who} references {fqn:?}, which is not declared before it"));
-            }
-            upstream.insert(fqn);
         }
-        Ok(upstream.into_iter().collect())
+        Ok(upstream)
     }
 
     /// Whether any prop or output references another stage's outputs ([`Stack::reference`]).
@@ -353,7 +414,7 @@ impl Stack {
         keys: &[&dyn KeyWrapper],
     ) -> Result<Vec<Read>, Vec<String>> {
         let json = self.resources.iter().map(|d| &d.props).chain(self.outputs.values());
-        let (externals, errors) = outputs::read(store, json, keys).await;
+        let (externals, errors) = outputs::read(store, self.stage.project(), json, keys).await;
         if !errors.is_empty() {
             return Err(errors);
         }
@@ -386,57 +447,40 @@ impl Stack {
     /// then name each other. Planning checks that `fqn` is declared as an `R`. A
     /// [`Handle::output`] through it must still point backwards, like any other.
     pub fn handle<R: Resource>(&mut self, fqn: &str) -> Handle<R> {
-        self.handles.push((fqn.to_owned(), R::TYPE));
-        Handle { fqn: fqn.to_owned(), _resource: PhantomData }
+        self.reserve(None, fqn)
     }
 
-    /// Problems only the whole program shows: a [`Stack::handle`] naming nothing, or something of
-    /// another type, and a recorded reference to a resource that is not declared.
     pub(crate) fn whole_program_errors(&self) -> Vec<String> {
-        let mut errors = Vec::new();
-        let declared = |fqn: &str| self.resources.iter().find(|r| r.fqn == fqn);
-        for (fqn, resource_type) in &self.handles {
-            match declared(fqn) {
-                None => errors.push(format!(
-                    "a handle names {fqn:?} as a {resource_type}, but {fqn:?} is not declared"
-                )),
-                Some(found) if found.resource_type != *resource_type => errors.push(format!(
-                    "a handle names {fqn:?} as a {resource_type}, but it is declared as a {}",
-                    found.resource_type
-                )),
-                Some(_) => {}
-            }
-        }
-        for resource in &self.resources {
-            for reference in references(&resource.props).into_iter().filter(|r| r.recorded) {
-                let by_handle = self.handles.iter().any(|(fqn, _)| *fqn == reference.fqn);
-                if declared(&reference.fqn).is_none() && !by_handle {
-                    errors.push(format!(
-                        "{:?} has a recorded reference to {:?}, which is not declared",
-                        resource.fqn, reference.fqn
-                    ));
-                }
-            }
-        }
-        errors.dedup();
-        errors
+        self.declarations.unresolved()
     }
 }
 
 /// A declared resource, for referencing its attributes from other resources' props.
 #[derive(Debug)]
 pub struct Handle<R> {
+    evaluation: u64,
+    path: Option<Arc<crate::identity::ResourcePath>>,
     fqn: String,
     _resource: PhantomData<fn() -> R>,
 }
 
 impl<R> Clone for Handle<R> {
     fn clone(&self) -> Self {
-        Self { fqn: self.fqn.clone(), _resource: PhantomData }
+        Self {
+            fqn: self.fqn.clone(),
+            evaluation: self.evaluation,
+            path: self.path.clone(),
+            _resource: PhantomData,
+        }
     }
 }
 
 impl<R: Resource> Handle<R> {
+    /// The typed path reserved by this handle, absent for an invalid declaration.
+    pub fn path(&self) -> Option<&crate::identity::ResourcePath> {
+        self.path.as_deref()
+    }
+
     pub fn fqn(&self) -> &str {
         &self.fqn
     }
@@ -445,6 +489,8 @@ impl<R: Resource> Handle<R> {
     /// `"id"` or `"routes.0.pattern"`), for use as an [`Input`] in another resource's props.
     pub fn output<T>(&self, path: &str) -> Input<T> {
         Input::Ref(Reference {
+            target: self.path.clone(),
+            evaluation: std::num::NonZeroU64::new(self.evaluation),
             fqn: self.fqn.clone(),
             path: path.split('.').map(str::to_owned).collect(),
             secret: false,
@@ -458,6 +504,8 @@ impl<R: Resource> Handle<R> {
     /// `None` when the resource has no state yet, or no such attribute.
     pub fn recorded<T>(&self, path: &str) -> Input<Option<T>> {
         Input::Ref(Reference {
+            target: self.path.clone(),
+            evaluation: std::num::NonZeroU64::new(self.evaluation),
             fqn: self.fqn.clone(),
             path: path.split('.').map(str::to_owned).collect(),
             secret: false,

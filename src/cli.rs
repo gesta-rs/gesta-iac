@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 
+use crate::StageAddress;
 use crate::apply::Report;
 use crate::engine::{Engine, Error, Forgot, PlanOptions};
-use crate::names::StageId;
 use crate::nuke::NukeOptions;
 use crate::plan::{Action, Plan};
 use crate::resource::Providers;
@@ -110,6 +110,7 @@ pub async fn run(stack: &str, providers: Providers, program: impl Fn(&mut Stack)
 /// provider call (after `unlock`, since the interrupted run could not release its lock).
 pub struct Runner {
     stack: String,
+    project: String,
     providers: Providers,
     sources: Option<Box<SourcesFn>>,
     keys: Option<Box<KeysFn>>,
@@ -121,12 +122,20 @@ impl Runner {
     pub fn new(stack: impl Into<String>, providers: Providers) -> Self {
         Self {
             stack: stack.into(),
+            project: StageAddress::DEFAULT_PROJECT.into(),
             providers,
             sources: None,
             keys: None,
             env_source: true,
             selector: SelectedStore::new(STATE_DIR),
         }
+    }
+
+    /// Select the stack's project, `default` unless set. This does not create
+    /// a project. Legacy stage commands refuse any other project.
+    pub fn project(mut self, project: impl Into<String>) -> Self {
+        self.project = project.into();
+        self
     }
 
     /// Where state lives when neither `--state` nor `GESTA_STATE` says: `local` unless set.
@@ -151,7 +160,7 @@ impl Runner {
     /// order. A source may read its own credentials from the ones before it.
     pub fn secrets(
         mut self,
-        sources: impl Fn(&StageId) -> Vec<Box<dyn SecretSource>> + 'static,
+        sources: impl Fn(&StageAddress) -> Vec<Box<dyn SecretSource>> + 'static,
     ) -> Self {
         self.sources = Some(Box::new(sources));
         self
@@ -166,7 +175,7 @@ impl Runner {
     /// ```
     pub fn key_wrappers(
         mut self,
-        keys: impl Fn(&StageId) -> Vec<Box<dyn KeyWrapper>> + 'static,
+        keys: impl Fn(&StageAddress) -> Vec<Box<dyn KeyWrapper>> + 'static,
     ) -> Self {
         self.keys = Some(Box::new(keys));
         self
@@ -183,6 +192,7 @@ impl Runner {
         let engine = Engine::new(&self.selector, self.providers);
         let args: Vec<String> = std::env::args().skip(1).collect();
         let mut cli = Cli::new(&self.stack, &engine, &program)
+            .project(&self.project)
             .terminal(std::io::stdout().is_terminal())
             .selector(&self.selector);
         if let Some(sources) = &self.sources {
@@ -218,6 +228,7 @@ pub type PromptFn<'a> = dyn Fn(&str) -> std::io::Result<String> + 'a;
 /// embedding in a larger tool).
 pub struct Cli<'a, S> {
     stack: &'a str,
+    project: &'a str,
     engine: &'a Engine<S>,
     program: &'a dyn Fn(&mut Stack),
     terminal: bool,
@@ -233,6 +244,7 @@ impl<'a, S> Cli<'a, S> {
     pub fn new(stack: &'a str, engine: &'a Engine<S>, program: &'a dyn Fn(&mut Stack)) -> Self {
         Self {
             stack,
+            project: StageAddress::DEFAULT_PROJECT,
             engine,
             program,
             terminal: false,
@@ -242,6 +254,13 @@ impl<'a, S> Cli<'a, S> {
             prompt: None,
             selector: None,
         }
+    }
+
+    /// Select the project before resolving stage-specific sources and keys.
+    /// See [`Runner::project`].
+    pub fn project(mut self, project: &'a str) -> Self {
+        self.project = project;
+        self
     }
 
     /// Choose the store with `--state`, `GESTA_STATE` and `selector`'s default, once the
@@ -559,7 +578,7 @@ fn ask(prompt: &PromptFn<'_>, question: &str) -> Result<String, SealError> {
 
 /// Whether one of `keys` opens `keyring`. The keys remember what they opened, so opening the
 /// stage with them afterwards asks no service again.
-async fn opens(stage: &StageId, keyring: &Keyring, keys: &Keys) -> Result<bool, SealError> {
+async fn opens(stage: &StageAddress, keyring: &Keyring, keys: &Keys) -> Result<bool, SealError> {
     match OpenKeyring::open(stage, keyring.clone(), &keys.refs()).await {
         Ok(_) => Ok(true),
         Err(SealError::NoKey(_) | SealError::Unavailable(_)) => Ok(false),
@@ -568,7 +587,7 @@ async fn opens(stage: &StageId, keyring: &Keyring, keys: &Keys) -> Result<bool, 
 }
 
 /// A new passphrase, typed twice.
-fn new_passphrase(prompt: &PromptFn<'_>, stage: &StageId) -> Result<String, SealError> {
+fn new_passphrase(prompt: &PromptFn<'_>, stage: &StageAddress) -> Result<String, SealError> {
     let first = ask(prompt, &format!("New passphrase for {stage}: "))?;
     secret::remember(&first);
     if ask(prompt, "Again: ")? != first {
@@ -583,7 +602,7 @@ fn holds(keyring: Option<&Keyring>) -> String {
 
 /// What the keyring of `session`'s stage holds, after a change to it.
 fn print_keyring<S: StateStore>(session: &crate::engine::Session<'_, S>, out: &mut dyn Write) {
-    let (stage, keyring) = (session.stage(), session.keyring());
+    let (stage, keyring) = (session.address(), session.keyring());
     let warning = only_services(keyring);
     let _ = writeln!(out, "The keyring of {stage} holds {}.{warning}", holds(keyring));
 }
@@ -662,7 +681,7 @@ impl<S: StateStore> Cli<'_, S> {
             let _ = writeln!(out, "no stage: pass --stage, or set GESTA_STAGE\n\n{USAGE}");
             return 2;
         };
-        let stage = match StageId::new(self.stack, stage) {
+        let stage = match StageAddress::in_project(self.project, self.stack, &stage) {
             Ok(stage) => stage,
             Err(e) => {
                 let _ = writeln!(out, "{e}");
@@ -683,7 +702,7 @@ impl<S: StateStore> Cli<'_, S> {
     async fn command(
         &self,
         args: &Args,
-        stage: &StageId,
+        stage: &StageAddress,
         env: &Rc<Lookup>,
         input: &mut dyn BufRead,
         out: &mut dyn Write,
@@ -798,7 +817,7 @@ impl<S: StateStore> Cli<'_, S> {
     async fn in_session(
         &self,
         args: &Args,
-        stage: &StageId,
+        stage: &StageAddress,
         session: &mut crate::engine::Session<'_, S>,
         secrets: Rc<Secrets>,
         keys: Keys,
@@ -888,7 +907,7 @@ impl<S: StateStore> Cli<'_, S> {
         selector: &SelectedStore,
         from: StoreChoice,
         to: &str,
-        stage: &StageId,
+        stage: &StageAddress,
         secrets: &Secrets,
         yes: bool,
         input: &mut dyn BufRead,
@@ -945,7 +964,7 @@ impl<S: StateStore> Cli<'_, S> {
     fn new_keys(
         &self,
         secrets: &Secrets,
-        stage: &StageId,
+        stage: &StageAddress,
         opening: &mut Keys,
         adding: bool,
     ) -> Result<Keys, Error> {
@@ -978,7 +997,7 @@ impl<S: StateStore> Cli<'_, S> {
         out: &mut dyn Write,
         styles: Styles,
     ) -> Result<u8, Error> {
-        let stage = session.stage().clone();
+        let stage = session.address().clone();
         match command {
             // Handled before a session is opened.
             StateCommand::Keygen { .. }
@@ -1144,7 +1163,7 @@ async fn print_history<S: StateStore>(
     out: &mut dyn Write,
     styles: Styles,
 ) -> Result<u8, Error> {
-    let stage = session.stage();
+    let stage = session.address();
     let (mut shown, mut before) = (0usize, None);
     let _ = writeln!(out, "The version log of {stage}, newest first:");
     while shown < limit {

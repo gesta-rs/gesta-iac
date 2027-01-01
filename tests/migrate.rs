@@ -36,7 +36,7 @@ fn a_migrate_moves_the_stage_and_the_source_refuses_runs() {
 
     let refused = world.engine().open(&stage()).block_on().unwrap_err();
     assert!(matches!(refused, StoreError::Moved { .. }));
-    assert_eq!(refused.to_string(), "app/test moved to memory:b; set GESTA_STATE=memory:b");
+    assert_eq!(refused.to_string(), "default/app/test moved to memory:b; set GESTA_STATE=memory:b");
 
     // The target's log starts at its migrated entry: nothing before it is restorable.
     let history = target.history(&stage(), None, 100).block_on().unwrap().unwrap();
@@ -49,7 +49,7 @@ fn a_migrate_moves_the_stage_and_the_source_refuses_runs() {
     assert_eq!(
         refused.to_string(),
         format!(
-            "the log of app/test rebuilds it from seq {} on; seq {} is older than its window",
+            "the log of default/app/test rebuilds it from seq {} on; seq {} is older than its window",
             migrated.seq,
             migrated.seq - 1
         )
@@ -89,7 +89,7 @@ fn a_target_that_holds_the_stage_is_refused_and_nothing_changes() {
     let error = migrate(&world.store, FROM, &other.store, TO, &stage()).block_on().unwrap_err();
     assert_eq!(
         error.to_string(),
-        "app/test already holds state in memory:b; migrate moves a stage only into a store \
+        "default/app/test already holds state in memory:b; migrate moves a stage only into a store \
          where it holds none"
     );
     assert_eq!((held(&world.store), held(&other.store)), (source, target));
@@ -101,7 +101,10 @@ fn a_stage_with_no_state_is_not_migrated() {
     let error = migrate(&MemoryStore::new(), FROM, &MemoryStore::new(), TO, &stage())
         .block_on()
         .unwrap_err();
-    assert_eq!(error.to_string(), "app/test holds no state in memory:a; nothing to migrate");
+    assert_eq!(
+        error.to_string(),
+        "default/app/test holds no state in memory:a; nothing to migrate"
+    );
 }
 
 /// Crash the migrate after each of its writes, to either store, then run it again.

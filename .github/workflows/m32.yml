@@ -1,0 +1,30 @@
+name: M32 fixture contract
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  fixtures:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: m32-fixtures
+      - run: cargo test --locked --test m32_fixtures
+      - name: Compare the packaged contract with the pinned files
+        run: |
+          cargo package --locked --no-verify -p gesta-iac
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "gesta-iac").version')
+          root="gesta-iac-$version"
+          fixtures=tests/fixtures/m32-1/v9
+          unpack=$(mktemp -d)
+          tar -xzf "target/package/$root.crate" -C "$unpack"
+          diff -r "$fixtures" "$unpack/$root/$fixtures"

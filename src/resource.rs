@@ -15,6 +15,9 @@ use crate::names::{clean, physical_name};
 use crate::plan::Action;
 use crate::state::ResourceState;
 
+mod registered;
+pub(crate) use registered::Registered;
+
 /// A kind of infrastructure. The implementing type is the resource's *props*: what you declare.
 /// [`Resource::Attrs`] is what the provider reports back once it exists (ids, URLs, ...), and
 /// what other resources can reference with [`Handle::output`](crate::Handle::output).
@@ -160,8 +163,8 @@ pub(crate) enum Adopt {
 /// What a provider call is about: which stack, stage and resource, and which copy of it.
 #[derive(Clone, Debug)]
 pub struct Cx {
-    pub(crate) stack: String,
-    pub(crate) stage: String,
+    pub(crate) address: crate::StageAddress,
+    pub(crate) resource: Option<crate::identity::ResourceId>,
     pub(crate) fqn: String,
     pub(crate) instance_id: String,
     pub(crate) fresh: bool,
@@ -169,12 +172,22 @@ pub struct Cx {
 }
 
 impl Cx {
+    /// The project, stack and stage names for this call. Not an ownership marker.
+    pub fn address(&self) -> &crate::StageAddress {
+        &self.address
+    }
+
+    /// Stable across replacements. Legacy rows and discovery probes have no logical id.
+    pub fn resource_id(&self) -> Option<crate::identity::ResourceId> {
+        self.resource
+    }
+
     pub fn stack(&self) -> &str {
-        &self.stack
+        self.address.stack_name()
     }
 
     pub fn stage(&self) -> &str {
-        &self.stage
+        self.address.stage()
     }
 
     /// The resource's fully qualified name in the stack (its id, with any `/` namespaces).
@@ -193,7 +206,7 @@ impl Cx {
     /// at most `max_len` characters. Derived from the instance id, so it survives a crash: use it
     /// to find a resource a crashed run may already have created, instead of creating another.
     pub fn physical_name(&self, max_len: usize) -> String {
-        physical_name(&self.stack, &self.stage, &self.fqn, &self.instance_id, max_len)
+        physical_name(self.stack(), self.stage(), &self.fqn, &self.instance_id, max_len)
     }
 
     /// The instance id is new: no earlier call used it, so nothing named after it can exist. A
@@ -295,6 +308,17 @@ pub trait Provider<R: Resource>: 'static {
         attrs: Option<&R::Attrs>,
     ) -> impl Future<Output = Result<Observed<R::Attrs>, ProviderError>>;
 
+    /// Resolve an ambiguous dispatch by its pinned lookup and dispatch id. Presence or
+    /// absence alone proves neither success nor final failure. Without correlated evidence
+    /// leave the effect unresolved. A transport error is also inconclusive.
+    fn recover(
+        &self,
+        _cx: &Cx,
+        _request: crate::dispatch::RecoveryRequest<'_, R, R::Attrs>,
+    ) -> impl Future<Output = Result<crate::dispatch::Recovery<R::Attrs>, ProviderError>> {
+        async { Ok(crate::dispatch::Recovery::Inconclusive) }
+    }
+
     /// What changing `olds` into `news` requires. `attrs` is `None` if the resource's creation
     /// was interrupted. Defaults to [`Diff::of`], which treats a value not known yet as a change.
     ///
@@ -367,23 +391,23 @@ pub trait Provider<R: Resource>: 'static {
 
     /// Every resource of this type in the account that `scope`'s stage made, for `nuke`: found
     /// by the markers it carries ([`Evidence::Tags`]) or by a name of the stage's shape
-    /// ([`Scope::derived`], [`Evidence::Name`]), never by anything looser. Read whole pages, and
+    /// ([`DiscoveryScope::derived`], [`Evidence::Name`]), never by anything looser. Read whole pages, and
     /// keep only matches. Lists nothing by default.
     fn list(
         &self,
-        scope: &Scope<'_>,
+        scope: &DiscoveryScope<'_>,
     ) -> impl Future<Output = Result<Vec<Listed<R>>, ProviderError>> {
         let _ = scope;
         async { Ok(Vec::new()) }
     }
 
     /// How `nuke` deletes one resource it found, listed or held in state and not kept by it:
-    /// the props to pass `delete` (a bucket's `force_destroy` from [`Scope::empty_buckets`]), a
+    /// the props to pass `delete` (a bucket's `force_destroy` from [`DiscoveryScope::empty_buckets`]), a
     /// note on what goes with it, or why it is kept instead. Deletes `props` as they are by
     /// default.
     fn nuking(
         &self,
-        scope: &Scope<'_>,
+        scope: &DiscoveryScope<'_>,
         props: R,
         attrs: &R::Attrs,
     ) -> impl Future<Output = Result<Nuking<R>, ProviderError>> {
@@ -423,14 +447,14 @@ impl<R> Nuking<R> {
 
 /// The stage `nuke` looks for.
 #[derive(Clone, Copy, Debug)]
-pub struct Scope<'a> {
+pub struct DiscoveryScope<'a> {
     pub stack: &'a str,
     pub stage: &'a str,
     /// Delete what a non-empty bucket holds, so the bucket can go too (`--empty-buckets`).
     pub empty_buckets: bool,
 }
 
-impl Scope<'_> {
+impl DiscoveryScope<'_> {
     /// Whether `name` has the shape of a name derived for this stage: the stage's cleaned
     /// `{stack}-{stage}-` prefix, then lowercase letters, digits and `-`, then `-` and the eight
     /// characters of an instance id, at most 63 characters in all. Stack `a-b`, stage `c` and
@@ -459,7 +483,7 @@ impl Scope<'_> {
 pub enum Evidence {
     /// Markers it carries name the stage (a Worker's tags, a store secret's comment).
     Tags,
-    /// Its name has the shape of one derived for the stage ([`Scope::derived`]).
+    /// Its name has the shape of one derived for the stage ([`DiscoveryScope::derived`]).
     Name,
     /// The stage's state holds it.
     State,
@@ -531,11 +555,11 @@ pub(crate) trait Erased {
     fn nuke_rank(&self) -> Option<u8>;
     fn list<'a>(
         &'a self,
-        scope: &'a Scope<'a>,
+        scope: &'a DiscoveryScope<'a>,
     ) -> LocalBoxFuture<'a, Result<Vec<ListedJson>, String>>;
     fn nuking<'a>(
         &'a self,
-        scope: &'a Scope<'a>,
+        scope: &'a DiscoveryScope<'a>,
         props: &'a Json,
         attrs: &'a Json,
     ) -> LocalBoxFuture<'a, Result<Nuking<Json>, String>>;
@@ -655,7 +679,7 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
 
     fn list<'a>(
         &'a self,
-        scope: &'a Scope<'a>,
+        scope: &'a DiscoveryScope<'a>,
     ) -> LocalBoxFuture<'a, Result<Vec<ListedJson>, String>> {
         Box::pin(async move {
             let listed = self.provider.list(scope).await.map_err(|e| e.to_string())?;
@@ -674,7 +698,7 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
 
     fn nuking<'a>(
         &'a self,
-        scope: &'a Scope<'a>,
+        scope: &'a DiscoveryScope<'a>,
         props: &'a Json,
         attrs: &'a Json,
     ) -> LocalBoxFuture<'a, Result<Nuking<Json>, String>> {
@@ -688,6 +712,20 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
     }
 }
 
+enum Entry {
+    Ordinary(Box<dyn Erased>),
+    Registered(Box<dyn Registered>),
+}
+
+impl Entry {
+    fn erased(&self) -> &dyn Erased {
+        match self {
+            Self::Ordinary(provider) => provider.as_ref(),
+            Self::Registered(provider) => provider.as_ref(),
+        }
+    }
+}
+
 /// The providers a run can use, keyed by [`Resource::TYPE`]. Destroy and orphan deletes find
 /// providers from the type stored in state, so a provider must stay registered for as long as
 /// any resource of its type may exist.
@@ -695,7 +733,7 @@ impl<R: Resource, P: Provider<R>> Erased for Typed<R, P> {
 /// The engine's own resource types are registered from the start:
 /// [`GeneratedSecret`](crate::GeneratedSecret).
 pub struct Providers {
-    by_type: BTreeMap<&'static str, Box<dyn Erased>>,
+    by_type: BTreeMap<&'static str, Entry>,
     duplicates: Vec<&'static str>,
 }
 
@@ -712,21 +750,44 @@ impl Providers {
     }
 
     /// Register the provider for `R`. Registering a type twice is reported when planning.
-    pub fn with<R: Resource>(mut self, provider: impl Provider<R>) -> Self {
-        let erased = Typed { provider, _resource: PhantomData };
-        if self.by_type.insert(R::TYPE, Box::new(erased)).is_some() {
-            self.duplicates.push(R::TYPE);
+    pub fn with<R: Resource>(self, provider: impl Provider<R>) -> Self {
+        let typed = Typed::<R, _> { provider, _resource: PhantomData };
+        self.insert(R::TYPE, Entry::Ordinary(Box::new(typed)))
+    }
+
+    /// Register one provider for both ordinary calls and journaled dispatch.
+    /// Use this instead of [`Self::with`] for the same resource type.
+    pub fn with_registered<R: Resource>(
+        self,
+        provider: impl crate::dispatch::ExistingProvider<R>,
+    ) -> Self {
+        let typed = Typed::<R, _> { provider, _resource: PhantomData };
+        self.insert(R::TYPE, Entry::Registered(Box::new(typed)))
+    }
+
+    fn insert(mut self, token: &'static str, entry: Entry) -> Self {
+        if self.by_type.insert(token, entry).is_some() {
+            self.duplicates.push(token);
         }
         self
     }
 
     pub(crate) fn get(&self, resource_type: &str) -> Option<&dyn Erased> {
-        self.by_type.get(resource_type).map(|p| &**p)
+        self.by_type.get(resource_type).map(Entry::erased)
+    }
+
+    pub(crate) fn registered(&self, token: &str) -> Option<&dyn Registered> {
+        match self.by_type.get(token)? {
+            Entry::Registered(provider) if !self.duplicates.contains(&token) => {
+                Some(provider.as_ref())
+            }
+            _ => None,
+        }
     }
 
     /// Every provider, by type.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&'static str, &dyn Erased)> {
-        self.by_type.iter().map(|(t, p)| (*t, &**p))
+        self.by_type.iter().map(|(t, p)| (*t, p.erased()))
     }
 
     pub(crate) fn duplicates(&self) -> &[&'static str] {
@@ -740,7 +801,7 @@ mod tests {
 
     #[test]
     fn a_derived_name_has_the_stage_s_prefix_a_readable_part_and_an_instance_suffix() {
-        let scope = Scope { stack: "My_App", stage: "test", empty_buckets: false };
+        let scope = DiscoveryScope { stack: "My_App", stage: "test", empty_buckets: false };
         assert!(scope.derived("my-app-test-photos-abcd2345"));
         assert!(scope.derived("my-app-test-api-v2-i0000001"));
         for name in [
@@ -764,8 +825,8 @@ mod tests {
 
     fn cx(adopt: Adopt) -> Cx {
         Cx {
-            stack: "app".into(),
-            stage: "test".into(),
+            address: crate::StageAddress::in_default("app", "test").unwrap(),
+            resource: None,
             fqn: "photos".into(),
             instance_id: "i0001".into(),
             fresh: false,

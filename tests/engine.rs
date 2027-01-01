@@ -4,12 +4,40 @@ mod support;
 
 use gesta_iac::{
     Action, Error, LocalFileStore, MemoryStore, NukeOptions, PlanOptions, Providers, Resource,
-    Stack, StageId, StateStore, Status, StepResult, StoreError,
+    Stack, StageAddress, StateStore, Status, StepResult, StoreError,
 };
 use pollster::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use support::*;
+
+#[test]
+fn legacy_stores_never_alias_another_project_or_invent_a_binding() {
+    let root = TempDir::new("project-boundary");
+    let store = LocalFileStore::new(&*root);
+    let engine = gesta_iac::Engine::new(&store, Providers::new());
+    let foreign: StageAddress = "other/app/test".parse().unwrap();
+    let default = stage();
+    let session = engine.open(&default).block_on().unwrap();
+    assert_eq!(session.address().to_string(), "default/app/test");
+    assert!(session.binding().is_none());
+    assert!(root.join("app/test/.lock").exists());
+    for refusal in [
+        engine.open(&foreign).block_on().unwrap_err(),
+        store.force_unlock(&foreign).block_on().unwrap_err(),
+        store.put(&foreign, "photos", b"foreign").block_on().unwrap_err(),
+        store.list(&foreign).block_on().unwrap_err(),
+    ] {
+        assert!(matches!(refusal, StoreError::UnsupportedProject { .. }));
+    }
+    assert!(store.list(&default).block_on().unwrap().is_empty());
+    let mut dev = Stack::for_dev(default.clone());
+    let other = dev.project("other").reference("app", "test");
+    dev.output("url", other.output::<String>("url"));
+    let errors = dev.read_references(&store, &[]).block_on().unwrap_err();
+    assert!(errors[0].contains("cannot address other/app/test outside the default project"));
+    assert!(matches!(engine.open(&default).block_on(), Err(StoreError::Locked { .. })));
+}
 
 fn steps(plan: &gesta_iac::Plan) -> Vec<(&str, Action)> {
     plan.steps().iter().map(|s| (s.fqn.as_str(), s.action)).collect()
@@ -519,7 +547,7 @@ fn invalid_stacks_are_refused_with_every_problem_at_once() {
     let expected = [
         "invalid resource id \"a b\"",
         "\"dup\" is declared twice",
-        "references \"elsewhere\", which is not declared before it",
+        "references \"elsewhere\" from another evaluation",
         "no provider is registered for Fake.Unregistered",
     ];
     assert_eq!(errors.len(), expected.len(), "{errors:#?}");
@@ -564,7 +592,7 @@ fn stale_plans_and_plans_for_other_stages_are_refused() {
     let stale = pollster::block_on(session.apply(&plan));
     assert!(matches!(stale, Err(Error::StalePlan)), "{stale:?}");
 
-    let other = Stack::new(StageId::new("app", "other").unwrap());
+    let other = Stack::new(StageAddress::in_default("app", "other").unwrap());
     assert!(matches!(session.plan(&other).block_on(), Err(Error::WrongStage { .. })));
 }
 
@@ -578,7 +606,7 @@ fn a_stage_is_locked_while_a_session_is_open() {
         other => panic!("expected the stage to be locked, got {other:?}"),
     }
     // Other stages are independent.
-    let other = StageId::new("app", "other").unwrap();
+    let other = StageAddress::in_default("app", "other").unwrap();
     drop(engine.open(&other).block_on().unwrap());
     drop(first);
     assert!(engine.open(&stage()).block_on().is_ok());
@@ -675,7 +703,7 @@ fn plans_print_what_will_happen() {
     v2(&mut stack);
     let text = session.plan(&stack).block_on().unwrap().to_string();
     for line in [
-        "Plan for app/test:",
+        "Plan for default/app/test:",
         "± replace",
         "~ update                     thumbs   Fake.Function  (known after apply: photos.id)",
         "+ create",

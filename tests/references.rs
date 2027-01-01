@@ -5,7 +5,7 @@ mod support;
 use gesta_iac::seal::{Key, StateKey};
 use gesta_iac::{
     Action, Cx, Engine, Error, GeneratedSecret, Input, Plan, Prior, Provider, ProviderError,
-    Report, Resource, SECRET_KEY, Secret, Stack, StageId, StateStore, StepResult,
+    Report, Resource, SECRET_KEY, Secret, Stack, StageAddress, StateStore, StepResult,
 };
 use pollster::FutureExt as _;
 use serde::{Deserialize, Serialize};
@@ -74,17 +74,17 @@ fn engine<S: StateStore>(world: &World<S>) -> Engine<&S> {
     }
 }
 
-fn bank() -> StageId {
-    StageId::new("bank", "prod").unwrap()
+fn bank() -> StageAddress {
+    StageAddress::in_default("bank", "prod").unwrap()
 }
 
-fn ops() -> StageId {
-    StageId::new("ops", "prod").unwrap()
+fn ops() -> StageAddress {
+    StageAddress::in_default("ops", "prod").unwrap()
 }
 
 fn plan_at<S: StateStore>(
     engine: &Engine<S>,
-    stage: &StageId,
+    stage: &StageAddress,
     program: &dyn Fn(&mut Stack),
 ) -> Result<Plan, Error> {
     async {
@@ -99,7 +99,7 @@ fn plan_at<S: StateStore>(
 /// Plan and apply `program` (or a destroy, with `None`) on `stage`.
 fn run_at<S: StateStore>(
     engine: &Engine<S>,
-    stage: &StageId,
+    stage: &StageAddress,
     program: Option<&dyn Fn(&mut Stack)>,
 ) -> Result<(Plan, Report), Error> {
     async {
@@ -118,7 +118,7 @@ fn run_at<S: StateStore>(
     .block_on()
 }
 
-fn deploy_at<S: StateStore>(world: &World<S>, stage: &StageId, program: &dyn Fn(&mut Stack)) {
+fn deploy_at<S: StateStore>(world: &World<S>, stage: &StageAddress, program: &dyn Fn(&mut Stack)) {
     let (_, report) = run_at(&engine(world), stage, Some(program)).unwrap();
     assert!(report.succeeded(), "{report:#?}");
 }
@@ -145,12 +145,12 @@ fn ops_program(stack: &mut Stack) {
 }
 
 /// The stored outputs record of a plaintext stage.
-fn record<S: StateStore>(world: &World<S>, stage: &StageId) -> Option<Json> {
+fn record<S: StateStore>(world: &World<S>, stage: &StageAddress) -> Option<Json> {
     let bytes = world.store.outputs(stage).block_on().unwrap()?;
     Some(serde_json::from_slice(&bytes).unwrap())
 }
 
-fn log_len<S: StateStore>(world: &World<S>, stage: &StageId) -> usize {
+fn log_len<S: StateStore>(world: &World<S>, stage: &StageAddress) -> usize {
     world.store.history(stage, None, usize::MAX).block_on().unwrap().unwrap().entries.len()
 }
 
@@ -171,7 +171,10 @@ fn a_reference_reads_another_stages_outputs_and_the_plan_names_what_it_read() {
 
     let plan = plan_at(&engine(&world), &ops(), &ops_program).unwrap();
     let text = plan.to_string();
-    assert!(text.starts_with("Plan for ops/prod:\n  Reads bank/prod (deployed 20"), "{text}");
+    assert!(
+        text.starts_with("Plan for default/ops/prod:\n  Reads default/bank/prod (deployed 20"),
+        "{text}"
+    );
     assert!(text.contains(" UTC): routes, url\n"), "{text}");
     assert_eq!(plan.reads().len(), 1);
     assert_eq!(plan.reads()[0].outputs, [("routes".into(), false), ("url".into(), false)]);
@@ -199,6 +202,72 @@ fn a_reference_reads_another_stages_outputs_and_the_plan_names_what_it_read() {
 }
 
 #[test]
+fn relative_and_qualified_reads_share_only_the_same_producer() {
+    let world = World::default();
+    deploy_at(&world, &bank(), &|stack| stack.output("url", "default-url"));
+    let platform: StageAddress = "platform/bank/prod".parse().unwrap();
+    let mut record = record(&world, &bank()).unwrap();
+    record["outputs"]["url"] = json!("platform-url");
+    world.store.put_outputs(&platform, &serde_json::to_vec(&record).unwrap()).block_on().unwrap();
+
+    let mut dev = Stack::for_dev("platform/ops/prod".parse().unwrap());
+    let local = dev.reference("bank", "prod");
+    let explicit = dev.project("platform").reference("bank", "prod");
+    let other = dev.project("default").reference("bank", "prod");
+    assert_eq!(local.stage(), "bank/prod");
+    assert_eq!(explicit.stage(), "platform/bank/prod");
+    for (name, target) in [("local", local), ("explicit", explicit), ("other", other)] {
+        dev.add(name, Note { text: target.output("url") });
+    }
+    let reads = dev.read_references(&world.store, &[]).block_on().unwrap();
+    assert_eq!(
+        reads.iter().map(|r| r.stage.as_str()).collect::<Vec<_>>(),
+        ["default/bank/prod", "platform/bank/prod"]
+    );
+    assert_eq!(
+        dev.resources().iter().map(|d| d.props["text"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["platform-url", "platform-url", "default-url"]
+    );
+
+    let program = |stack: &mut Stack| {
+        let source = stack.project("platform").reference("bank", "prod");
+        stack.output("url", source.output::<String>("url"));
+    };
+    let (plan, report) = run_at(&engine(&world), &ops(), Some(&program)).unwrap();
+    assert_eq!(plan.reads()[0].stage, "platform/bank/prod");
+    assert_eq!(report.outputs["url"], "platform-url");
+    let engine = engine(&world);
+    let session = engine.open(&ops()).block_on().unwrap();
+    let mut stack = session.stack().block_on();
+    program(&mut stack);
+    assert_eq!(session.outputs(&stack).block_on().unwrap()["url"], "platform-url");
+}
+
+#[test]
+fn missing_or_malformed_projects_never_fall_back_to_default() {
+    let world = World::default();
+    deploy_at(&world, &bank(), &|stack| stack.output("url", "default-url"));
+    let mut dev = Stack::for_dev("missing/ops/prod".parse().unwrap());
+    let local = dev.reference("bank", "prod");
+    dev.output("url", local.output::<String>("url"));
+    assert_eq!(
+        dev.read_references(&world.store, &[]).block_on().unwrap_err(),
+        ["missing/bank/prod has no outputs: has it been deployed?"]
+    );
+    for (project, stack) in [(None, "default/bank"), (Some("@default"), "bank"), (Some(""), "bank")]
+    {
+        let mut dev = Stack::for_dev(ops());
+        let invalid = match project {
+            Some(name) => dev.project(name).reference(stack, "prod"),
+            None => dev.reference(stack, "prod"),
+        };
+        dev.output("url", invalid.output::<String>("url"));
+        assert!(!dev.errors().is_empty());
+        assert!(dev.read_references(&world.store, &[]).block_on().is_err());
+    }
+}
+
+#[test]
 fn every_reference_problem_is_reported_with_the_stacks_own() {
     let world = World::default();
     deploy_at(&world, &bank(), &bank_v1);
@@ -216,14 +285,13 @@ fn every_reference_problem_is_reported_with_the_stacks_own() {
     assert_eq!(
         errors,
         [
-            "cannot reference bank/no prod: invalid stage name \"no prod\": may only contain \
-             ASCII letters, digits, '-' and '_'",
+            "cannot reference bank/no prod: invalid_name",
             "the build failed",
-            "\"bank/no prod\" is not a stage (write it as stack/stage)",
-            "bank/prod has no output \"missing\"",
-            "bank/prod has no output \"url.deeper\"",
-            "output \"url\" of bank/prod is not secret",
-            "billing/prod has no outputs: has it been deployed?",
+            "\"bank/no prod\" is not a stage (write it as stack/stage or project/stack/stage)",
+            "default/bank/prod has no output \"missing\"",
+            "default/bank/prod has no output \"url.deeper\"",
+            "output \"url\" of default/bank/prod is not secret",
+            "default/billing/prod has no outputs: has it been deployed?",
         ]
     );
 }
@@ -253,23 +321,29 @@ fn a_secret_output_arrives_as_a_secret_and_only_a_key_in_its_keyring_opens_it() 
     let (plan, report) = run_at(&engine(&world), &ops(), Some(&read)).unwrap();
     assert!(plan.to_string().contains("): access_key (secret)\n"), "{plan}");
     let got: Secret = serde_json::from_value(report.outputs["got"].clone()).unwrap();
-    assert_eq!(got.name(), "bank/prod:access_key");
+    assert_eq!(got.name(), "default/bank/prod:access_key");
     assert_eq!(got.reveal().unwrap(), value);
 
     let errors = plan_errors(plan_at(&engine(&world), &ops(), &|stack: &mut Stack| {
         let bank = stack.reference("bank", "prod");
         stack.output("plain", bank.output::<String>("access_key"));
     }));
-    assert_eq!(errors, ["output \"access_key\" of bank/prod is secret: read it as a Secret"]);
+    assert_eq!(
+        errors,
+        ["output \"access_key\" of default/bank/prod is secret: read it as a Secret"]
+    );
 
     // Another stage sealed under another key cannot open the bank's record, unless it is given
     // a key the bank's keyring holds.
     let other_key = StateKey::new(Key::generate().unwrap());
     let other = Engine::new(&world.store, world.providers()).with_state_key(other_key);
-    let elsewhere = StageId::new("ops", "other").unwrap();
+    let elsewhere = StageAddress::in_default("ops", "other").unwrap();
     let errors = plan_errors(plan_at(&other, &elsewhere, &read));
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].starts_with("no key opens bank/prod (its keyring holds key:"), "{errors:?}");
+    assert!(
+        errors[0].starts_with("no key opens default/bank/prod (its keyring holds key:"),
+        "{errors:?}"
+    );
     let bank_key = StateKey::new(world.key.clone().unwrap());
     let plan = async {
         let session = other.open(&elsewhere).await?;
@@ -344,7 +418,9 @@ fn a_reference_to_a_stage_that_moved_says_where_it_went() {
     let errors = plan_errors(plan_at(&engine(&world), &ops(), &ops_program));
     assert_eq!(
         errors,
-        ["cannot read the outputs of bank/prod: bank/prod moved to cloudflare:shared; set \
-          GESTA_STATE=cloudflare:shared"]
+        [
+            "cannot read the outputs of default/bank/prod: default/bank/prod moved to cloudflare:shared; set \
+          GESTA_STATE=cloudflare:shared"
+        ]
     );
 }

@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use gesta_iac::seal::{Key, KeyWrapper, Keyring, OpenKeyring, Passphrase, StateKey};
-use gesta_iac::{Engine, MemoryStore, Providers, StageId, StateStore};
+use gesta_iac::{Engine, MemoryStore, Providers, StageAddress, StateStore};
 use pollster::FutureExt as _;
 use serde::Deserialize;
 
@@ -24,8 +24,8 @@ fn fixture() -> Fixture {
     serde_json::from_str(include_str!("fixtures/sealed-0.2.0.json")).unwrap()
 }
 
-fn stage() -> StageId {
-    StageId::new("app", "test").unwrap()
+fn stage() -> StageAddress {
+    StageAddress::in_default("app", "test").unwrap()
 }
 
 fn key() -> StateKey {

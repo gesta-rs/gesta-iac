@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::StageAddress;
 use crate::engine::Error;
-use crate::names::StageId;
 use crate::secret;
 use crate::secrets::{LocalBoxFuture, Secrets};
 use crate::state::{Codec, OUTPUTS_NAME, Op, ResourceState, StateStore, StoreError};
@@ -223,7 +223,7 @@ impl Wrapping {
 /// under another data key, must not open.
 #[derive(Clone, Copy, Debug)]
 pub struct Context<'a> {
-    pub stage: &'a StageId,
+    pub stage: &'a StageAddress,
     /// The data key's id in its keyring: `d1`.
     pub data_key: &'a str,
 }
@@ -231,7 +231,7 @@ pub struct Context<'a> {
 impl Context<'_> {
     /// The context as associated data: `gesta-keyring-v1\0{stack}\0{stage}\0{data key}`.
     pub fn aad(&self) -> Vec<u8> {
-        let (stack, stage) = (self.stage.stack(), self.stage.stage());
+        let (stack, stage) = (self.stage.stack_name(), self.stage.stage());
         format!("gesta-keyring-v1\0{stack}\0{stage}\0{}", self.data_key).into_bytes()
     }
 }
@@ -271,14 +271,14 @@ pub trait KeyWrapper {
 
 /// Builds the key wrappers a program configures for a stage
 /// ([`Runner::key_wrappers`](crate::Runner::key_wrappers)).
-pub type KeysFn = dyn Fn(&StageId) -> Vec<Box<dyn KeyWrapper>>;
+pub type KeysFn = dyn Fn(&StageAddress) -> Vec<Box<dyn KeyWrapper>>;
 
 /// The keys a run opens `stage` with: `GESTA_STATE_KEY` and `GESTA_STATE_PASSPHRASE` from
 /// `secrets`, then what `configured` builds, prepared. Local keys come first, so a run that holds
 /// one asks no key service.
 pub fn state_keys(
     secrets: &Secrets,
-    stage: &StageId,
+    stage: &StageAddress,
     configured: Option<&KeysFn>,
 ) -> Result<Vec<Box<dyn KeyWrapper>>, Error> {
     let mut keys: Vec<Box<dyn KeyWrapper>> = Vec::new();
@@ -304,7 +304,7 @@ pub(crate) fn key_from(secrets: &Secrets, var: &str) -> Result<Option<StateKey>,
 /// What `configured` builds for `stage`, each prepared with `secrets`.
 pub(crate) fn configured_keys(
     secrets: &Secrets,
-    stage: &StageId,
+    stage: &StageAddress,
     configured: Option<&KeysFn>,
 ) -> Vec<Box<dyn KeyWrapper>> {
     let mut keys = configured.map(|build| build(stage)).unwrap_or_default();
@@ -510,7 +510,7 @@ pub struct WrappedKey {
 
 impl Keyring {
     /// A keyring as a store keeps it.
-    pub fn parse(stage: &StageId, stored: &[u8]) -> Result<Self, SealError> {
+    pub fn parse(stage: &StageAddress, stored: &[u8]) -> Result<Self, SealError> {
         serde_json::from_slice(stored)
             .map_err(|e| SealError::Invalid(format!("the keyring of {stage} is unreadable: {e}")))
     }
@@ -537,11 +537,11 @@ impl Keyring {
         active.is_some_and(|k| k.wrappings.iter().all(|w| w.kms.is_some()))
     }
 
-    fn mac_aad(&self, stage: &StageId) -> Result<Vec<u8>, SealError> {
+    fn mac_aad(&self, stage: &StageAddress) -> Result<Vec<u8>, SealError> {
         let fields = (self.format, &self.active, self.sealing, &self.data_keys);
         let fields = serde_json::to_vec(&fields).map_err(|e| SealError::Invalid(e.to_string()))?;
-        let mut aad =
-            format!("gesta-keyring-mac-v1\0{}\0{}\0", stage.stack(), stage.stage()).into_bytes();
+        let mut aad = format!("gesta-keyring-mac-v1\0{}\0{}\0", stage.stack_name(), stage.stage())
+            .into_bytes();
         aad.extend(fields);
         Ok(aad)
     }
@@ -550,7 +550,7 @@ impl Keyring {
 /// A keyring whose data keys are open: what seals and opens a stage's rows.
 #[derive(Clone)]
 pub struct OpenKeyring {
-    stage: StageId,
+    stage: StageAddress,
     keyring: Keyring,
     keys: BTreeMap<String, Key>,
 }
@@ -558,7 +558,11 @@ pub struct OpenKeyring {
 impl OpenKeyring {
     /// A new keyring for `stage`: a random data key wrapped by each of `wrappers`, marked as
     /// sealing until [`OpenKeyring::finish`].
-    pub async fn create(stage: &StageId, wrappers: &[&dyn KeyWrapper]) -> Result<Self, SealError> {
+    pub async fn create(
+        stage: &StageAddress,
+        wrappers: &[&dyn KeyWrapper],
+    ) -> Result<Self, SealError> {
+        stage.require_default().map_err(|e| SealError::Invalid(e.to_string()))?;
         if wrappers.is_empty() {
             return Err(SealError::NoKey("there is no key to seal the stage with".into()));
         }
@@ -581,10 +585,11 @@ impl OpenKeyring {
     /// [`Unavailable`](SealError::Unavailable) is passed over: whichever opens the data key then
     /// checks every wrapping, through the keyring's `mac`.
     pub async fn open(
-        stage: &StageId,
+        stage: &StageAddress,
         keyring: Keyring,
         wrappers: &[&dyn KeyWrapper],
     ) -> Result<Self, SealError> {
+        stage.require_default().map_err(|e| SealError::Invalid(e.to_string()))?;
         if keyring.format > KEYRING_FORMAT {
             return Err(SealError::Invalid(format!(
                 "the keyring of {stage} is in format {}, but this version reads up to \
@@ -863,7 +868,7 @@ pub enum Sealing {
 /// rotation that a crash interrupted.
 pub(crate) async fn open_stage<S: StateStore>(
     store: &S,
-    stage: &StageId,
+    stage: &StageAddress,
     wrappers: &[&dyn KeyWrapper],
     seal: bool,
 ) -> Result<(Option<OpenKeyring>, Sealing), StoreError> {
@@ -919,7 +924,7 @@ pub(crate) async fn open_stage<S: StateStore>(
 /// converges on the next locked run.
 pub(crate) async fn finish_stage<S: StateStore>(
     store: &S,
-    stage: &StageId,
+    stage: &StageAddress,
     ring: &mut OpenKeyring,
 ) -> Result<(), StoreError> {
     let sealer = ring.sealer();
@@ -962,9 +967,10 @@ pub(crate) async fn finish_stage<S: StateStore>(
 /// open as they are.
 pub(crate) async fn read_stage<S: StateStore>(
     store: &S,
-    stage: &StageId,
+    stage: &StageAddress,
     wrappers: &[&dyn KeyWrapper],
 ) -> Result<Vec<ResourceState>, StoreError> {
+    stage.require_default()?;
     let ring = match store.keyring(stage).await? {
         None => None,
         Some(bytes) => {
@@ -999,13 +1005,13 @@ struct Envelope {
 
 impl Sealer {
     pub(crate) fn new(
-        stage: &StageId,
+        stage: &StageAddress,
         keys: BTreeMap<String, Key>,
         active: &str,
         accept_plaintext: bool,
     ) -> Self {
         Self {
-            stack: stage.stack().to_owned(),
+            stack: stage.stack_name().to_owned(),
             stage: stage.stage().to_owned(),
             keys,
             active: active.to_owned(),
@@ -1085,8 +1091,8 @@ mod tests {
 
     use super::*;
 
-    fn stage(name: &str) -> StageId {
-        StageId::new("app", name).unwrap()
+    fn stage(name: &str) -> StageAddress {
+        StageAddress::in_default("app", name).unwrap()
     }
 
     /// A passphrase cheap enough to stretch in every test.

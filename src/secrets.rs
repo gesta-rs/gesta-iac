@@ -14,12 +14,12 @@ use std::time::{Duration, Instant};
 
 pub use futures_util::future::LocalBoxFuture;
 
-use crate::names::StageId;
+use crate::StageAddress;
 pub use crate::secret::redact;
 use crate::secret::{self, Secret, SecretError};
 
 /// Builds the secret sources a stage's run asks after the environment, in order.
-pub type SourcesFn = dyn Fn(&StageId) -> Vec<Box<dyn SecretSource>>;
+pub type SourcesFn = dyn Fn(&StageAddress) -> Vec<Box<dyn SecretSource>>;
 
 /// Looks a name up, as `std::env::var` does.
 pub(crate) type Lookup = dyn Fn(&str) -> Option<String>;
@@ -69,7 +69,7 @@ impl Secrets {
 
     /// A stage's sources, prepared: `env` first when given, then what `sources` builds for it.
     pub async fn for_stage(
-        stage: &StageId,
+        stage: &StageAddress,
         env: Option<Env>,
         sources: Option<&SourcesFn>,
     ) -> Result<Self, SecretError> {

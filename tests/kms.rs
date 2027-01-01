@@ -9,7 +9,7 @@ use gesta_iac::kms::Kms;
 use gesta_iac::seal::{
     Context, Key, KeyWrapper, Keyring, OpenKeyring, Passphrase, SealError, StateKey, Wrapping,
 };
-use gesta_iac::{Engine, Error, MemoryStore, Sealing, StageId, StateStore, StoreError};
+use gesta_iac::{Engine, Error, MemoryStore, Sealing, StageAddress, StateStore, StoreError};
 use pollster::FutureExt as _;
 use support::service::Service;
 use support::*;
@@ -99,7 +99,7 @@ fn a_wrapping_moved_to_another_stage_or_data_key_is_refused_whatever_the_service
         let service = Rc::new(Service::default());
         service.binds.set(binds);
         let kms = service.kms("state");
-        let (dev, prod) = (stage(), StageId::new("app", "prod").unwrap());
+        let (dev, prod) = (stage(), StageAddress::in_default("app", "prod").unwrap());
         let key = Key::generate().unwrap();
         let made = Context { stage: &dev, data_key: "d1" };
         let wrapping = kms.wrap(&key, &made).block_on().unwrap();
@@ -226,7 +226,7 @@ fn a_service_that_is_down_does_not_keep_other_keys_out() {
             open(ring.keyring(), &[&service.kms("state"), local]).unwrap();
             open(ring.keyring(), &[local, &service.kms("state")]).unwrap();
             let text = error(ring.keyring(), &[&service.kms("state"), &state_key()]).to_string();
-            assert!(text.starts_with("no key opens the state of app/test"), "{text}");
+            assert!(text.starts_with("no key opens the state of default/app/test"), "{text}");
             assert!(text.contains("fake key state could not be asked: no answer"), "{text}");
             assert!(text.contains("is not among them"), "{text}");
         }
@@ -448,7 +448,7 @@ fn a_stack_reference_reads_a_stage_sealed_under_a_service_s_key() {
     });
     // The reading stage is plain, and its plan is given the key that opens the other one.
     let engine = Engine::new(&world.store, world.providers());
-    let other = StageId::new("ops", "test").unwrap();
+    let other = StageAddress::in_default("ops", "test").unwrap();
     let session = engine.open(&other).block_on().unwrap();
     let mut stack = session.stack().block_on();
     let name = stack.reference("app", "test").output::<String>("bucket");

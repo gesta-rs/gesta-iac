@@ -1,6 +1,5 @@
 //! Names: stack/stage ids, resource ids, instance ids and the physical names derived from them.
 
-use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -43,37 +42,6 @@ pub(crate) fn check_id(id: &str) -> Result<(), InvalidName> {
         });
     }
     id.split('/').try_for_each(|segment| check_segment("resource id", id, segment))
-}
-
-/// One deployment of a stack: the stack's name and a stage such as `dev`, `prod` or a user name.
-/// Each stage has its own state and its own resources.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct StageId {
-    stack: String,
-    stage: String,
-}
-
-impl StageId {
-    pub fn new(stack: impl Into<String>, stage: impl Into<String>) -> Result<Self, InvalidName> {
-        let (stack, stage) = (stack.into(), stage.into());
-        check_segment("stack name", &stack, &stack)?;
-        check_segment("stage name", &stage, &stage)?;
-        Ok(Self { stack, stage })
-    }
-
-    pub fn stack(&self) -> &str {
-        &self.stack
-    }
-
-    pub fn stage(&self) -> &str {
-        &self.stage
-    }
-}
-
-impl fmt::Display for StageId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{}", self.stack, self.stage)
-    }
 }
 
 const BASE32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -151,6 +119,7 @@ pub(crate) fn physical_name(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StageAddress;
 
     #[test]
     fn ids_and_stage_names_are_checked() {
@@ -159,10 +128,10 @@ mod tests {
         for bad in ["", "a//b", "/a", "a/", "a b", "a.b", "é"] {
             assert!(check_id(bad).is_err(), "{bad:?}");
         }
-        assert!(StageId::new("bank", "dev").is_ok());
-        assert!(StageId::new("bank", "").is_err());
-        assert!(StageId::new("ba/nk", "dev").is_err());
-        assert!(StageId::new("bank", "x".repeat(65)).is_err());
+        assert!(StageAddress::in_default("bank", "dev").is_ok());
+        assert!(StageAddress::in_default("bank", "").is_err());
+        assert!(StageAddress::in_default("ba/nk", "dev").is_err());
+        assert!(StageAddress::in_default("bank", "x".repeat(65)).is_err());
     }
 
     #[test]

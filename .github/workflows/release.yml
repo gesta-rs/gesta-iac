@@ -13,7 +13,11 @@ permissions:
   contents: read
 
 jobs:
+  contract:
+    uses: ./.github/workflows/m32.yml
+
   checks:
+    needs: contract
     uses: gesta-rs/gesta/.github/workflows/provider.yml@b110ccf60d1f8dbb005e9aed6221609a38c2a748 # v0.3.0
 
   candidate:

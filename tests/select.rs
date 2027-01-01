@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use gesta_iac::secrets::{DotEnv, SecretSource, Secrets};
 use gesta_iac::{
-    BoxFuture, Cli, DynStore, Error, LocalFileStore, SelectedStore, Stack, StageId, StateStore,
-    StoreBackend, StoreChoice, StoreOpener,
+    BoxFuture, Cli, DynStore, Error, LocalFileStore, SelectedStore, Stack, StageAddress,
+    StateStore, StoreBackend, StoreChoice, StoreOpener,
 };
 use pollster::FutureExt as _;
 use support::*;
@@ -22,7 +22,7 @@ fn program(stack: &mut Stack) {
 
 const TOKEN: &str = "GESTA_STATE_TOKEN";
 
-type Sources = dyn Fn(&StageId) -> Vec<Box<dyn SecretSource>>;
+type Sources = dyn Fn(&StageAddress) -> Vec<Box<dyn SecretSource>>;
 
 /// Open each store as a directory. Backend commands work before a token exists.
 struct DirOpener {
@@ -178,10 +178,10 @@ fn cli_run<S: StateStore>(
     (code, String::from_utf8(out).unwrap())
 }
 
-fn dotenv(dir: &Path, text: &str) -> impl Fn(&StageId) -> Vec<Box<dyn SecretSource>> + use<> {
+fn dotenv(dir: &Path, text: &str) -> impl Fn(&StageAddress) -> Vec<Box<dyn SecretSource>> + use<> {
     let file = dir.join(".env");
     std::fs::write(&file, text).unwrap();
-    move |_: &StageId| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] }
+    move |_: &StageAddress| -> Vec<Box<dyn SecretSource>> { vec![DotEnv::file(&file).into()] }
 }
 
 #[test]
@@ -299,10 +299,54 @@ fn conflicting_registrations_stop_even_local_runs_before_sources() {
 }
 
 #[test]
+fn selected_project_reaches_sources_but_cannot_open_default_files() {
+    let place = Place::new("project");
+    let selected = place.selector();
+    let engine = place.world.engine_on(&selected);
+    let sources = |stage: &StageAddress| -> Vec<Box<dyn SecretSource>> {
+        assert_eq!(stage.to_string(), "bank/app/prod");
+        let address = stage.to_string();
+        vec![
+            gesta_iac::secrets::Env::from_fn(move |key| (key == "SOURCE").then(|| address.clone()))
+                .into(),
+        ]
+    };
+    let cli = Cli::new("app", &engine, &program)
+        .project("bank")
+        .selector(&selected)
+        .secrets(&sources)
+        .without_env();
+    let (code, out) = cli_run(&cli, "state list --stage prod --state archive:team", &[], "");
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(place.root.join("remote.command")).unwrap(),
+        "archive archive:team list bank/app/prod"
+    );
+    let (code, out) = cli_run(&cli, "deploy --stage prod --state local --yes", &[], "");
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("cannot address bank/app/prod outside the default project"), "{out}");
+    assert!(!place.root.join("local").exists());
+    assert!(place.world.cloud.calls.borrow().is_empty());
+}
+
+#[test]
+fn invalid_project_is_rejected_before_reading_sources() {
+    let world = World::default();
+    let engine = world.engine();
+    for name in ["", "bank/ops", "bad name"] {
+        let cli =
+            Cli::new("app", &engine, &program).project(name).secrets(&|_| panic!("read sources"));
+        let (code, out) = cli_run(&cli, "plan --stage prod", &[], "");
+        assert_eq!(code, 2, "{out}");
+        assert!(out.contains("invalid_name"), "{out}");
+    }
+}
+
+#[test]
 fn backend_commands_use_stage_sources_and_dispatch_before_open() {
     let place = Place::new("backend");
     let sources = dotenv(&place.root, "GESTA_STATE=archive:team\nSOURCE=file\n");
-    let sources = move |id: &StageId| {
+    let sources = move |id: &StageAddress| {
         assert_eq!(id, &stage());
         sources(id)
     };
@@ -385,7 +429,7 @@ fn migrate_moves_the_stage_and_runs_follow_it() {
     assert_eq!(code, 1, "asked, and nothing typed: {out}");
     assert!(
         out.contains(
-            "Move the state of app/test from local to cloudflare:team? Runs against local are \
+            "Move the state of default/app/test from local to cloudflare:team? Runs against local are \
              refused afterwards. [y/N]"
         ),
         "{out}"
@@ -396,7 +440,7 @@ fn migrate_moves_the_stage_and_runs_follow_it() {
     assert_eq!(code, 0, "{out}");
     assert_eq!(
         out,
-        "Moved app/test from local to cloudflare:team: 3 rows and the outputs record. Set \
+        "Moved default/app/test from local to cloudflare:team: 3 rows and the outputs record. Set \
          GESTA_STATE=cloudflare:team for its runs.\n"
     );
     assert_eq!(place.store("cloudflare:team").list(&stage()).block_on().unwrap(), before);
@@ -404,7 +448,10 @@ fn migrate_moves_the_stage_and_runs_follow_it() {
 
     let (code, out) = place.with_token("plan --stage test", &[]);
     assert_eq!(code, 1);
-    assert_eq!(out, "error: app/test moved to cloudflare:team; set GESTA_STATE=cloudflare:team\n");
+    assert_eq!(
+        out,
+        "error: default/app/test moved to cloudflare:team; set GESTA_STATE=cloudflare:team\n"
+    );
     // Removing the backend cannot make the old local stage writable again.
     let local = SelectedStore::new(place.root.join("local"));
     let engine = place.world.engine_on(&local);
@@ -419,7 +466,10 @@ fn migrate_moves_the_stage_and_runs_follow_it() {
     assert!(out.contains("No changes"), "{out}");
 
     let (code, out) = place.with_token("state migrate --to cloudflare:team --stage test", &team);
-    assert_eq!((code, out.as_str()), (1, "error: app/test is already in cloudflare:team\n"));
+    assert_eq!(
+        (code, out.as_str()),
+        (1, "error: default/app/test is already in cloudflare:team\n")
+    );
     let (code, out) = place.with_token("state migrate --to local --stage test -y", &team);
     assert_eq!(code, 0, "{out}");
     assert_eq!(place.store("local").list(&stage()).block_on().unwrap(), before);
@@ -432,10 +482,10 @@ fn unlock_reads_the_sources_only_to_find_the_store() {
     let place = Place::new("unlock");
     let broken = dotenv(&place.root, "not a line\n");
     let (code, out) = place.run("unlock --stage test --state local", &[], Some(&broken), None, "");
-    assert_eq!((code, out.as_str()), (0, "app/test was not locked.\n"));
+    assert_eq!((code, out.as_str()), (0, "default/app/test was not locked.\n"));
     let env = [("GESTA_STATE", "local")];
     let (code, out) = place.run("unlock --stage test", &env, Some(&broken), None, "");
-    assert_eq!((code, out.as_str()), (0, "app/test was not locked.\n"));
+    assert_eq!((code, out.as_str()), (0, "default/app/test was not locked.\n"));
     // Unsettled, the sources might hold GESTA_STATE: they are read, and this one fails.
     let (code, out) = place.run("unlock --stage test", &[], Some(&broken), None, "");
     assert_eq!(code, 1);

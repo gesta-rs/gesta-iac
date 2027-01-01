@@ -5,9 +5,9 @@ use std::fmt;
 
 use serde_json::Value as Json;
 
+use crate::StageAddress;
 use crate::drift::compare;
 use crate::input::{Reference, pick, resolve_known};
-use crate::names::StageId;
 use crate::outputs::{Externals, Read, is_external};
 use crate::resource::{Detail, Diff, Erased, Observed, Owner, Preflight, Providers};
 use crate::stack::{Declared, Stack};
@@ -170,7 +170,7 @@ fn removal_change((from, to): (Removal, Removal)) -> &'static str {
 /// destructive is refused, with [`StepResult::ExceedsPlan`](crate::StepResult::ExceedsPlan).
 #[derive(Clone, Debug)]
 pub struct Plan {
-    pub(crate) stage: StageId,
+    pub(crate) stage: StageAddress,
     pub(crate) declared: Vec<Declared>,
     pub(crate) outputs: BTreeMap<String, Json>,
     /// What it read from other stages' outputs; the apply uses these values.
@@ -266,7 +266,7 @@ pub struct Summary {
 }
 
 impl Plan {
-    pub fn stage(&self) -> &StageId {
+    pub fn stage(&self) -> &StageAddress {
         &self.stage
     }
 
@@ -547,7 +547,7 @@ pub(crate) struct Observations {
 
 pub(crate) fn plan(
     providers: &Providers,
-    stage: &StageId,
+    stage: &StageAddress,
     stack: Option<&Stack>,
     rows: Vec<ResourceState>,
     externals: Externals,
