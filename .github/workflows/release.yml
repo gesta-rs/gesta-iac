@@ -1,19 +1,52 @@
 # Check `main`. Then open a release pull request, or publish the one that just merged.
 #
-# crates.io's Trusted Publisher names this file and the `release` environment. Only the `release` job
-# uses either, so an ordinary merge asks nobody for approval.
+# Only publication jobs use the protected release environment and OIDC.
 
 name: Release
 
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  prerelease:
+    name: Publish gesta-iac 0.5.0-alpha.1
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'gesta-rs/gesta-iac'
+    environment: release
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: cbf4e1e61c52f87db4ffba319b51ce06edf77ed1
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Verify the frozen contract and rehearse the locked package
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 |
+            jq -e '[.packages[] | select(.name == "gesta-iac").version] == ["0.5.0-alpha.1"]'
+          cargo test --locked -p gesta-iac --test m32_fixtures
+          cargo publish --locked --dry-run --registry crates-io -p gesta-iac
+          diff -r tests/fixtures/m32-1/v9 target/package/gesta-iac-0.5.0-alpha.1/tests/fixtures/m32-1/v9
+      - id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
+      - name: Publish only the pinned prerelease
+        run: cargo publish --locked --registry crates-io -p gesta-iac
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
   checks:
+    if: github.event_name == 'push'
     uses: gesta-rs/gesta/.github/workflows/provider.yml@b110ccf60d1f8dbb005e9aed6221609a38c2a748 # v0.3.0
 
   candidate:
