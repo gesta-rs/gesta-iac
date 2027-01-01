@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## 0.5.0-alpha.1
+
+### Changed
+
+- Separate durable resource identity from typed, project-qualified addresses. Provider code that used a named `StageId` now uses `StageAddress`.
+- Register stages, reserve ownership and publish pinned revisions. A successor can resume an interrupted deployment from the journal.
+- Use fresh, isolated stores for this prerelease. The registry format does not upgrade existing state. Keep production deployments on 0.4.1.
+
 ## [0.4.1](https://github.com/gesta-rs/gesta-iac/compare/v0.4.0...v0.4.1) - 2026-12-26
 
 ### Other
